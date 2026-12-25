@@ -1,0 +1,247 @@
+namespace nomak.storage
+
+test "commit log append, read, lookup, and range reads across rolled segments" {
+    provide { std.sys.MemFs } {
+        // Each 8-byte payload is 24 bytes framed; segment_max_bytes = 60 fits 2 records/segment.
+        let cfg: Config = Config.default()
+            .with_segment_max_bytes(60)
+            .with_index_interval_bytes(24)
+        let log: CommitLog = CommitLog.open("/log_roll", cfg)?
+        defer CommitLog.close_quiet(move log)
+        assert log.is_empty() && log.earliest_offset() == 0 && log.next_offset() == 0 && log.segment_count() == 1
+
+        for i in 0..9u64 {
+            let off: u64 = log.append(std.bytes.of_str("msg-000$i"))?
+            assert off == i
+        }
+        assert log.len() == 9 && log.next_offset() == 9
+        // 9 records of 24 bytes each with max 60 bytes -> 2 records per segment -> 5 segments (0, 2, 4, 6, 8)
+        assert log.segment_count() == 5
+        let bases: Vec<u64> = log.segment_base_offsets()
+        assert bases.len() == 5 && bases[0] == 0 && bases[1] == 2 && bases[2] == 4 && bases[3] == 6 && bases[4] == 8
+
+        // Point reads and offset lookups across all segments
+        for i in 0..9u64 {
+            let rec: Record = log.read(i)?
+            assert rec.offset == i && rec.payload == std.bytes.of_str("msg-000$i")
+            let loc_opt: Option<OffsetLocation> = log.lookup_offset(i)?
+            assert loc_opt is .Some(_)
+            let loc: OffsetLocation = loc_opt ?? OffsetLocation { segment_base_offset: 999, position: 999 }
+            assert loc.segment_base_offset == (i / 2) * 2
+            if i % 2 == 0 {
+                assert loc.position == 0
+            } else {
+                assert loc.position == frame_size(8)
+            }
+        }
+        assert log.lookup_offset(9)? is .None
+
+        // Range read crossing 4 segments
+        let range: Vec<Record> = log.read_range(1, 6, 0)?
+        assert range.len() == 6
+        for k in 0..6u64 {
+            let expect_off: u64 = 1 + k
+            assert range[k].offset == expect_off && range[k].payload == std.bytes.of_str("msg-000$expect_off")
+        }
+
+        // Range read capped by max_bytes (frame is 24 bytes; cap 55 returns 2 records)
+        let capped: Vec<Record> = log.read_range(2, 10, 55)?
+        assert capped.len() == 2 && capped[0].offset == 2 && capped[1].offset == 3
+
+        // Range read with max_bytes smaller than one frame still returns 1 record for progress
+        let one: Vec<Record> = log.read_range(5, 10, 1)?
+        assert one.len() == 1 && one[0].offset == 5
+
+        // Reading at LEO returns empty vec
+        let at_end: Vec<Record> = log.read_range(9, 10, 0)?
+        assert at_end.is_empty()
+    }
+}
+
+test "commit log accepts single record larger than segment_max_bytes on empty active segment" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default()
+            .with_segment_max_bytes(32)
+            .with_max_record_bytes(256)
+        let log: CommitLog = CommitLog.open("/log_oversize", cfg)?
+        defer CommitLog.close_quiet(move log)
+        // 50-byte payload -> 66-byte frame (> 32), accepted because active segment is empty
+        let big: Vec<u8> = Vec.filled<u8>(50, 'X')
+        let o0: u64 = log.append(big.view_of())?
+        let o1: u64 = log.append(b"small")?
+        assert o0 == 0 && o1 == 1
+        assert log.segment_count() == 2
+        assert log.read(0)?.payload == big
+        assert log.read(1)?.payload == std.bytes.of_str("small")
+    }
+}
+
+test "commit log truncation removes suffix within segment, across segments, and to zero" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default()
+            .with_segment_max_bytes(55)
+            .with_index_interval_bytes(20)
+        {
+            let log: CommitLog = CommitLog.open("/log_trunc", cfg)?
+            defer CommitLog.close_quiet(move log)
+            for i in 0..8u64 {
+                let _ = log.append(std.bytes.of_str("item-$i-xx"))?
+            }
+            // Frame is 16 + 9 = 25 bytes; 2 per segment -> 4 segments: 0, 2, 4, 6
+            assert log.segment_count() == 4 && log.next_offset() == 8
+
+            // Truncate within active segment (8 -> 7)
+            log.truncate_to(7)?
+            assert log.next_offset() == 7 && log.segment_count() == 4
+            assert log.read(6)?.payload == std.bytes.of_str("item-6-xx")
+
+            // Truncate right to segment boundary 6 -> deletes segment 6
+            log.truncate_to(6)?
+            assert log.next_offset() == 6 && log.segment_count() == 3
+            assert !std.sys.Fs.exists(segment_log_path("/log_trunc", 6))?
+            assert !std.sys.Fs.exists(segment_index_path("/log_trunc", 6))?
+
+            // Truncate across multiple segments (6 -> 3): deletes segment 4, trims segment 2 to [2..3)
+            log.truncate_to(3)?
+            assert log.next_offset() == 3 && log.segment_count() == 2
+            assert !std.sys.Fs.exists(segment_log_path("/log_trunc", 4))?
+            assert log.read(2)?.payload == std.bytes.of_str("item-2-xx")
+
+            // Append after truncation reuses offset 3 cleanly
+            let o3: u64 = log.append(b"replacement-3")?
+            assert o3 == 3 && log.read(3)?.payload == std.bytes.of_str("replacement-3")
+        }
+
+        // Persist across reopen
+        let reopened: CommitLog = CommitLog.open("/log_trunc", cfg)?
+        defer CommitLog.close_quiet(move reopened)
+        assert reopened.next_offset() == 4
+        assert reopened.read(0)?.payload == std.bytes.of_str("item-0-xx")
+        assert reopened.read(2)?.payload == std.bytes.of_str("item-2-xx")
+        assert reopened.read(3)?.payload == std.bytes.of_str("replacement-3")
+
+        // Truncate all the way to 0 -> keeps segment 0 empty
+        reopened.truncate_to(0)?
+        assert reopened.is_empty() && reopened.segment_count() == 1 && reopened.next_offset() == 0
+        let o0_new: u64 = reopened.append(b"fresh-zero")?
+        assert o0_new == 0 && reopened.read(0)?.payload == std.bytes.of_str("fresh-zero")
+    }
+}
+
+test "commit log reopen detects continuity gap in corrupt rolled segment" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default().with_segment_max_bytes(55)
+        {
+            let log: CommitLog = CommitLog.open("/log_gap", cfg)?
+            defer CommitLog.close_quiet(move log)
+            for i in 0..4u64 {
+                let _ = log.append(std.bytes.of_str("payload-$i"))?
+            }
+            assert log.segment_count() == 2
+        }
+
+        // Corrupt the second record in rolled segment 0 so segment 0 recovers to next_offset=1
+        // while segment 1 starts at base_offset=2 -> continuity violation must fail closed.
+        let lp0: str = segment_log_path("/log_gap", 0)
+        let raw: Vec<u8> = std.sys.Fs.read(lp0)?
+        raw[raw.len() - 1] = raw[raw.len() - 1] ^ 0xffu8
+        std.sys.Fs.write(lp0, raw)?
+
+        let reopen_res: Result<u64, Error> = try {
+            let bad: CommitLog = CommitLog.open("/log_gap", cfg)?
+            defer CommitLog.close_quiet(move bad)
+            .Ok(bad.next_offset())
+        } catch {
+            e => .Err(e)
+        }
+        assert reopen_res is .Err(Error.CorruptRecord { .. })
+    }
+}
+
+test "commit log error cases for invalid config, out-of-range offsets, and record too large" {
+    provide { std.sys.MemFs } {
+        // Invalid config (segment_max_bytes == 0)
+        let bad_cfg: Config = Config.default().with_segment_max_bytes(0)
+        let open_bad: Result<u64, Error> = try {
+            let l: CommitLog = CommitLog.open("/log_err", bad_cfg)?
+            defer CommitLog.close_quiet(move l)
+            .Ok(l.next_offset())
+        } catch {
+            e => .Err(e)
+        }
+        assert open_bad is .Err(Error.InvalidConfig { .. })
+
+        let cfg: Config = Config.default().with_max_record_bytes(8)
+        let log: CommitLog = CommitLog.open("/log_err", cfg)?
+        defer CommitLog.close_quiet(move log)
+
+        // RecordTooLarge
+        let big_res: Result<u64, Error> = try { .Ok(log.append(b"123456789")?) } catch { e => .Err(e) }
+        assert big_res is .Err(Error.RecordTooLarge { size: 9, max: 8 })
+
+        // OffsetOutOfRange on empty log read, read_range, and truncate_to
+        let r0: Result<Record, Error> = try { .Ok(log.read(0)?) } catch { e => .Err(e) }
+        assert r0 is .Err(Error.OffsetOutOfRange { requested: 0, earliest: 0, next: 0 })
+
+        let rr: Result<Vec<Record>, Error> = try { .Ok(log.read_range(1, 5, 0)?) } catch { e => .Err(e) }
+        assert rr is .Err(Error.OffsetOutOfRange { requested: 1, earliest: 0, next: 0 })
+
+        let tr: Result<(), Error> = try { log.truncate_to(1)?; .Ok(()) } catch { e => .Err(e) }
+        assert tr is .Err(Error.OffsetOutOfRange { requested: 1, earliest: 0, next: 0 })
+    }
+}
+
+test "commit log explicit close succeeds cleanly" {
+    provide { std.sys.MemFs } {
+        let log: CommitLog = CommitLog.open("/log_close", Config.default())?
+        let res: Result<u64, Error> = try { .Ok(log.append(b"ok")?) } catch { e => .Err(e) }
+        CommitLog.close(move log)?
+        assert res == .Ok(0)
+    }
+}
+
+test "commit log full lifecycle and torn-tail recovery on real filesystem via TempDir" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-log")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.join("partition-0")?
+
+        let cfg: Config = Config.default()
+            .with_segment_max_bytes(64)
+            .with_index_interval_bytes(32)
+            .with_sync_on_append(true)
+
+        let active_base: u64 = 0
+        {
+            let log: CommitLog = CommitLog.open(dir, cfg)?
+            defer CommitLog.close_quiet(move log)
+            for i in 0..6u64 {
+                let off: u64 = log.append(std.bytes.of_str("disk-rec-$i"))?
+                assert off == i
+            }
+            assert log.segment_count() >= 3
+            let bases: Vec<u64> = log.segment_base_offsets()
+            active_base = bases[bases.len() - 1]
+        }
+
+        // Inject torn tail on the real OS file of the active segment and remove its index
+        let active_lp: str = segment_log_path(dir, active_base)
+        let active_ip: str = segment_index_path(dir, active_base)
+        let raw: Vec<u8> = std.sys.Fs.read(active_lp)?
+        raw.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00\x20partial")
+        std.sys.Fs.write(active_lp, raw)?
+        std.sys.Fs.remove(active_ip)?
+
+        // Reopen from real disk: must truncate torn tail, rebuild index, and preserve 0..6
+        let recovered: CommitLog = CommitLog.open(dir, cfg)?
+        defer CommitLog.close_quiet(move recovered)
+        assert recovered.next_offset() == 6
+        assert recovered.recovered_truncated_bytes() == 19
+        for i in 0..6u64 {
+            let rec: Record = recovered.read(i)?
+            assert rec.offset == i && rec.payload == std.bytes.of_str("disk-rec-$i")
+        }
+        let o6: u64 = recovered.append(b"after-recovery")?
+        assert o6 == 6 && recovered.read(6)?.payload == std.bytes.of_str("after-recovery")
+    }
+}

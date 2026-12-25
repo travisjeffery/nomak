@@ -1,0 +1,91 @@
+namespace nomak.storage
+
+/// Typed storage errors for the segmented commit log.
+@derive(Eq)
+pub enum Error {
+    OffsetOutOfRange { requested: u64, earliest: u64, next: u64 }
+    CorruptRecord { offset: u64, position: u64, reason: str }
+    RecordTooLarge { size: u64, max: u64 }
+    InvalidConfig { reason: str }
+    InvalidOffset { offset: u64, reason: str }
+    Io { kind: std.sys.IoKind, path: str }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .OffsetOutOfRange { requested, earliest, next } => {
+                out.push("offset $requested out of range [$earliest, $next)")
+            }
+            .CorruptRecord { offset, position, reason } => {
+                out.push("corrupt record at offset $offset (pos $position): $reason")
+            }
+            .RecordTooLarge { size, max } => {
+                out.push("record payload size $size exceeds max_record_bytes ($max)")
+            }
+            .InvalidConfig { reason } => {
+                out.push("invalid log config: $reason")
+            }
+            .InvalidOffset { offset, reason } => {
+                out.push("invalid offset $offset: $reason")
+            }
+            .Io { kind, path } => {
+                out.push("io error ($kind) on $path")
+            }
+        }
+    }
+}
+
+priv fn wrap_io(e: std.sys.IoError) -> Error {
+    Error.Io { kind: e.kind, path: e.path.clone() }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
+}
+
+/// Writes every byte of `bytes` to `fd` starting at `at`, looping on short writes.
+priv fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let written: u64 = 0
+    while written < bytes.len() {
+        let n: u64 = try {
+            std.sys.Fs.write_at(fd, at + written, bytes[written..])?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if n == 0 {
+            fail Error.Io { kind: std.sys.IoKind.Other { code: 0 }, path: "short write" }
+        }
+        written += n
+    }
+}
+
+/// Reads up to `len` bytes from `fd` starting at `at`, appending into `into`.
+/// Returns total bytes read (may be less than `len` at EOF).
+priv fn read_up_to_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let total: u64 = 0
+    while total < len {
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, at + total, len - total, mut into)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if n == 0 { break }
+        total += n
+    }
+    total
+}
+
+/// Reads the entire contents of `fd` from byte 0 into `into` (clears `into` first).
+priv fn read_whole_fd(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    into.clear()
+    let len: u64 = try { std.sys.Fs.size(fd)? } catch { e => fail wrap_io(e) }
+    if len == 0 { return 0 }
+    read_up_to_at(fd, 0, len, mut into)?
+}

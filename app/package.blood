@@ -1,0 +1,12 @@
+/// `nomak`: CLI and broker entrypoint.
+Package {
+    name: "nomak"
+    version: "0.1.0"
+    src: "src"
+    entry: "nomak.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "nomak.storage", caps: [.Fs] }
+    ]
+}

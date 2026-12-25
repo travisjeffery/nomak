@@ -1,0 +1,139 @@
+namespace nomak.storage
+
+test "segment filename formatting and parsing" {
+    assert format_base_offset(0) == "00000000000000000000"
+    assert format_base_offset(42) == "00000000000000000042"
+    assert parse_log_filename("00000000000000000000.log") == .Some(0)
+    assert parse_log_filename("00000000000000000042.log") == .Some(42)
+    assert parse_log_filename("00000000000000000042.index") is .None
+    assert parse_log_filename(".log") is .None
+    assert parse_log_filename("abc.log") is .None
+    assert parse_log_filename("00012a.log") is .None
+}
+
+test "segment append, sparse index lookup, read, and rebuild after missing index" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/seg")?
+        // Frame size for 9-byte payload is 25 bytes; interval 64 indexes every ~3 records.
+        let cfg: Config = Config.default().with_index_interval_bytes(64)
+        let idx_path: str = segment_index_path("/seg", 10)
+        {
+            let seg: Segment = Segment.open("/seg", 10, cfg)?
+            defer Segment.close_quiet(move seg)
+            for i in 0..12u64 {
+                let off: u64 = seg.append(std.bytes.of_str("rec-$i-val"), false)?
+                assert off == 10 + i
+            }
+            assert seg.base_offset() == 10 && seg.next_offset() == 22
+            assert seg.index_len() > 1 && seg.index_len() < 12
+
+            for i in 0..12u64 {
+                let off: u64 = 10 + i
+                let pos_opt: Option<u64> = seg.lookup_position(off)?
+                assert pos_opt is .Some(_)
+                let rec: Record = seg.read(off)?
+                assert rec.offset == off && rec.payload == std.bytes.of_str("rec-$i-val")
+            }
+        }
+
+        // Remove the .index file completely and reopen: recovery must rebuild it
+        std.sys.Fs.remove(idx_path)?
+        assert !std.sys.Fs.exists(idx_path)?
+
+        let reopened: Segment = Segment.open("/seg", 10, cfg)?
+        defer Segment.close_quiet(move reopened)
+        assert reopened.next_offset() == 22
+        assert reopened.index_len() > 1 && reopened.index_len() < 12
+        for i in 0..12u64 {
+            let rec: Record = reopened.read(10 + i)?
+            assert rec.offset == 10 + i && rec.payload == std.bytes.of_str("rec-$i-val")
+        }
+    }
+}
+
+test "segment recovery truncates torn header, torn payload, and corrupt trailing record" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/seg_torn")?
+        let cfg: Config = Config.default().with_index_interval_bytes(32)
+        let lp: str = segment_log_path("/seg_torn", 0)
+        let good_size: u64 = 0
+        {
+            let seg: Segment = Segment.open("/seg_torn", 0, cfg)?
+            defer Segment.close_quiet(move seg)
+            let o0: u64 = seg.append(b"alpha", false)?
+            let o1: u64 = seg.append(b"beta", false)?
+            assert o0 == 0 && o1 == 1
+            good_size = seg.size_bytes()
+        }
+
+        // Case 1: torn header (7 random bytes appended)
+        let raw1: Vec<u8> = std.sys.Fs.read(lp)?
+        raw1.push_bytes(b"\x00\x00\x00\x00\x00\x00\x02")
+        std.sys.Fs.write(lp, raw1)?
+        {
+            let s1: Segment = Segment.open("/seg_torn", 0, cfg)?
+            defer Segment.close_quiet(move s1)
+            assert s1.next_offset() == 2 && s1.size_bytes() == good_size
+            assert s1.recovered_truncated_bytes() == 7
+            assert s1.read(0)?.payload == std.bytes.of_str("alpha")
+            assert s1.read(1)?.payload == std.bytes.of_str("beta")
+        }
+
+        // Case 2: torn payload (valid header claiming 20 bytes, only 5 bytes present)
+        let partial_frame: Vec<u8> = encode_record(2, b"12345678901234567890")
+        let raw2: Vec<u8> = std.sys.Fs.read(lp)?
+        raw2.push_bytes(partial_frame.view_of()[0..(RECORD_HEADER_LEN + 5)])
+        std.sys.Fs.write(lp, raw2)?
+        {
+            let s2: Segment = Segment.open("/seg_torn", 0, cfg)?
+            defer Segment.close_quiet(move s2)
+            assert s2.next_offset() == 2 && s2.size_bytes() == good_size
+            assert s2.recovered_truncated_bytes() == RECORD_HEADER_LEN + 5
+        }
+
+        // Case 3: corrupt trailing record (bad CRC on record 2)
+        let bad_frame: Vec<u8> = encode_record(2, b"corrupt-tail")
+        bad_frame[bad_frame.len() - 1] = bad_frame[bad_frame.len() - 1] ^ 0xffu8
+        let raw3: Vec<u8> = std.sys.Fs.read(lp)?
+        raw3.push_bytes(bad_frame.view_of())
+        std.sys.Fs.write(lp, raw3)?
+        {
+            let s3: Segment = Segment.open("/seg_torn", 0, cfg)?
+            defer Segment.close_quiet(move s3)
+            assert s3.next_offset() == 2 && s3.size_bytes() == good_size
+            assert s3.recovered_truncated_bytes() == bad_frame.len()
+            // New appends continue seamlessly at offset 2
+            let o2: u64 = s3.append(b"gamma", false)?
+            assert o2 == 2 && s3.read(2)?.payload == std.bytes.of_str("gamma")
+        }
+    }
+}
+
+test "segment read detects on-disk payload bitrot via crc32c" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/seg_rot")?
+        let cfg: Config = Config.default()
+        let seg: Segment = Segment.open("/seg_rot", 0, cfg)?
+        defer Segment.close_quiet(move seg)
+        let _ = seg.append(b"clean-one", false)?
+        let _ = seg.append(b"target-two", false)?
+
+        // Flip a byte inside record 1's payload in-place on the backing file
+        let pos_opt: Option<u64> = seg.lookup_position(1)?
+        assert pos_opt is .Some(_)
+        let pos1: u64 = pos_opt ?? 0
+        let lp: str = segment_log_path("/seg_rot", 0)
+        let raw: Vec<u8> = std.sys.Fs.read(lp)?
+        let flipped: [u8; 1] = [raw[pos1 + RECORD_HEADER_LEN] ^ 0x01u8]
+        {
+            let wfd: std.os.Fd = std.sys.Fs.open(lp, std.sys.OpenHow.ReadWrite)?
+            defer close_fd_quiet(move wfd)
+            write_all_at(wfd, pos1 + RECORD_HEADER_LEN, flipped)?
+        }
+
+        // Record 0 still reads cleanly; record 1 fails with CorruptRecord
+        assert seg.read(0)?.payload == std.bytes.of_str("clean-one")
+        let r1: Result<Record, Error> = try { .Ok(seg.read(1)?) } catch { e => .Err(e) }
+        assert r1 is .Err(Error.CorruptRecord { offset: 1, .. })
+    }
+}

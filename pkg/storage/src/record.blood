@@ -1,0 +1,86 @@
+namespace nomak.storage
+
+/// Fixed size of the on-disk record frame header in bytes:
+/// `[offset: u64 BE (8B)][payload_len: u32 BE (4B)][crc32c: u32 BE (4B)]`.
+pub const RECORD_HEADER_LEN: u64 = 16
+
+/// Decoded on-disk header of a framed commit-log record.
+@derive(Copy, Eq)
+pub struct RecordHeader {
+    pub offset: u64
+    pub payload_len: u32
+    pub crc: u32
+}
+
+/// A single commit-log record paired with its assigned offset.
+@derive(Eq)
+pub struct Record {
+    pub offset: u64
+    pub payload: Vec<u8>
+}
+
+/// Total on-disk byte length of a framed record with `payload_len` payload bytes.
+pub fn frame_size(payload_len: u64) -> u64 {
+    RECORD_HEADER_LEN + payload_len
+}
+
+/// Computes the CRC-32C checksum covering `[offset: u64 BE][payload_len: u32 BE]` followed by `payload`.
+pub fn compute_record_crc(offset: u64, payload: [u8]) -> u32 {
+    let prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12)
+    prefix.push_u64_be(offset)
+    prefix.push_u32_be(payload.len().to_u32())
+    let head_crc: u32 = std.hash.crc32c(prefix.view_of())
+    std.hash.crc32c_from(head_crc, payload)
+}
+
+/// Encodes one framed record (`[offset: u64 BE][payload_len: u32 BE][crc32c: u32 BE][payload]`)
+/// into `out`.
+pub fn encode_record_into(offset: u64, payload: [u8], mut out: std.bytes.Bytes) {
+    let crc: u32 = compute_record_crc(offset, payload)
+    out.push_u64_be(offset)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_u32_be(crc)
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Encodes one framed record into a newly allocated `Vec<u8>`.
+pub fn encode_record(offset: u64, payload: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame_size(payload.len()))
+    encode_record_into(offset, payload, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a 16-byte record header from `bytes` starting at `at`.
+pub fn decode_header_at(bytes: [u8], at: u64) -> RecordHeader fails { Error } {
+    if at > bytes.len() || bytes.len() - at < RECORD_HEADER_LEN {
+        fail Error.CorruptRecord { offset: 0, position: at, reason: "truncated record header" }
+    }
+    let offset: u64 = std.bytes.load_u64_be(bytes, at)
+    let payload_len: u32 = std.bytes.load_u32_be(bytes, at + 8)
+    let crc: u32 = std.bytes.load_u32_be(bytes, at + 12)
+    RecordHeader { offset, payload_len, crc }
+}
+
+/// Decodes and CRC-32C verifies a complete framed record starting at byte `at` in `bytes`.
+/// Returns `(record, next_position)`.
+pub fn decode_record_at(bytes: [u8], at: u64) -> (Record, u64) fails { Error } {
+    let hdr: RecordHeader = decode_header_at(bytes, at)?
+    let payload_start: u64 = at + RECORD_HEADER_LEN
+    let plen: u64 = hdr.payload_len.to_u64()
+    if plen > bytes.len() - payload_start {
+        fail Error.CorruptRecord { offset: hdr.offset, position: at, reason: "truncated record payload" }
+    }
+    let payload_end: u64 = payload_start + plen
+    let payload_slice: [u8] = bytes[payload_start..payload_end]
+    let actual_crc: u32 = compute_record_crc(hdr.offset, payload_slice)
+    if actual_crc != hdr.crc {
+        fail Error.CorruptRecord { offset: hdr.offset, position: at, reason: "crc32c mismatch" }
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+    if plen > 0 {
+        payload.push_bytes(payload_slice)
+    }
+    (Record { offset: hdr.offset, payload }, payload_end)
+}

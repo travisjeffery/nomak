@@ -1,0 +1,103 @@
+namespace nomak.storage
+
+test "sparse offset index binary-searches exact, floor, before-first, and after-last offsets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx")?
+        {
+            let idx: OffsetIndex = OffsetIndex.open("/idx/00000000000000000100.index", 100)?
+            defer OffsetIndex.close_quiet(move idx)
+            assert idx.is_empty() && idx.lookup(100) == 0 && idx.lookup_entry(100) is .None
+
+            idx.append(100, 0)?
+            idx.append(105, 250)?
+            idx.append(112, 600)?
+            idx.append(120, 1_100)?
+            // Non-increasing relative offset is ignored cleanly
+            idx.append(120, 9_999)?
+            idx.append(115, 9_999)?
+            assert idx.len() == 4
+
+            // Below base offset
+            assert idx.lookup(50) == 0 && idx.lookup_entry(50) is .None
+            // Exact matches
+            assert idx.lookup(100) == 0
+            assert idx.lookup(105) == 250
+            assert idx.lookup(112) == 600
+            assert idx.lookup(120) == 1_100
+            // Floor matches between sparse entries
+            assert idx.lookup(101) == 0
+            assert idx.lookup(104) == 0
+            assert idx.lookup(106) == 250
+            assert idx.lookup(111) == 250
+            assert idx.lookup(119) == 600
+            // Beyond last entry
+            assert idx.lookup(500) == 1_100
+        }
+
+        // Reopen and confirm persistence
+        let idx2: OffsetIndex = OffsetIndex.open("/idx/00000000000000000100.index", 100)?
+        defer OffsetIndex.close_quiet(move idx2)
+        assert idx2.len() == 4
+        assert idx2.lookup(111) == 250 && idx2.lookup(120) == 1_100
+    }
+}
+
+test "sparse offset index truncates torn trailing bytes on reopen and supports truncate_from" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx2")?
+        let p: str = "/idx2/00000000000000000000.index"
+        {
+            let idx: OffsetIndex = OffsetIndex.open(p, 0)?
+            defer OffsetIndex.close_quiet(move idx)
+            idx.append(0, 0)?
+            idx.append(4, 128)?
+            idx.append(8, 256)?
+            idx.append(12, 384)?
+        }
+
+        // Append 5 torn trailing bytes to simulate a crash mid-entry
+        let raw: Vec<u8> = std.sys.Fs.read(p)?
+        raw.push(0xdeu8)
+        raw.push(0xadu8)
+        raw.push(0xbeu8)
+        raw.push(0xefu8)
+        raw.push(0x01u8)
+        std.sys.Fs.write(p, raw)?
+
+        let idx2: OffsetIndex = OffsetIndex.open(p, 0)?
+        defer OffsetIndex.close_quiet(move idx2)
+        assert idx2.len() == 4
+        assert idx2.lookup(12) == 384
+        // File length on disk should be truncated back to 4 * 8 = 32 bytes
+        let st: std.sys.Stat = std.sys.Fs.stat(p)?
+        assert st.len == 32
+
+        // Truncate entries >= 8 -> keeps offsets 0 and 4
+        idx2.truncate_from(8)?
+        assert idx2.len() == 2
+        assert idx2.lookup(4) == 128 && idx2.lookup(8) == 128
+        let st2: std.sys.Stat = std.sys.Fs.stat(p)?
+        assert st2.len == 16
+
+        // Truncate to base_offset clears index
+        idx2.truncate_from(0)?
+        assert idx2.is_empty()
+        let st3: std.sys.Stat = std.sys.Fs.stat(p)?
+        assert st3.len == 0
+    }
+}
+
+test "sparse offset index rejects offset preceding base_offset" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx3")?
+        let idx: OffsetIndex = OffsetIndex.open("/idx3/00000000000000000050.index", 50)?
+        defer OffsetIndex.close_quiet(move idx)
+        let res: Result<(), Error> = try {
+            idx.append(49, 0)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        assert res is .Err(Error.InvalidOffset { .. })
+    }
+}

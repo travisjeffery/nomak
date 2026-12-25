@@ -1,0 +1,93 @@
+namespace nomak.storage
+
+priv fn bytes_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    if src.len() > 0 {
+        out.push_bytes(src)
+    }
+    out
+}
+
+test "record encode and decode round-trips empty, small, binary, and large payloads" {
+    let empty: Vec<u8> = encode_record(0, b"")
+    assert empty.len() == RECORD_HEADER_LEN
+    let (r0, next0) = decode_record_at(empty.view_of(), 0)?
+    assert r0.offset == 0 && r0.payload.is_empty() && next0 == RECORD_HEADER_LEN
+
+    let small: Vec<u8> = encode_record(42, b"hello nomak")
+    let (r1, next1) = decode_record_at(small.view_of(), 0)?
+    assert r1.offset == 42 && r1.payload == bytes_vec(b"hello nomak") && next1 == small.len()
+
+    let bin: Vec<u8> = encode_record(999_999, b"\x00\xff\x01\xfe\x7f\x80")
+    let (r2, next2) = decode_record_at(bin.view_of(), 0)?
+    assert r2.offset == 999_999 && r2.payload == bytes_vec(b"\x00\xff\x01\xfe\x7f\x80") && next2 == bin.len()
+
+    let large_payload: Vec<u8> = Vec.with_capacity<u8>(4_096)
+    for i in 0..4_096u64 {
+        large_payload.push(((i * 31 + 7) & 255).to_u8())
+    }
+    let large: Vec<u8> = encode_record(100, large_payload.view_of())
+    let (r3, next3) = decode_record_at(large.view_of(), 0)?
+    assert r3.offset == 100 && r3.payload == large_payload && next3 == large.len()
+}
+
+test "record stream decodes back-to-back frames sequentially" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_record_into(10, b"first", mut stream)
+    encode_record_into(11, b"", mut stream)
+    encode_record_into(12, b"third record", mut stream)
+
+    let data: [u8] = stream.view_of()
+    let (r0, p1) = decode_record_at(data, 0)?
+    let (r1, p2) = decode_record_at(data, p1)?
+    let (r2, p3) = decode_record_at(data, p2)?
+    assert r0.offset == 10 && r0.payload == bytes_vec(b"first")
+    assert r1.offset == 11 && r1.payload.is_empty()
+    assert r2.offset == 12 && r2.payload == bytes_vec(b"third record")
+    assert p3 == data.len()
+}
+
+test "record decode detects single-bit corruption in offset, length, crc, and payload" {
+    let orig: Vec<u8> = encode_record(7, b"integrity-check")
+
+    // Corrupt offset byte
+    let bad_off: Vec<u8> = orig.clone()
+    bad_off[7] = bad_off[7] ^ 1u8
+    let r_off: Result<(Record, u64), Error> = try { .Ok(decode_record_at(bad_off.view_of(), 0)?) } catch { e => .Err(e) }
+    assert r_off is .Err(Error.CorruptRecord { .. })
+
+    // Corrupt payload_len byte
+    let bad_len: Vec<u8> = orig.clone()
+    bad_len[11] = bad_len[11] ^ 1u8
+    let r_len: Result<(Record, u64), Error> = try { .Ok(decode_record_at(bad_len.view_of(), 0)?) } catch { e => .Err(e) }
+    assert r_len is .Err(Error.CorruptRecord { .. })
+
+    // Corrupt crc byte
+    let bad_crc: Vec<u8> = orig.clone()
+    bad_crc[15] = bad_crc[15] ^ 0x80u8
+    let r_crc: Result<(Record, u64), Error> = try { .Ok(decode_record_at(bad_crc.view_of(), 0)?) } catch { e => .Err(e) }
+    assert r_crc is .Err(Error.CorruptRecord { .. })
+
+    // Corrupt payload byte
+    let bad_body: Vec<u8> = orig.clone()
+    bad_body[16] = bad_body[16] ^ 0x01u8
+    let r_body: Result<(Record, u64), Error> = try { .Ok(decode_record_at(bad_body.view_of(), 0)?) } catch { e => .Err(e) }
+    assert r_body is .Err(Error.CorruptRecord { .. })
+}
+
+test "record decode rejects truncated header and truncated payload" {
+    let full: Vec<u8> = encode_record(5, b"payload")
+    let short_hdr: Result<(Record, u64), Error> = try {
+        .Ok(decode_record_at(full.view_of()[0..10], 0)?)
+    } catch {
+        e => .Err(e)
+    }
+    assert short_hdr is .Err(Error.CorruptRecord { .. })
+
+    let short_body: Result<(Record, u64), Error> = try {
+        .Ok(decode_record_at(full.view_of()[0..(full.len() - 1)], 0)?)
+    } catch {
+        e => .Err(e)
+    }
+    assert short_body is .Err(Error.CorruptRecord { .. })
+}
