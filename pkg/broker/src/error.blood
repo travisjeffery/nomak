@@ -1,0 +1,45 @@
+namespace nomak.broker
+
+/// Typed errors raised by broker initialization, metadata persistence, storage, or server I/O.
+@derive(Eq)
+pub enum Error {
+    InvalidConfig { reason: str }
+    Storage { error: nomak.storage.Error }
+    Protocol { error: nomak.protocol.Error }
+    CorruptMetadata { path: str, reason: str }
+    Io { kind: std.sys.IoKind, path: str }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .InvalidConfig { reason } => {
+                out.push("invalid broker config: $reason")
+            }
+            .Storage { error } => {
+                out.push("storage error: $error")
+            }
+            .Protocol { error } => {
+                out.push("protocol error: $error")
+            }
+            .CorruptMetadata { path, reason } => {
+                out.push("corrupt broker metadata ($path): $reason")
+            }
+            .Io { kind, path } => {
+                out.push("io error ($kind) on $path")
+            }
+        }
+    }
+}
+
+priv fn wrap_io(e: std.sys.IoError) -> Error {
+    Error.Io { kind: e.kind, path: e.path.clone() }
+}
+
+priv fn wrap_storage(e: nomak.storage.Error) -> Error {
+    Error.Storage { error: e.clone() }
+}
+
+priv fn wrap_protocol(e: nomak.protocol.Error) -> Error {
+    Error.Protocol { error: e.clone() }
+}

@@ -9,7 +9,7 @@ test "cli demo runs cleanly and reports recovered records" {
 }
 
 test "cli dispatch append, info, read, range, and truncate work end-to-end" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
         assert dispatch(["append", "/cli", "hello"])? == 0
         assert dispatch(["append", "/cli", "world"])? == 0
         assert dispatch(["info", "/cli"])? == 0
@@ -17,5 +17,76 @@ test "cli dispatch append, info, read, range, and truncate work end-to-end" {
         assert dispatch(["range", "/cli", "0", "10"])? == 0
         assert dispatch(["truncate", "/cli", "1"])? == 0
         assert dispatch(["help"])? == 0
+    }
+}
+
+test "parse_serve_config parses defaults and explicit serve CLI flags" {
+    let def_cfg: nomak.broker.Config = parse_serve_config([])?
+    assert def_cfg.broker_id == 0
+    assert def_cfg.advertised_host == "127.0.0.1"
+    assert def_cfg.auto_create_topics
+    assert def_cfg.default_partitions == 1
+
+    let custom: nomak.broker.Config = parse_serve_config([
+        "--listen", "0.0.0.0:19092",
+        "--broker-id", "5",
+        "--cluster-id", "dev-cluster",
+        "--data-dir", "/tmp/nomak-test",
+        "--no-auto-create-topics",
+        "--default-partitions", "4",
+        "--max-frame-size", "1048576",
+        "--sync-on-append",
+    ])?
+    assert custom.listen_addr.port() == 19092u16
+    assert custom.advertised_host == "127.0.0.1"
+    assert custom.broker_id == 5
+    assert custom.cluster_id == "dev-cluster"
+    assert custom.data_dir == "/tmp/nomak-test"
+    assert !custom.auto_create_topics
+    assert custom.default_partitions == 4
+    assert custom.max_frame_size == 1_048_576
+    assert custom.storage.sync_on_append
+
+    let explicit_adv: nomak.broker.Config = parse_serve_config([
+        "--listen", "127.0.0.1:0",
+        "--advertised-host", "broker.local",
+        "--advertised-port", "9093",
+    ])?
+    assert explicit_adv.advertised_host == "broker.local"
+    assert explicit_adv.advertised_port == 9093
+
+    let bad_flag: Result<nomak.broker.Config, nomak.broker.Error> = try {
+        .Ok(parse_serve_config(["--unknown-flag"])?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bad_flag is .Err(_)
+
+    let bad_addr: Result<nomak.broker.Config, nomak.broker.Error> = try {
+        .Ok(parse_serve_config(["--listen", "not-an-addr"])?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bad_addr is .Err(_)
+}
+
+priv layer ImmediateTermSignal: std.sys.Signals needs { std.sys.Signals } {
+    fn try_recv(_w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        .Some(std.sys.Signal.Term)
+    }
+    ..
+}
+
+test "cli serve starts on loopback ephemeral port and exits cleanly on SIGTERM" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
+        provide { ImmediateTermSignal } {
+            let rc: u8 = dispatch([
+                "serve",
+                "--listen", "127.0.0.1:0",
+                "--data-dir", "/serve-smoke",
+                "--broker-id", "2",
+            ])?
+            assert rc == 0
+        }
     }
 }

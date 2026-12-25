@@ -1,0 +1,121 @@
+namespace nomak.broker
+
+/// Default broker TCP listen port (standard Kafka plaintext port).
+pub const DEFAULT_PORT: u16 = 9092u16
+
+/// Default broker node identifier.
+pub const DEFAULT_BROKER_ID: i32 = 0
+
+/// Default cluster identifier advertised in `MetadataResponse` (v2+).
+pub const DEFAULT_CLUSTER_ID: str = "nomak-cluster-1"
+
+/// Default advertised host returned in `MetadataResponse`.
+pub const DEFAULT_ADVERTISED_HOST: str = "127.0.0.1"
+
+/// Default data directory for persistent broker metadata and topic-partition logs.
+pub const DEFAULT_DATA_DIR: str = "./nomak-data"
+
+/// Default partition count for auto-created topics and `CreateTopics` sentinel `-1`.
+pub const DEFAULT_PARTITIONS: i32 = 1
+
+/// Upper bound on partitions per topic for a single broker.
+pub const MAX_PARTITIONS_PER_TOPIC: i32 = 1024
+
+/// Configuration for a single-node [[Broker]] and [[Server]].
+@derive(Eq)
+pub struct Config {
+    pub broker_id: i32 = DEFAULT_BROKER_ID
+    pub cluster_id: str = DEFAULT_CLUSTER_ID
+    pub listen_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(DEFAULT_PORT)
+    pub advertised_host: str = DEFAULT_ADVERTISED_HOST
+    /// Port advertised in `MetadataResponse`. `0` inherits the bound listener port.
+    pub advertised_port: i32 = 0
+    pub data_dir: str = DEFAULT_DATA_DIR
+    pub auto_create_topics: bool = true
+    pub default_partitions: i32 = DEFAULT_PARTITIONS
+    pub max_frame_size: u64 = nomak.protocol.DEFAULT_MAX_FRAME_SIZE
+    pub storage: nomak.storage.Config = nomak.storage.Config.default()
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn Config.with_broker_id(c: Config, broker_id: i32) -> Config {
+    Config { broker_id, ..c.clone() }
+}
+
+pub fn Config.with_cluster_id(c: Config, cluster_id: str) -> Config {
+    Config { cluster_id: cluster_id.clone(), ..c.clone() }
+}
+
+pub fn Config.with_listen_addr(c: Config, listen_addr: std.sys.SocketAddr) -> Config {
+    Config { listen_addr, ..c.clone() }
+}
+
+pub fn Config.with_advertised_host(c: Config, advertised_host: str) -> Config {
+    Config { advertised_host: advertised_host.clone(), ..c.clone() }
+}
+
+pub fn Config.with_advertised_port(c: Config, advertised_port: i32) -> Config {
+    Config { advertised_port, ..c.clone() }
+}
+
+pub fn Config.with_data_dir(c: Config, data_dir: str) -> Config {
+    Config { data_dir: data_dir.clone(), ..c.clone() }
+}
+
+pub fn Config.with_auto_create_topics(c: Config, auto_create_topics: bool) -> Config {
+    Config { auto_create_topics, ..c.clone() }
+}
+
+pub fn Config.with_default_partitions(c: Config, default_partitions: i32) -> Config {
+    Config { default_partitions, ..c.clone() }
+}
+
+pub fn Config.with_max_frame_size(c: Config, max_frame_size: u64) -> Config {
+    Config { max_frame_size, ..c.clone() }
+}
+
+pub fn Config.with_storage(c: Config, storage: nomak.storage.Config) -> Config {
+    Config { storage, ..c.clone() }
+}
+
+/// Returns the port advertised in `MetadataResponse`, falling back to `listen_addr.port()`.
+pub fn Config.effective_advertised_port(c: Config) -> i32 {
+    if c.advertised_port > 0 {
+        c.advertised_port
+    } else {
+        c.listen_addr.port().to_i32()
+    }
+}
+
+/// Validates all broker configuration fields and nested storage configuration.
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.broker_id < 0 {
+        fail Error.InvalidConfig { reason: "broker_id must be non-negative" }
+    }
+    if c.cluster_id.is_empty() {
+        fail Error.InvalidConfig { reason: "cluster_id must not be empty" }
+    }
+    if c.advertised_host.is_empty() {
+        fail Error.InvalidConfig { reason: "advertised_host must not be empty" }
+    }
+    if c.advertised_port < 0 || c.advertised_port > 65535 {
+        fail Error.InvalidConfig { reason: "advertised_port must be in 0..=65535" }
+    }
+    if c.data_dir.is_empty() {
+        fail Error.InvalidConfig { reason: "data_dir must not be empty" }
+    }
+    if c.default_partitions < 1 || c.default_partitions > MAX_PARTITIONS_PER_TOPIC {
+        fail Error.InvalidConfig { reason: "default_partitions must be in 1..=$MAX_PARTITIONS_PER_TOPIC" }
+    }
+    if c.max_frame_size < 64 {
+        fail Error.InvalidConfig { reason: "max_frame_size must be at least 64 bytes" }
+    }
+    try {
+        c.storage.validate()?
+    } catch {
+        e => fail wrap_storage(e)
+    }
+}

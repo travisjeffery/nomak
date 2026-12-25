@@ -1,0 +1,163 @@
+namespace nomak.broker
+
+/// Filename of the broker's durable JSON metadata file inside `data_dir`.
+pub const METADATA_FILE_NAME: str = "metadata.json"
+
+/// Current on-disk broker metadata schema version.
+pub const METADATA_FORMAT_VERSION: u32 = 1u32
+
+/// Maximum length of a valid Kafka topic name.
+pub const MAX_TOPIC_NAME_LEN: u64 = 249
+
+/// Persisted topic record written to `<data_dir>/metadata.json`.
+@derive(Eq, std.Json)
+pub struct PersistedTopic {
+    pub name: str
+    pub topic_id_hex: str
+    pub num_partitions: i32
+}
+
+/// Durable broker metadata persisted across restarts in `<data_dir>/metadata.json`.
+@derive(Eq, std.Json)
+pub struct PersistedMetadata {
+    pub version: u32 = METADATA_FORMAT_VERSION
+    pub broker_id: i32 = DEFAULT_BROKER_ID
+    pub cluster_id: str = DEFAULT_CLUSTER_ID
+    pub topics: Vec<PersistedTopic> = []
+}
+
+/// Validates a Kafka topic name (`[a-zA-Z0-9._-]`, non-empty, <= 249 bytes, not `.` or `..`).
+///
+/// Enforcing Kafka's character set also prevents path traversal when mapping topic names to
+/// `<data_dir>/topics/<topic>/<partition>` directories.
+pub fn is_valid_topic_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_TOPIC_NAME_LEN || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '_'
+            || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes a deterministic, non-zero RFC 9562 UUIDv8 for `topic_name` using BLAKE3 key derivation.
+pub fn topic_uuid(topic_name: str) -> nomak.protocol.Uuid {
+    let digest: [u8; 32] = std.hash.blake3_derive_key("nomak.topic.uuid.v1", std.bytes.of_str(topic_name))
+    let raw: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        raw[i] = digest[i]
+    }
+    raw[6] = (raw[6] & 0x0fu8) | 0x80u8
+    raw[8] = (raw[8] & 0x3fu8) | 0x80u8
+    nomak.protocol.Uuid.from_bytes(raw)
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn parse_hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(10u8 + (c - 'a'))
+    } else if c >= 'A' && c <= 'F' {
+        .Some(10u8 + (c - 'A'))
+    } else {
+        .None
+    }
+}
+
+/// Formats a 16-byte `Uuid` as a 32-character lowercase hexadecimal string.
+pub fn uuid_to_hex(u: nomak.protocol.Uuid) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16u64 {
+        let b: u8 = u.bytes[i]
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parses a 32-character hexadecimal string back into a 16-byte `Uuid`.
+pub fn uuid_from_hex(hex: str, path: str) -> nomak.protocol.Uuid fails { Error } {
+    if hex.len() != 32 {
+        fail Error.CorruptMetadata { path: path.clone(), reason: "invalid topic_id_hex length: ${hex.len()}" }
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        let .Some(hi) = parse_hex_nibble(hex.byte(i * 2)) else {
+            fail Error.CorruptMetadata { path: path.clone(), reason: "invalid hex digit in topic_id_hex" }
+        }
+        let .Some(lo) = parse_hex_nibble(hex.byte(i * 2 + 1)) else {
+            fail Error.CorruptMetadata { path: path.clone(), reason: "invalid hex digit in topic_id_hex" }
+        }
+        raw[i] = (hi << 4u8) | lo
+    }
+    nomak.protocol.Uuid.from_bytes(raw)
+}
+
+/// Path to `<data_dir>/metadata.json`.
+pub fn metadata_path(data_dir: str) -> str {
+    std.path.join(data_dir, METADATA_FILE_NAME)
+}
+
+/// Path to a partition's `CommitLog` directory: `<data_dir>/topics/<topic>/<partition>`.
+pub fn partition_dir(data_dir: str, topic: str, partition: i32) -> str {
+    let topics_dir: str = std.path.join(data_dir, "topics")
+    let topic_dir: str = std.path.join(topics_dir, topic)
+    std.path.join(topic_dir, "$partition")
+}
+
+/// Loads `<data_dir>/metadata.json` if it exists, or returns `.None` on a fresh data directory.
+pub fn load_metadata(data_dir: str) -> Option<PersistedMetadata> needs { std.sys.Fs } fails { Error } {
+    let path: str = metadata_path(data_dir)
+    let has_file: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if !has_file {
+        return .None
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io { kind, path: ep }
+        std.Malformed { .. } => fail Error.CorruptMetadata { path, reason: "metadata file is not valid UTF-8" }
+    }
+    let meta: PersistedMetadata = try {
+        std.json.decode<PersistedMetadata>(text)?
+    } catch {
+        std.json.Bad { .. } => fail Error.CorruptMetadata { path, reason: "metadata file is not valid JSON" }
+    }
+    if meta.version != METADATA_FORMAT_VERSION {
+        fail Error.CorruptMetadata { path, reason: "unsupported metadata version ${meta.version}" }
+    }
+    .Some(meta)
+}
+
+/// Atomically persists `meta` to `<data_dir>/metadata.json` (durable atomic replace under `SystemFs`).
+pub fn save_metadata(data_dir: str, meta: PersistedMetadata) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let path: str = metadata_path(data_dir)
+    let encoded: str = std.json.encode<PersistedMetadata>(meta)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}

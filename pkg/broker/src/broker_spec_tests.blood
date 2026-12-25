@@ -1,0 +1,709 @@
+namespace nomak.broker
+
+/// Abstract per-partition model state for `verify.spec` broker model checking.
+@derive(Eq, Hash)
+priv struct ModelPartitionState {
+    next_offset: i64
+    batch_base_offsets: Vec<i64>
+    batch_sizes: Vec<i32>
+}
+
+/// Abstract broker state covering up to two topics (`alpha` with 2 partitions, `beta` with 1
+/// partition) and persistence integrity across restarts.
+@derive(Eq, Hash)
+priv struct BrokerModelState {
+    alpha_exists: bool
+    beta_exists: bool
+    alpha_p0: ModelPartitionState
+    alpha_p1: ModelPartitionState
+    beta_p0: ModelPartitionState
+    uuids_stable: bool
+    restart_intact: bool
+}
+
+/// Bounded broker actions: explicit create, metadata auto-create, produce 1- or 2-record batch,
+/// and broker close+reopen restart.
+@derive(Copy, Eq, Hash)
+priv enum BrokerAction {
+    CreateAlpha
+    AutoCreateBeta
+    Produce { topic_slot: u8, partition: i32, count: i32 }
+    Restart
+}
+
+/// Bounded specification model for `verify.spec` exhaustive BFS and SUT conformance.
+@derive(Copy)
+priv struct BrokerModel {
+    max_total_batches: u64
+}
+
+/// Intentionally broken mutant that drops offsets on restart, proving `verify.breaks` catches it.
+@derive(Copy)
+priv struct BrokenRestartBrokerModel {
+    max_total_batches: u64
+}
+
+priv fn empty_model_partition() -> ModelPartitionState {
+    ModelPartitionState {
+        next_offset: 0,
+        batch_base_offsets: [],
+        batch_sizes: [],
+    }
+}
+
+priv fn initial_broker_state() -> BrokerModelState {
+    BrokerModelState {
+        alpha_exists: false,
+        beta_exists: false,
+        alpha_p0: empty_model_partition(),
+        alpha_p1: empty_model_partition(),
+        beta_p0: empty_model_partition(),
+        uuids_stable: true,
+        restart_intact: true,
+    }
+}
+
+priv fn total_model_batches(s: BrokerModelState) -> u64 {
+    s.alpha_p0.batch_sizes.len() + s.alpha_p1.batch_sizes.len() + s.beta_p0.batch_sizes.len()
+}
+
+priv fn broker_action_name(a: BrokerAction) -> str {
+    match a {
+        .CreateAlpha => "create(alpha,2)"
+        .AutoCreateBeta => "autocreate(beta,1)"
+        .Produce { topic_slot, partition, count } => "produce(t=$topic_slot,p=$partition,n=$count)"
+        .Restart => "restart"
+    }
+}
+
+priv fn append_model_partition(p: ModelPartitionState, count: i32) -> ModelPartitionState {
+    let bases: Vec<i64> = p.batch_base_offsets.clone()
+    let sizes: Vec<i32> = p.batch_sizes.clone()
+    bases.push(p.next_offset)
+    sizes.push(count)
+    ModelPartitionState {
+        next_offset: p.next_offset + count.to_i64(),
+        batch_base_offsets: bases,
+        batch_sizes: sizes,
+    }
+}
+
+priv fn broker_model_init(mut out: Vec<BrokerModelState>) {
+    out.push(initial_broker_state())
+}
+
+priv fn broker_model_actions(max_total_batches: u64, s: BrokerModelState, mut out: Vec<BrokerAction>) {
+    if !s.alpha_exists {
+        out.push(BrokerAction.CreateAlpha)
+    }
+    if !s.beta_exists {
+        out.push(BrokerAction.AutoCreateBeta)
+    }
+    if total_model_batches(s) < max_total_batches {
+        if s.alpha_exists {
+            out.push(BrokerAction.Produce { topic_slot: 0u8, partition: 0, count: 1 })
+            out.push(BrokerAction.Produce { topic_slot: 0u8, partition: 1, count: 2 })
+        }
+        if s.beta_exists {
+            out.push(BrokerAction.Produce { topic_slot: 1u8, partition: 0, count: 2 })
+        }
+    }
+    if s.alpha_exists || s.beta_exists {
+        out.push(BrokerAction.Restart)
+    }
+}
+
+priv fn broker_model_step(max_total_batches: u64, s: BrokerModelState, a: BrokerAction) -> Option<BrokerModelState> {
+    match a {
+        .CreateAlpha => {
+            if s.alpha_exists { return .None }
+            .Some(BrokerModelState { alpha_exists: true, ..s.clone() })
+        }
+        .AutoCreateBeta => {
+            if s.beta_exists { return .None }
+            .Some(BrokerModelState { beta_exists: true, ..s.clone() })
+        }
+        .Produce { topic_slot, partition, count } => {
+            if total_model_batches(s) >= max_total_batches || count <= 0 {
+                return .None
+            }
+            if topic_slot == 0u8 {
+                if !s.alpha_exists { return .None }
+                if partition == 0 {
+                    .Some(BrokerModelState { alpha_p0: append_model_partition(s.alpha_p0, count), ..s.clone() })
+                } else if partition == 1 {
+                    .Some(BrokerModelState { alpha_p1: append_model_partition(s.alpha_p1, count), ..s.clone() })
+                } else {
+                    .None
+                }
+            } else if topic_slot == 1u8 {
+                if !s.beta_exists || partition != 0 { return .None }
+                .Some(BrokerModelState { beta_p0: append_model_partition(s.beta_p0, count), ..s.clone() })
+            } else {
+                .None
+            }
+        }
+        .Restart => {
+            if !s.alpha_exists && !s.beta_exists { return .None }
+            .Some(s.clone())
+        }
+    }
+}
+
+priv fn check_partition_invariant(p: ModelPartitionState, mut broken: Vec<verify.FailureId>) {
+    if p.batch_base_offsets.len() != p.batch_sizes.len() {
+        broken.push(verify.FailureId.invariant("broker", verify.FailureKind.Custom("batch-index-len-mismatch")))
+        return
+    }
+    let expected_off: i64 = 0
+    for i in 0..p.batch_base_offsets.len() {
+        if p.batch_base_offsets[i] != expected_off {
+            broken.push(verify.FailureId.invariant("broker", verify.FailureKind.Custom("non-contiguous-kafka-offset")))
+            return
+        }
+        if p.batch_sizes[i] <= 0 {
+            broken.push(verify.FailureId.invariant("broker", verify.FailureKind.Custom("non-positive-batch-size")))
+            return
+        }
+        expected_off += p.batch_sizes[i].to_i64()
+    }
+    if p.next_offset != expected_off {
+        broken.push(verify.FailureId.invariant("broker", verify.FailureKind.Custom("hw-offset-sum-mismatch")))
+    }
+}
+
+priv fn broker_model_check(s: BrokerModelState, mut broken: Vec<verify.FailureId>) {
+    if !s.alpha_exists && (s.alpha_p0.next_offset != 0 || s.alpha_p1.next_offset != 0) {
+        broken.push(verify.FailureId.invariant("broker", verify.FailureKind.Custom("phantom-topic-offsets")))
+    }
+    if !s.beta_exists && s.beta_p0.next_offset != 0 {
+        broken.push(verify.FailureId.invariant("broker", verify.FailureKind.Custom("phantom-topic-offsets")))
+    }
+    check_partition_invariant(s.alpha_p0, mut broken)
+    check_partition_invariant(s.alpha_p1, mut broken)
+    check_partition_invariant(s.beta_p0, mut broken)
+    if !s.uuids_stable {
+        broken.push(verify.FailureId.invariant("broker", verify.FailureKind.Custom("unstable-topic-uuid")))
+    }
+    if !s.restart_intact {
+        broken.push(verify.FailureId.invariant("broker", verify.FailureKind.Custom("restart-lost-state")))
+    }
+}
+
+impl verify.Named<BrokerAction> for BrokerModel {
+    fn action_name(_m: Self, a: BrokerAction) -> str { broker_action_name(a) }
+}
+
+impl verify.Model<BrokerModelState, BrokerAction> for BrokerModel {
+    fn init(_m: Self, mut out: Vec<BrokerModelState>) { broker_model_init(mut out) }
+    fn actions(m: Self, s: BrokerModelState, mut out: Vec<BrokerAction>) { broker_model_actions(m.max_total_batches, s, mut out) }
+    fn step(m: Self, s: BrokerModelState, a: BrokerAction) -> Option<BrokerModelState> { broker_model_step(m.max_total_batches, s, a) }
+    fn check(_m: Self, s: BrokerModelState, mut broken: Vec<verify.FailureId>) { broker_model_check(s, mut broken) }
+}
+
+impl verify.Named<BrokerAction> for BrokenRestartBrokerModel {
+    fn action_name(_m: Self, a: BrokerAction) -> str { broker_action_name(a) }
+}
+
+impl verify.Model<BrokerModelState, BrokerAction> for BrokenRestartBrokerModel {
+    fn init(_m: Self, mut out: Vec<BrokerModelState>) { broker_model_init(mut out) }
+    fn actions(m: Self, s: BrokerModelState, mut out: Vec<BrokerAction>) { broker_model_actions(m.max_total_batches, s, mut out) }
+    fn step(m: Self, s: BrokerModelState, a: BrokerAction) -> Option<BrokerModelState> {
+        match a {
+            .Restart => {
+                if !s.alpha_exists && !s.beta_exists { return .None }
+                // Planted bug: drops next_offset to 0 on restart while keeping recorded batches.
+                .Some(BrokerModelState {
+                    alpha_p0: ModelPartitionState { next_offset: 0, ..s.alpha_p0.clone() },
+                    ..s.clone()
+                })
+            }
+            _ => broker_model_step(m.max_total_batches, s, a)
+        }
+    }
+    fn check(_m: Self, s: BrokerModelState, mut broken: Vec<verify.FailureId>) { broker_model_check(s, mut broken) }
+}
+
+/// Real `Broker` SUT for `verify.spec.conform`, replaying every transition over `std.sys.MemFs`.
+priv struct BrokerSut {
+    history: Vec<BrokerAction>
+    observed: BrokerModelState
+}
+
+priv fn close_opt_broker(move slot: Option<Broker>) needs { std.sys.Fs } {
+    match move slot {
+        .Some(b) => Broker.close_quiet(move b)
+        .None => ()
+    }
+}
+
+priv fn put_opt_broker(mut slot: Option<Broker>, move b: Broker) needs { std.sys.Fs } {
+    let old: Option<Broker> = std.mem.replace(mut slot, .Some(move b))
+    close_opt_broker(move old)
+}
+
+priv fn observe_real_partition(
+    b: Broker,
+    topic: str,
+    partition: i32,
+) -> ModelPartitionState needs { std.sys.Fs } fails { Error } {
+    let lo: nomak.protocol.ListOffsetsResponse = b.handle_list_offsets(
+        nomak.protocol.ListOffsetsRequest {
+            topics: [nomak.protocol.ListOffsetsTopic {
+                name: topic.clone(),
+                partitions: [
+                    nomak.protocol.ListOffsetsPartition { partition_index: partition, timestamp: nomak.protocol.LIST_OFFSETS_EARLIEST_TIMESTAMP },
+                    nomak.protocol.ListOffsetsPartition { partition_index: partition, timestamp: nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP },
+                ],
+            }],
+        },
+        7i16,
+    )
+    let earliest: i64 = lo.topics[0].partitions[0].offset
+    let latest: i64 = lo.topics[0].partitions[1].offset
+    if earliest != 0 {
+        fail Error.CorruptMetadata { path: topic.clone(), reason: "unexpected earliest offset $earliest" }
+    }
+
+    let fr: nomak.protocol.FetchResponse = b.handle_fetch(
+        nomak.protocol.FetchRequest {
+            topics: [nomak.protocol.FetchTopic {
+                topic: topic.clone(),
+                partitions: [nomak.protocol.FetchPartition { partition, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+            }],
+        },
+        12i16,
+    )
+    let fp: nomak.protocol.FetchPartitionResponse = fr.responses[0].partitions[0]
+    if fp.error_code != 0i16 || fp.high_watermark != latest || fp.log_start_offset != earliest {
+        fail Error.CorruptMetadata { path: topic.clone(), reason: "fetch HW/LSO mismatch" }
+    }
+
+    let bases: Vec<i64> = []
+    let sizes: Vec<i32> = []
+    if fp.records is .Some(raw) && !raw.is_empty() {
+        let batches: Vec<nomak.protocol.RecordBatch> = try {
+            nomak.protocol.decode_record_batches(raw.view_of())?
+        } catch {
+            e => fail wrap_protocol(e)
+        }
+        for i in 0..batches.len() {
+            bases.push(batches[i].base_offset)
+            sizes.push(batches[i].records.len().to_i32())
+        }
+    }
+    ModelPartitionState {
+        next_offset: latest,
+        batch_base_offsets: bases,
+        batch_sizes: sizes,
+    }
+}
+
+priv fn replay_broker_history_in_fs(history: Vec<BrokerAction>) -> BrokerModelState needs { std.sys.Fs } fails { Error } {
+    let cfg: Config = Config.default()
+        .with_data_dir("/broker-sut")
+        .with_auto_create_topics(true)
+        .with_default_partitions(1)
+        .with_storage(nomak.storage.Config.default().with_segment_max_bytes(160).with_index_interval_bytes(64))
+
+    let slot: Option<Broker> = .Some(Broker.open(cfg)?)
+    defer close_opt_broker(move slot)
+    let uuids_stable: bool = true
+    let restart_intact: bool = true
+
+    for i in 0..history.len() {
+        let act: BrokerAction = history[i]
+        let prev: Option<Broker> = std.mem.replace(mut slot, .None)
+        let .Some(b) = move prev else {
+            fail Error.InvalidConfig { reason: "missing broker handle" }
+        }
+        match act {
+            .CreateAlpha => {
+                let ct: nomak.protocol.CreateTopicsResponse = b.handle_create_topics(
+                    nomak.protocol.CreateTopicsRequest {
+                        topics: [nomak.protocol.CreatableTopic { name: "alpha", num_partitions: 2, replication_factor: 1i16 }],
+                    },
+                    7i16,
+                )
+                let ok: bool = ct.topics[0].error_code == 0i16 && ct.topics[0].topic_id == topic_uuid("alpha")
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "CreateAlpha failed" } }
+            }
+            .AutoCreateBeta => {
+                let md: nomak.protocol.MetadataResponse = b.handle_metadata(
+                    nomak.protocol.MetadataRequest {
+                        topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some("beta") }]),
+                        allow_auto_topic_creation: true,
+                    },
+                    12i16,
+                )
+                let ok: bool = md.topics[0].error_code == 0i16 && md.topics[0].topic_id == topic_uuid("beta")
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "AutoCreateBeta failed" } }
+            }
+            .Produce { topic_slot, partition, count } => {
+                let topic_name: str = if topic_slot == 0u8 { "alpha" } else { "beta" }
+                let vals: Vec<str> = Vec.with_capacity<str>(count.to_u64())
+                for k in 0..count.to_u64() {
+                    vals.push("v-$i-$k")
+                }
+                let batch_res: Result<Vec<u8>, nomak.protocol.Error> = try {
+                    .Ok(make_test_batch(vals, 1_700_000_000_000 + i.to_i64())?)
+                } catch {
+                    e => .Err(e)
+                }
+                let batch: Vec<u8> = match batch_res {
+                    .Ok(bs) => bs
+                    .Err(e) => {
+                        put_opt_broker(mut slot, move b)
+                        fail wrap_protocol(e)
+                    }
+                }
+                let pr: nomak.protocol.ProduceResponse = b.handle_produce(
+                    nomak.protocol.ProduceRequest {
+                        acks: 1i16,
+                        topic_data: [nomak.protocol.TopicProduceData {
+                            name: topic_name,
+                            partition_data: [nomak.protocol.PartitionProduceData { index: partition, records: .Some(batch) }],
+                        }],
+                    },
+                    9i16,
+                )
+                let ok: bool = pr.responses[0].partition_responses[0].error_code == 0i16
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "Produce failed" } }
+            }
+            .Restart => {
+                let before_topics: u64 = b.topic_count()
+                let before_a0: Option<(i64, i64)> = b.partition_offsets("alpha", 0)
+                let before_a1: Option<(i64, i64)> = b.partition_offsets("alpha", 1)
+                let before_b0: Option<(i64, i64)> = b.partition_offsets("beta", 0)
+                Broker.close(move b)?
+                let reopened: Broker = Broker.open(cfg)?
+                if reopened.topic_count() != before_topics
+                    || reopened.partition_offsets("alpha", 0) != before_a0
+                    || reopened.partition_offsets("alpha", 1) != before_a1
+                    || reopened.partition_offsets("beta", 0) != before_b0
+                {
+                    restart_intact = false
+                }
+                if reopened.topic_id("alpha") is .Some(uid) && uid != topic_uuid("alpha") {
+                    uuids_stable = false
+                }
+                if reopened.topic_id("beta") is .Some(uid) && uid != topic_uuid("beta") {
+                    uuids_stable = false
+                }
+                put_opt_broker(mut slot, move reopened)
+            }
+        }
+    }
+
+    let final_opt: Option<Broker> = std.mem.replace(mut slot, .None)
+    let .Some(b) = move final_opt else {
+        fail Error.InvalidConfig { reason: "missing final broker handle" }
+    }
+    defer Broker.close_quiet(move b)
+
+    let alpha_exists: bool = b.topic_id("alpha") is .Some(_)
+    let beta_exists: bool = b.topic_id("beta") is .Some(_)
+    if b.topic_id("alpha") is .Some(uid) && uid != topic_uuid("alpha") {
+        uuids_stable = false
+    }
+    if b.topic_id("beta") is .Some(uid) && uid != topic_uuid("beta") {
+        uuids_stable = false
+    }
+
+    let alpha_p0: ModelPartitionState = if alpha_exists { observe_real_partition(b, "alpha", 0)? } else { empty_model_partition() }
+    let alpha_p1: ModelPartitionState = if alpha_exists { observe_real_partition(b, "alpha", 1)? } else { empty_model_partition() }
+    let beta_p0: ModelPartitionState = if beta_exists { observe_real_partition(b, "beta", 0)? } else { empty_model_partition() }
+
+    BrokerModelState {
+        alpha_exists,
+        beta_exists,
+        alpha_p0,
+        alpha_p1,
+        beta_p0,
+        uuids_stable,
+        restart_intact,
+    }
+}
+
+priv fn replay_broker_history(history: Vec<BrokerAction>) -> Result<BrokerModelState, Error> {
+    provide { std.sys.MemFs } {
+        try {
+            .Ok(replay_broker_history_in_fs(history)?)
+        } catch {
+            e => .Err(e)
+        }
+    }
+}
+
+impl verify.Sut<BrokerModelState, BrokerAction> for BrokerSut {
+    fn reset(mut sut: Self) {
+        sut.history.clear()
+        sut.observed = initial_broker_state()
+    }
+
+    fn apply(mut sut: Self, a: BrokerAction) fails { verify.Refused } {
+        sut.history.push(a)
+        match replay_broker_history(sut.history) {
+            .Ok(st) => { sut.observed = st }
+            .Err(_) => {
+                let _ = try sut.history.pop()
+                fail verify.Refused {}
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> BrokerModelState {
+        sut.observed.clone()
+    }
+}
+
+priv fn run_broker_property_trial(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error } {
+    let cfg: Config = Config.default()
+        .with_data_dir("/broker-prop")
+        .with_auto_create_topics(true)
+        .with_default_partitions(2)
+        .with_storage(nomak.storage.Config.default().with_segment_max_bytes(200).with_index_interval_bytes(64))
+
+    let slot: Option<Broker> = .Some(Broker.open(cfg)?)
+    defer close_opt_broker(move slot)
+
+    // Oracle tracks 2 topics x 2 partitions: lists of record values per (topic, partition)
+    let topic_names: Vec<str> = ["t0", "t1"]
+    let created: Vec<bool> = [false, false]
+    let oracle_t0_p0: Vec<str> = []
+    let oracle_t0_p1: Vec<str> = []
+    let oracle_t1_p0: Vec<str> = []
+    let oracle_t1_p1: Vec<str> = []
+
+    let steps: u64 = t.uint_span(2, 16)
+    for step in 0..steps {
+        let op: u64 = t.pick(10)
+        let prev: Option<Broker> = std.mem.replace(mut slot, .None)
+        let .Some(b) = move prev else { return false }
+
+        if op < 2 {
+            // Explicit CreateTopics
+            let ti: u64 = t.pick(2)
+            let name: str = topic_names[ti]
+            let ct: nomak.protocol.CreateTopicsResponse = b.handle_create_topics(
+                nomak.protocol.CreateTopicsRequest {
+                    topics: [nomak.protocol.CreatableTopic { name: name.clone(), num_partitions: 2, replication_factor: 1i16 }],
+                },
+                7i16,
+            )
+            let ec: i16 = ct.topics[0].error_code
+            let tid_ok: bool = if !created[ti] {
+                ec == 0i16 && ct.topics[0].topic_id == topic_uuid(name)
+            } else {
+                ec == nomak.protocol.ErrorCode.TopicAlreadyExists.code()
+            }
+            put_opt_broker(mut slot, move b)
+            if !tid_ok { return false }
+            created[ti] = true
+        } else if op < 4 {
+            // Metadata (possibly auto-creating topic)
+            let ti: u64 = t.pick(2)
+            let allow_auto: bool = t.pick(2) == 1
+            let name: str = topic_names[ti]
+            let md: nomak.protocol.MetadataResponse = b.handle_metadata(
+                nomak.protocol.MetadataRequest {
+                    topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some(name.clone()) }]),
+                    allow_auto_topic_creation: allow_auto,
+                },
+                12i16,
+            )
+            let ec: i16 = md.topics[0].error_code
+            let ok: bool = if created[ti] || allow_auto {
+                ec == 0i16 && md.topics[0].partitions.len() == 2 && md.topics[0].topic_id == topic_uuid(name)
+            } else {
+                ec == nomak.protocol.ErrorCode.UnknownTopicOrPartition.code()
+            }
+            put_opt_broker(mut slot, move b)
+            if !ok { return false }
+            if allow_auto { created[ti] = true }
+        } else if op < 8 {
+            // Produce valid batch of 1..3 records
+            let ti: u64 = t.pick(2)
+            let pi: i32 = t.pick(2).to_i32()
+            let count: u64 = t.uint_span(1, 3)
+            let vals: Vec<str> = Vec.with_capacity<str>(count)
+            for k in 0..count {
+                vals.push("s${step}_k${k}")
+            }
+            let batch_res: Result<Vec<u8>, nomak.protocol.Error> = try {
+                .Ok(make_test_batch(vals, 1_700_000_000_000 + step.to_i64())?)
+            } catch {
+                e => .Err(e)
+            }
+            let batch: Vec<u8> = match batch_res {
+                .Ok(bs) => bs
+                .Err(e) => { put_opt_broker(mut slot, move b); fail wrap_protocol(e) }
+            }
+            let pr: nomak.protocol.ProduceResponse = b.handle_produce(
+                nomak.protocol.ProduceRequest {
+                    acks: 1i16,
+                    topic_data: [nomak.protocol.TopicProduceData {
+                        name: topic_names[ti].clone(),
+                        partition_data: [nomak.protocol.PartitionProduceData { index: pi, records: .Some(batch) }],
+                    }],
+                },
+                9i16,
+            )
+            let ppr: nomak.protocol.PartitionProduceResponse = pr.responses[0].partition_responses[0]
+            put_opt_broker(mut slot, move b)
+
+            if !created[ti] {
+                if ppr.error_code != nomak.protocol.ErrorCode.UnknownTopicOrPartition.code() {
+                    return false
+                }
+            } else {
+                let expected_base: i64 = if ti == 0 && pi == 0 {
+                    oracle_t0_p0.len().to_i64()
+                } else if ti == 0 && pi == 1 {
+                    oracle_t0_p1.len().to_i64()
+                } else if ti == 1 && pi == 0 {
+                    oracle_t1_p0.len().to_i64()
+                } else {
+                    oracle_t1_p1.len().to_i64()
+                }
+                if ppr.error_code != 0i16 || ppr.base_offset != expected_base {
+                    return false
+                }
+                for k in 0..vals.len() {
+                    if ti == 0 && pi == 0 {
+                        oracle_t0_p0.push(vals[k].clone())
+                    } else if ti == 0 && pi == 1 {
+                        oracle_t0_p1.push(vals[k].clone())
+                    } else if ti == 1 && pi == 0 {
+                        oracle_t1_p0.push(vals[k].clone())
+                    } else {
+                        oracle_t1_p1.push(vals[k].clone())
+                    }
+                }
+            }
+        } else {
+            // Restart broker from MemFs
+            Broker.close(move b)?
+            let reopened: Broker = Broker.open(cfg)?
+            put_opt_broker(mut slot, move reopened)
+        }
+    }
+
+    // Final verification: ListOffsets + Fetch of every created topic-partition matches oracle exactly
+    let final_opt: Option<Broker> = std.mem.replace(mut slot, .None)
+    let .Some(b) = move final_opt else { return false }
+    defer Broker.close_quiet(move b)
+
+    for ti in 0..2u64 {
+        if !created[ti] { continue }
+        for pi in 0..2i32 {
+            let expected: Vec<str> = if ti == 0 && pi == 0 {
+                oracle_t0_p0.clone()
+            } else if ti == 0 && pi == 1 {
+                oracle_t0_p1.clone()
+            } else if ti == 1 && pi == 0 {
+                oracle_t1_p0.clone()
+            } else {
+                oracle_t1_p1.clone()
+            }
+            let lo: nomak.protocol.ListOffsetsResponse = b.handle_list_offsets(
+                nomak.protocol.ListOffsetsRequest {
+                    topics: [nomak.protocol.ListOffsetsTopic {
+                        name: topic_names[ti].clone(),
+                        partitions: [
+                            nomak.protocol.ListOffsetsPartition { partition_index: pi, timestamp: nomak.protocol.LIST_OFFSETS_EARLIEST_TIMESTAMP },
+                            nomak.protocol.ListOffsetsPartition { partition_index: pi, timestamp: nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP },
+                        ],
+                    }],
+                },
+                7i16,
+            )
+            if lo.topics[0].partitions[0].offset != 0 || lo.topics[0].partitions[1].offset != expected.len().to_i64() {
+                return false
+            }
+
+            let fr: nomak.protocol.FetchResponse = b.handle_fetch(
+                nomak.protocol.FetchRequest {
+                    topics: [nomak.protocol.FetchTopic {
+                        topic_id: topic_uuid(topic_names[ti]),
+                        partitions: [nomak.protocol.FetchPartition { partition: pi, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+                    }],
+                },
+                13i16,
+            )
+            let fp: nomak.protocol.FetchPartitionResponse = fr.responses[0].partitions[0]
+            if fp.error_code != 0i16 || fp.high_watermark != expected.len().to_i64() {
+                return false
+            }
+            let flat_vals: Vec<str> = []
+            if fp.records is .Some(raw) && !raw.is_empty() {
+                let batches: Vec<nomak.protocol.RecordBatch> = try {
+                    nomak.protocol.decode_record_batches(raw.view_of())?
+                } catch {
+                    e => fail wrap_protocol(e)
+                }
+                let next_expected: i64 = 0
+                for bi in 0..batches.len() {
+                    if batches[bi].base_offset != next_expected {
+                        return false
+                    }
+                    for ri in 0..batches[bi].records.len() {
+                        if batches[bi].records[ri].value is .Some(v) {
+                            flat_vals.push(std.text.from_utf8_lossy(v.view_of()))
+                        }
+                    }
+                    next_expected = batches[bi].base_offset + batches[bi].last_offset_delta.to_i64() + 1
+                }
+            }
+            if flat_vals != expected {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "verify.spec explore proves broker topic/partition/offset invariants and catches broken restart mutant" {
+    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAction>(BrokerModel { max_total_batches: 3 })
+    let explored = sp.try_explore(.{ name: "broker_model", deadlock: true })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() > 20
+
+    let mutant = verify.spec<BrokenRestartBrokerModel, BrokerModelState, BrokerAction>(
+        BrokenRestartBrokerModel { max_total_batches: 2 },
+    ).try_explore(.{ name: "broker_restart_mutant", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "broken_restart_offsets",
+            mutant,
+            op: .Some("broker"),
+            kind: .Some(.Custom("hw-offset-sum-mismatch")),
+        ),
+    ])
+}
+
+test "verify.spec conform proves real Broker matches model across every reachable transition" {
+    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAction>(BrokerModel { max_total_batches: 2 })
+    let space = sp.explore(.{ name: "broker_conform", deadlock: true })
+    let sut: BrokerSut = BrokerSut {
+        history: [],
+        observed: initial_broker_state(),
+    }
+    sp.conform(space, mut sut, .{ name: "broker_conform" })
+}
+
+test "verify.property randomized CreateTopics, Metadata, Produce, ListOffsets, Fetch, and Restart match oracle" {
+    verify.property(seed: 202603, trials: 40) { mut t =>
+        let outcome: Result<bool, Error> = provide { std.sys.MemFs } {
+            try {
+                .Ok(run_broker_property_trial(mut t)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        outcome is .Ok(true)
+    }
+}
