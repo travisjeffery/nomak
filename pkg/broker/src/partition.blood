@@ -1,15 +1,27 @@
 namespace nomak.broker
 
-/// In-memory index entry mapping one stored `CommitLog` record (one Kafka RecordBatch v2)
-/// to its logical Kafka offset range `[base_offset, last_offset]`.
+/// In-memory index entry mapping one persisted Kafka RecordBatch v2 frame inside a
+/// partition segment `.log` file to its logical Kafka offset range `[base_offset, last_offset]`.
 @derive(Copy, Eq)
 pub struct BatchIndexEntry {
-    pub storage_offset: u64
+    pub segment_idx: u64
+    pub file_pos: u64
     pub base_offset: i64
     pub last_offset: i64
     pub base_timestamp: i64
     pub max_timestamp: i64
     pub size_bytes: u64
+}
+
+/// One append-only partition segment storing contiguous Kafka RecordBatch v2 frames
+/// in `<base_offset>.log` alongside a sparse `<base_offset>.index`.
+priv linear struct PartitionSegment {
+    base_offset: u64
+    next_offset: u64
+    size_bytes: u64
+    bytes_since_last_index: u64
+    log_fd: std.os.Fd
+    index: nomak.storage.OffsetIndex
 }
 
 /// Outcome of appending Kafka RecordBatch v2 payload bytes to a [[Partition]].
@@ -36,90 +48,341 @@ pub struct PartitionOffsetOutcome {
     pub leader_epoch: i32
 }
 
-/// A single topic-partition backed by a linear [[nomak.storage.CommitLog]].
+/// A single topic-partition backed by contiguous Kafka RecordBatch v2 segment files.
 ///
-/// Each `CommitLog` entry stores one validated Kafka RecordBatch v2 whose `base_offset`
-/// and `partition_leader_epoch` have been patched in place before persistence. On open,
-/// the partition scans existing `CommitLog` entries to rebuild its batch-to-offset index
-/// and verify CRC-32C integrity and offset continuity.
+/// Each `.log` file stores validated Kafka RecordBatch v2 frames back-to-back with their
+/// `base_offset` and `partition_leader_epoch` patched in place before persistence. On open,
+/// the partition scans existing segment files to verify CRC-32C integrity and offset continuity,
+/// truncates any torn/corrupt tail, and rebuilds its sparse `.index` and in-memory batch index.
 pub linear struct Partition {
     pub topic: str
     pub partition_index: i32
-    priv log: nomak.storage.CommitLog
+    priv dir: str
+    priv storage_cfg: nomak.storage.Config
+    priv segments: Vec<PartitionSegment>
     priv log_start_offset: i64
     priv next_offset: i64
     priv batches: Vec<BatchIndexEntry>
 }
 
-/// Opens or recovers a partition's `CommitLog` under `<data_dir>/topics/<topic>/<partition>`.
+priv fn close_part_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
+}
+
+priv fn part_write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let written: u64 = 0
+    while written < bytes.len() {
+        let n: u64 = try {
+            std.sys.Fs.write_at(fd, at + written, bytes[written..])?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if n == 0 {
+            fail Error.Io { kind: std.sys.IoKind.Other { code: 0 }, path: "short write" }
+        }
+        written += n
+    }
+}
+
+priv fn part_read_up_to_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let total: u64 = 0
+    while total < len {
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, at + total, len - total, mut into)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    total
+}
+
+priv fn PartitionSegment.close(move seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
+    let PartitionSegment { log_fd, index, .. } = move seg
+    let log_res: Result<(), Error> = try {
+        std.sys.Fs.close(move log_fd)?
+        .Ok(())
+    } catch {
+        e => .Err(wrap_io(e))
+    }
+    let idx_res: Result<(), Error> = try {
+        nomak.storage.OffsetIndex.close(move index)?
+        .Ok(())
+    } catch {
+        e => .Err(wrap_storage(e))
+    }
+    if log_res is .Err(e) {
+        fail e
+    }
+    if idx_res is .Err(e) {
+        fail e
+    }
+}
+
+priv fn PartitionSegment.close_quiet(move seg: PartitionSegment) needs { std.sys.Fs } {
+    let PartitionSegment { log_fd, index, .. } = move seg
+    close_part_fd_quiet(move log_fd)
+    nomak.storage.OffsetIndex.close_quiet(move index)
+}
+
+priv fn close_part_segments_quiet(move segs: Vec<PartitionSegment>) needs { std.sys.Fs } {
+    for seg in move segs {
+        PartitionSegment.close_quiet(move seg)
+    }
+}
+
+priv fn PartitionSegment.sync_log(seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.sync(seg.log_fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+priv fn PartitionSegment.sync_all(seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
+    seg.sync_log()?
+    try {
+        seg.index.sync()?
+    } catch {
+        e => fail wrap_storage(e)
+    }
+}
+
+priv fn PartitionSegment.open_and_recover(
+    dir: str,
+    base_offset: u64,
+    segment_idx: u64,
+    storage_cfg: nomak.storage.Config,
+    mut batches: Vec<BatchIndexEntry>,
+) -> PartitionSegment needs { std.sys.Fs } fails { Error } {
+    let log_path: str = nomak.storage.segment_log_path(dir, base_offset)
+    let index_path: str = nomak.storage.segment_index_path(dir, base_offset)
+
+    let log_fd: std.os.Fd = try {
+        std.sys.Fs.open(log_path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let idx_res: Result<nomak.storage.OffsetIndex, Error> = try {
+        .Ok(nomak.storage.OffsetIndex.open(index_path, base_offset)?)
+    } catch {
+        e => .Err(wrap_storage(e))
+    }
+    let index: nomak.storage.OffsetIndex = match move idx_res {
+        .Ok(v) => v
+        .Err(e) => {
+            close_part_fd_quiet(move log_fd)
+            fail e
+        }
+    }
+
+    let seg: PartitionSegment = PartitionSegment {
+        base_offset,
+        next_offset: base_offset,
+        size_bytes: 0,
+        bytes_since_last_index: 0,
+        log_fd,
+        index,
+    }
+
+    let rec_res: Result<(), Error> = try {
+        let file_len: u64 = try {
+            std.sys.Fs.size(seg.log_fd)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        try {
+            seg.index.clear()?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+
+        let pos: u64 = 0
+        let next_off: u64 = base_offset
+        let since_idx: u64 = 0
+        let had_torn_tail: bool = false
+
+        if file_len > 0 {
+            let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_len)
+            let got: u64 = part_read_up_to_at(seg.log_fd, 0, file_len, mut raw)?
+            let data: [u8] = raw.view_of()
+
+            while pos < got {
+                let hdr_res: Result<nomak.protocol.RecordBatchHeader, nomak.protocol.Error> = try {
+                    .Ok(nomak.protocol.decode_record_batch_header(data, pos, true)?)
+                } catch {
+                    e => .Err(e)
+                }
+                let hdr: nomak.protocol.RecordBatchHeader = match hdr_res {
+                    .Ok(h) => h
+                    .Err(_) => {
+                        had_torn_tail = true
+                        break
+                    }
+                }
+                let blen: u64 = hdr.total_len()
+                if hdr.records_count <= 0 || hdr.base_offset < 0 || blen > storage_cfg.max_record_bytes {
+                    had_torn_tail = true
+                    break
+                }
+                if hdr.base_offset.to_u64() != next_off {
+                    had_torn_tail = true
+                    break
+                }
+                if pos == 0 || since_idx >= storage_cfg.index_interval_bytes {
+                    try {
+                        seg.index.append(next_off, pos)?
+                    } catch {
+                        e => fail wrap_storage(e)
+                    }
+                    since_idx = 0
+                }
+                let last_offset: i64 = hdr.last_offset()
+                batches.push(BatchIndexEntry {
+                    segment_idx,
+                    file_pos: pos,
+                    base_offset: hdr.base_offset,
+                    last_offset,
+                    base_timestamp: hdr.base_timestamp,
+                    max_timestamp: hdr.max_timestamp,
+                    size_bytes: blen,
+                })
+                pos += blen
+                since_idx += blen
+                next_off = hdr.next_offset().to_u64()
+            }
+        }
+
+        if had_torn_tail {
+            try {
+                std.sys.Fs.truncate(seg.log_fd, pos)?
+            } catch {
+                e => fail wrap_io(e)
+            }
+            seg.sync_all()?
+        }
+
+        seg.size_bytes = pos
+        seg.next_offset = next_off
+        seg.bytes_since_last_index = since_idx
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+
+    match rec_res {
+        .Ok(_) => seg
+        .Err(e) => {
+            PartitionSegment.close_quiet(move seg)
+            fail e
+        }
+    }
+}
+
+/// Opens or recovers a partition's segment logs under `<data_dir>/topics/<topic>/<partition>`.
 pub fn Partition.open(
     data_dir: str,
     topic: str,
     partition_index: i32,
     storage_cfg: nomak.storage.Config,
 ) -> Partition needs { std.sys.Fs } fails { Error } {
-    let dir: str = partition_dir(data_dir, topic, partition_index)
-    let log: nomak.storage.CommitLog = try {
-        nomak.storage.CommitLog.open(dir, storage_cfg)?
+    try {
+        storage_cfg.validate()?
     } catch {
         e => fail wrap_storage(e)
     }
-    errdefer nomak.storage.CommitLog.close_quiet(move log)
 
-    let earliest_slot: u64 = log.earliest_offset()
-    let next_slot: u64 = log.next_offset()
-    let batches: Vec<BatchIndexEntry> = Vec.with_capacity<BatchIndexEntry>(next_slot - earliest_slot)
-    let log_start_offset: i64 = 0
-    let next_offset: i64 = 0
-
-    for slot in earliest_slot..next_slot {
-        let rec: nomak.storage.Record = try {
-            log.read(slot)?
-        } catch {
-            e => fail wrap_storage(e)
-        }
-        let payload: [u8] = rec.payload.view_of()
-        let hdr: nomak.protocol.RecordBatchHeader = try {
-            nomak.protocol.decode_record_batch_header(payload, 0, true)?
-        } catch {
-            e => fail wrap_protocol(e)
-        }
-        if hdr.total_len() != payload.len() {
-            fail Error.CorruptMetadata {
-                path: dir,
-                reason: "stored record batch length mismatch at storage offset $slot",
-            }
-        }
-        if hdr.base_offset < 0 {
-            fail Error.CorruptMetadata {
-                path: dir,
-                reason: "negative base_offset ${hdr.base_offset} at storage offset $slot",
-            }
-        }
-        if batches.is_empty() {
-            log_start_offset = hdr.base_offset
-        } else if hdr.base_offset != next_offset {
-            fail Error.CorruptMetadata {
-                path: dir,
-                reason: "non-contiguous Kafka offset at storage offset $slot: expected $next_offset, got ${hdr.base_offset}",
-            }
-        }
-        let last_offset: i64 = hdr.last_offset()
-        batches.push(BatchIndexEntry {
-            storage_offset: slot,
-            base_offset: hdr.base_offset,
-            last_offset,
-            base_timestamp: hdr.base_timestamp,
-            max_timestamp: hdr.max_timestamp,
-            size_bytes: payload.len(),
-        })
-        next_offset = hdr.next_offset()
+    let dir: str = partition_dir(data_dir, topic, partition_index)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail wrap_io(e)
     }
+
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let base_offsets: Vec<u64> = []
+    for entry in entries {
+        if nomak.storage.parse_log_filename(entry.name) is .Some(base) {
+            base_offsets.push(base)
+        }
+    }
+    base_offsets.sort()
+
+    let segments: Vec<PartitionSegment> = Vec.new_linear<PartitionSegment>()
+    let batches: Vec<BatchIndexEntry> = []
+
+    if base_offsets.is_empty() {
+        let first_res: Result<PartitionSegment, Error> = try {
+            .Ok(PartitionSegment.open_and_recover(dir, 0, 0, storage_cfg, mut batches)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move first_res {
+            .Ok(first) => segments.push_linear(move first)
+            .Err(e) => {
+                close_part_segments_quiet(move segments)
+                fail e
+            }
+        }
+    } else {
+        for i in 0..base_offsets.len() {
+            let base: u64 = base_offsets[i]
+            let open_res: Result<PartitionSegment, Error> = try {
+                .Ok(PartitionSegment.open_and_recover(dir, base, i, storage_cfg, mut batches)?)
+            } catch {
+                e => .Err(e)
+            }
+            let seg: PartitionSegment = match move open_res {
+                .Ok(s) => s
+                .Err(e) => {
+                    close_part_segments_quiet(move segments)
+                    fail e
+                }
+            }
+            if segments.len() > 0 {
+                let prev_next: u64 = segments[segments.len() - 1].next_offset
+                if prev_next != seg.base_offset {
+                    let expected: u64 = seg.base_offset
+                    PartitionSegment.close_quiet(move seg)
+                    close_part_segments_quiet(move segments)
+                    fail Error.CorruptMetadata {
+                        path: dir,
+                        reason: "non-contiguous Kafka offset between segments: expected $expected, previous ended at $prev_next",
+                    }
+                }
+            }
+            segments.push_linear(move seg)
+        }
+    }
+
+    let log_start_offset: i64 = if batches.is_empty() {
+        segments[0].base_offset.to_i64()
+    } else {
+        batches[0].base_offset
+    }
+    let next_offset: i64 = segments[segments.len() - 1].next_offset.to_i64()
 
     Partition {
         topic: topic.clone(),
         partition_index,
-        log,
+        dir,
+        storage_cfg,
+        segments,
         log_start_offset,
         next_offset,
         batches,
@@ -151,7 +414,7 @@ priv fn map_batch_protocol_error(e: nomak.protocol.Error) -> nomak.protocol.Erro
 }
 
 /// Validates, assigns contiguous Kafka base offsets, patches in place, and persists one or more
-/// concatenated RecordBatch v2 frames into this partition's `CommitLog`.
+/// concatenated RecordBatch v2 frames into this partition's active segment log.
 pub fn Partition.append_batches(
     mut p: Partition,
     raw: [u8],
@@ -171,7 +434,7 @@ pub fn Partition.append_batches(
         e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
     }
 
-    let max_rec: u64 = p.log.config().max_record_bytes
+    let max_rec: u64 = p.storage_cfg.max_record_bytes
     for i in 0..headers.len() {
         if headers[i].records_count <= 0 {
             return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.InvalidRecord }
@@ -181,55 +444,121 @@ pub fn Partition.append_batches(
         }
     }
 
+    // Copy once and patch every batch's base_offset and partition_leader_epoch in place.
+    // Both fields precede byte 21 (the CRC-32C covered region), so each batch CRC remains valid.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    buf.push_bytes(raw)
     let first_base: i64 = p.next_offset
-    let pos: u64 = 0
+    let cur_assign: i64 = first_base
+    let patch_pos: u64 = 0
     for i in 0..headers.len() {
         let hdr: nomak.protocol.RecordBatchHeader = headers[i]
         let blen: u64 = hdr.total_len()
-        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen)
-        buf.push_bytes(raw[pos..(pos + blen)])
-        let assign_offset: i64 = p.next_offset
-        let patch_res: Result<(), nomak.protocol.Error> = try {
-            nomak.protocol.patch_record_batch_base_offset(mut buf, 0, assign_offset, leader_epoch)?
+        buf.put_u64_be(patch_pos, cur_assign.to_u64())
+        buf.put_u32_be(patch_pos + 12, leader_epoch.to_u32())
+        cur_assign = cur_assign + hdr.last_offset_delta.to_i64() + 1
+        patch_pos += blen
+    }
+
+    let data: [u8] = buf.view_of()
+    let seg_max: u64 = p.storage_cfg.segment_max_bytes
+    let idx_interval: u64 = p.storage_cfg.index_interval_bytes
+    let batch_idx: u64 = 0
+    let byte_pos: u64 = 0
+
+    while batch_idx < headers.len() {
+        let last_seg_idx: u64 = p.segments.len() - 1
+        let first_blen: u64 = headers[batch_idx].total_len()
+        if p.segments[last_seg_idx].size_bytes > 0 && p.segments[last_seg_idx].size_bytes + first_blen > seg_max {
+            let roll_res: Result<PartitionSegment, Error> = try {
+                p.segments[last_seg_idx].sync_all()?
+                let next_base: u64 = p.next_offset.to_u64()
+                let empty_batches: Vec<BatchIndexEntry> = []
+                .Ok(PartitionSegment.open_and_recover(p.dir, next_base, p.segments.len(), p.storage_cfg, mut empty_batches)?)
+            } catch {
+                e => .Err(e)
+            }
+            match move roll_res {
+                .Ok(fresh) => {
+                    p.segments.push_linear(move fresh)
+                    last_seg_idx = p.segments.len() - 1
+                }
+                .Err(_) => {
+                    return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+                }
+            }
+        }
+
+        // Coalesce as many consecutive batches as fit in the active segment into one write_at syscall.
+        let run_start_batch: u64 = batch_idx
+        let run_start_byte: u64 = byte_pos
+        let run_bytes: u64 = first_blen
+        let projected_size: u64 = p.segments[last_seg_idx].size_bytes + first_blen
+        batch_idx += 1
+        byte_pos += first_blen
+        while batch_idx < headers.len() {
+            let next_blen: u64 = headers[batch_idx].total_len()
+            if projected_size + next_blen > seg_max {
+                break
+            }
+            run_bytes += next_blen
+            projected_size += next_blen
+            batch_idx += 1
+            byte_pos += next_blen
+        }
+
+        let write_pos: u64 = p.segments[last_seg_idx].size_bytes
+        let write_res: Result<(), Error> = try {
+            part_write_all_at(p.segments[last_seg_idx].log_fd, write_pos, data[run_start_byte..(run_start_byte + run_bytes)])?
             .Ok(())
         } catch {
             e => .Err(e)
         }
-        if patch_res is .Err(e) {
-            return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
+        if write_res is .Err(_) {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
         }
 
-        let append_res: Result<u64, nomak.storage.Error> = try {
-            .Ok(p.log.append(buf.view_of())?)
-        } catch {
-            e => .Err(e)
-        }
-        let storage_offset: u64 = match append_res {
-            .Ok(off) => off
-            .Err(nomak.storage.Error.RecordTooLarge { .. }) => {
-                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.MessageTooLarge }
-            }
-            .Err(_) => {
-                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
-            }
-        }
+        let seg_file_pos: u64 = write_pos
+        for k in run_start_batch..batch_idx {
+            let hdr: nomak.protocol.RecordBatchHeader = headers[k]
+            let blen: u64 = hdr.total_len()
+            let assign_offset: i64 = p.next_offset
+            let last_offset: i64 = assign_offset + hdr.last_offset_delta.to_i64()
 
-        let last_offset: i64 = assign_offset + hdr.last_offset_delta.to_i64()
-        p.batches.push(BatchIndexEntry {
-            storage_offset,
-            base_offset: assign_offset,
-            last_offset,
-            base_timestamp: hdr.base_timestamp,
-            max_timestamp: hdr.max_timestamp,
-            size_bytes: blen,
-        })
-        p.next_offset = last_offset + 1
-        pos += blen
+            if seg_file_pos == 0 || p.segments[last_seg_idx].bytes_since_last_index >= idx_interval {
+                let idx_res: Result<(), nomak.storage.Error> = try {
+                    p.segments[last_seg_idx].index.append(assign_offset.to_u64(), seg_file_pos)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e)
+                }
+                if idx_res is .Err(_) {
+                    return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+                }
+                p.segments[last_seg_idx].bytes_since_last_index = 0
+            }
+
+            p.batches.push(BatchIndexEntry {
+                segment_idx: last_seg_idx,
+                file_pos: seg_file_pos,
+                base_offset: assign_offset,
+                last_offset,
+                base_timestamp: hdr.base_timestamp,
+                max_timestamp: hdr.max_timestamp,
+                size_bytes: blen,
+            })
+            seg_file_pos += blen
+            p.segments[last_seg_idx].size_bytes = seg_file_pos
+            p.segments[last_seg_idx].bytes_since_last_index += blen
+            p.next_offset = last_offset + 1
+            p.segments[last_seg_idx].next_offset = p.next_offset.to_u64()
+        }
     }
 
-    if sync {
-        let sync_res: Result<(), nomak.storage.Error> = try {
-            p.log.sync()?
+    if sync || p.storage_cfg.sync_on_append {
+        let active_idx: u64 = p.segments.len() - 1
+        let sync_res: Result<(), Error> = try {
+            p.segments[active_idx].sync_log()?
             .Ok(())
         } catch {
             e => .Err(e)
@@ -301,19 +630,47 @@ pub fn Partition.fetch_batches(
         }
     }
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    for idx in start_idx..p.batches.len() {
-        let entry: BatchIndexEntry = p.batches[idx]
-        if idx > start_idx && out.len() + entry.size_bytes > max_bytes {
+    let end_idx: u64 = start_idx
+    let total_bytes: u64 = 0
+    while end_idx < p.batches.len() {
+        let blen: u64 = p.batches[end_idx].size_bytes
+        if end_idx > start_idx && total_bytes + blen > max_bytes {
             break
         }
-        let read_res: Result<nomak.storage.Record, nomak.storage.Error> = try {
-            .Ok(p.log.read(entry.storage_offset)?)
+        total_bytes += blen
+        end_idx += 1
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let idx: u64 = start_idx
+    while idx < end_idx {
+        let seg_idx: u64 = p.batches[idx].segment_idx
+        let run_start: u64 = p.batches[idx].file_pos
+        let run_len: u64 = p.batches[idx].size_bytes
+        idx += 1
+        while idx < end_idx
+            && p.batches[idx].segment_idx == seg_idx
+            && p.batches[idx].file_pos == run_start + run_len
+        {
+            run_len += p.batches[idx].size_bytes
+            idx += 1
+        }
+        let read_res: Result<u64, Error> = try {
+            .Ok(part_read_up_to_at(p.segments[seg_idx].log_fd, run_start, run_len, mut out)?)
         } catch {
             e => .Err(e)
         }
         match read_res {
-            .Ok(rec) => out.push_bytes(rec.payload.view_of())
+            .Ok(got) => {
+                if got < run_len {
+                    return PartitionFetchOutcome {
+                        error_code: nomak.protocol.ErrorCode.KafkaStorageError,
+                        high_watermark: p.next_offset,
+                        log_start_offset: p.log_start_offset,
+                        records: .None,
+                    }
+                }
+            }
             .Err(_) => {
                 return PartitionFetchOutcome {
                     error_code: nomak.protocol.ErrorCode.KafkaStorageError,
@@ -380,27 +737,33 @@ pub fn Partition.list_offset(p: Partition, timestamp: i64) -> PartitionOffsetOut
     PartitionOffsetOutcome { timestamp: -1, offset: -1, leader_epoch: -1 }
 }
 
-/// Flushes and fsyncs the partition's underlying `CommitLog`.
+/// Flushes and fsyncs the partition's active segment `.log` and `.index` files.
 pub fn Partition.sync(p: Partition) needs { std.sys.Fs } fails { Error } {
-    try {
-        p.log.sync()?
-    } catch {
-        e => fail wrap_storage(e)
-    }
+    p.segments[p.segments.len() - 1].sync_all()?
 }
 
-/// Consumes the partition handle and closes its underlying `CommitLog`.
+/// Consumes the partition handle and closes all open segment file descriptors.
 pub fn Partition.close(move p: Partition) needs { std.sys.Fs } fails { Error } {
-    let Partition { log, .. } = move p
-    try {
-        nomak.storage.CommitLog.close(move log)?
-    } catch {
-        e => fail wrap_storage(e)
+    let Partition { segments, .. } = move p
+    let first_err: Option<Error> = .None
+    for seg in move segments {
+        let res: Result<(), Error> = try {
+            PartitionSegment.close(move seg)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if res is .Err(e) && first_err is .None {
+            first_err = .Some(e)
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
     }
 }
 
-/// Consumes the partition handle and closes its underlying `CommitLog`, ignoring I/O errors.
+/// Consumes the partition handle and closes all open segment file descriptors, ignoring I/O errors.
 pub fn Partition.close_quiet(move p: Partition) needs { std.sys.Fs } {
-    let Partition { log, .. } = move p
-    nomak.storage.CommitLog.close_quiet(move log)
+    let Partition { segments, .. } = move p
+    close_part_segments_quiet(move segments)
 }

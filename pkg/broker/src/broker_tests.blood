@@ -510,3 +510,78 @@ test "broker persists topic metadata, UUIDs, and rolled commit logs across real-
         assert pr2.responses[0].partition_responses[0].base_offset == 4
     }
 }
+
+test "partition recovery truncates torn tails and corrupt trailing batches while preserving valid data" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-part-recover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg: Config = Config.default()
+            .with_data_dir(tmp.path().clone())
+            .with_broker_id(1)
+
+        {
+            let b1: Broker = Broker.open(cfg)?
+            defer Broker.close_quiet(move b1)
+            let ct: nomak.protocol.CreateTopicsResponse = b1.handle_create_topics(
+                nomak.protocol.CreateTopicsRequest {
+                    topics: [nomak.protocol.CreatableTopic { name: "events", num_partitions: 1, replication_factor: 1i16 }],
+                },
+                7i16,
+            )
+            assert ct.topics[0].error_code == 0i16
+            let batch0: Vec<u8> = make_test_batch(["good-0", "good-1"], 1_700_000_000_000)?
+            let pr0: nomak.protocol.ProduceResponse = b1.handle_produce(
+                nomak.protocol.ProduceRequest {
+                    acks: -1i16,
+                    topic_data: [nomak.protocol.TopicProduceData {
+                        name: "events",
+                        partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(batch0) }],
+                    }],
+                },
+                9i16,
+            )
+            assert pr0.responses[0].partition_responses[0].error_code == 0i16
+
+            let batch1: Vec<u8> = make_test_batch(["corrupt-me"], 1_700_000_000_001)?
+            let pr1: nomak.protocol.ProduceResponse = b1.handle_produce(
+                nomak.protocol.ProduceRequest {
+                    acks: -1i16,
+                    topic_data: [nomak.protocol.TopicProduceData {
+                        name: "events",
+                        partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(batch1) }],
+                    }],
+                },
+                9i16,
+            )
+            assert pr1.responses[0].partition_responses[0].error_code == 0i16
+        }
+
+        // Flip a byte inside the second batch's payload to simulate bitrot / partial write.
+        let seg_path: str = nomak.storage.segment_log_path(partition_dir(tmp.path().clone(), "events", 0), 0)
+        let raw: Vec<u8> = std.sys.Fs.read(seg_path)?
+        assert raw.len() > 20
+        let last_i: u64 = raw.len() - 1
+        raw[last_i] = raw[last_i] ^ 0xffu8
+        std.sys.Fs.write(seg_path, raw)?
+
+        let b2: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move b2)
+        assert b2.partition_offsets("events", 0) == .Some((0, 2))
+        let fr: nomak.protocol.FetchResponse = b2.handle_fetch(
+            nomak.protocol.FetchRequest {
+                topics: [nomak.protocol.FetchTopic {
+                    topic: "events",
+                    partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+                }],
+            },
+            12i16,
+        )
+        let .Some(fetched) = fr.responses[0].partitions[0].records else { assert false; return }
+        let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(fetched.view_of())?
+        assert batches.len() == 1
+        assert batches[0].base_offset == 0
+        assert batches[0].records.len() == 2
+        assert batches[0].records[0].value == .Some(std.bytes.of_str("good-0"))
+    }
+}
