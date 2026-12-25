@@ -6,12 +6,12 @@ priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 priv fn usage_text() -> str {
     """
-    nomak - Kafka-compatible commit log broker in Blood (Milestone 3: single-broker TCP server)
+    nomak - Kafka-compatible commit log broker in Blood (Milestone 4: multi-broker Raft clustering)
 
     Usage:
       nomak                                    Run in-memory commit log demo
       nomak demo                               Run in-memory commit log demo
-      nomak serve [options]                    Run Kafka-compatible single-broker TCP server
+      nomak serve [options]                    Run Kafka-compatible broker (single-node or Raft cluster)
       nomak info <dir>                         Open/recover log and print metadata
       nomak append <dir> <payload>             Append a record and print assigned offset
       nomak read <dir> <offset>                Read and verify a single record
@@ -25,12 +25,21 @@ priv fn usage_text() -> str {
       --advertised-port <port>        Port advertised in Metadata responses (default: bound port)
       --broker-id <id>                Broker node ID (default: 0)
       --cluster-id <id>               Cluster ID advertised in Metadata (default: nomak-cluster-1)
-      --data-dir <dir>                Data directory for metadata and commit logs (default: ./nomak-data)
+      --data-dir <dir>                Data directory for metadata, Raft WAL, and commit logs (default: ./nomak-data)
       --auto-create-topics            Enable automatic topic creation on Metadata (default)
       --no-auto-create-topics         Disable automatic topic creation on Metadata
       --default-partitions <n>        Default partition count for auto-created topics (default: 1)
       --max-frame-size <bytes>        Maximum Kafka wire frame size in bytes (default: 104857600)
       --sync-on-append                Fsync commit log segments after every append
+
+    Cluster options (multi-broker Raft mode):
+      --raft-listen <host:port>       Raft peer RPC TCP listen address
+      --peers <list>                  Comma-separated peers: <id>=<raft_host:port>[@<kafka_host:port>],...
+      --raft-tick-ms <ms>             Raft logical clock tick interval in ms (default: 50)
+      --raft-election-min-ticks <n>   Minimum election timeout in ticks (default: 10)
+      --raft-election-max-ticks <n>   Maximum election timeout in ticks (default: 20)
+      --raft-heartbeat-ticks <n>      Leader heartbeat interval in ticks (default: 3)
+      --raft-request-timeout-ms <ms>  Timeout waiting for Raft quorum commit in ms (default: 5000)
     """
 }
 
@@ -135,11 +144,75 @@ priv fn default_advertised_host_for(addr: std.sys.SocketAddr) -> str {
     nomak.broker.DEFAULT_ADVERTISED_HOST
 }
 
+priv fn parse_host_port_text(raw: str, ctx: str) -> (str, i32) fails { nomak.broker.Error } {
+    let addr: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(raw)?
+    } catch {
+        std.Malformed { .. } => fail nomak.broker.Error.InvalidConfig { reason: "invalid $ctx address: $raw" }
+    }
+    (default_advertised_host_for(addr), addr.port().to_i32())
+}
+
+/// Parses `--peers` spec `<id>=<raft_host:port>[@<kafka_host:port>],...` into `PeerInfo` entries.
+priv fn parse_peers_flag(raw: str) -> Vec<nomak.raft.PeerInfo> fails { nomak.broker.Error } {
+    if raw.trim().is_empty() {
+        fail nomak.broker.Error.InvalidConfig { reason: "--peers must not be empty" }
+    }
+    let parts: Vec<str> = raw.split(",")
+    let peers: Vec<nomak.raft.PeerInfo> = Vec.with_capacity<nomak.raft.PeerInfo>(parts.len())
+    for i in 0..parts.len() {
+        let item: str = parts[i].trim()
+        if item.is_empty() {
+            fail nomak.broker.Error.InvalidConfig { reason: "empty peer entry in --peers: $raw" }
+        }
+        let eq_pos: u64 = try {
+            item.find("=")?
+        } catch {
+            std.NotFound {} => fail nomak.broker.Error.InvalidConfig { reason: "peer entry missing '=': $item" }
+        }
+        if eq_pos == 0 || eq_pos + 1 >= item.len() {
+            fail nomak.broker.Error.InvalidConfig { reason: "invalid peer entry: $item" }
+        }
+        let node_id: i32 = parse_i32_flag("--peers node_id", item[0..eq_pos].clone())?
+        let rhs: str = item[(eq_pos + 1)..item.len()].clone()
+        let at_res: Result<u64, std.NotFound> = try { .Ok(rhs.find("@")?) } catch { e => .Err(e) }
+        match at_res {
+            .Ok(at_pos) => {
+                if at_pos == 0 || at_pos + 1 >= rhs.len() {
+                    fail nomak.broker.Error.InvalidConfig { reason: "invalid peer endpoint syntax: $item" }
+                }
+                let raft_addr_str: str = rhs[0..at_pos].clone()
+                let kafka_str: str = rhs[(at_pos + 1)..rhs.len()].clone()
+                let _ = parse_host_port_text(raft_addr_str, "peer raft")?
+                let (client_host, client_port) = parse_host_port_text(kafka_str, "peer kafka")?
+                peers.push(nomak.raft.PeerInfo {
+                    node_id,
+                    raft_addr: raft_addr_str,
+                    client_host,
+                    client_port,
+                })
+            }
+            .Err(_) => {
+                let (raft_host, _) = parse_host_port_text(rhs, "peer raft")?
+                peers.push(nomak.raft.PeerInfo {
+                    node_id,
+                    raft_addr: rhs,
+                    client_host: raft_host,
+                    client_port: nomak.broker.DEFAULT_PORT.to_i32(),
+                })
+            }
+        }
+    }
+    peers
+}
+
 /// Parses `nomak serve [options]` CLI arguments (excluding the leading `"serve"` token) into a
 /// validated [[nomak.broker.Config]].
 priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.broker.Error } {
     let cfg: nomak.broker.Config = nomak.broker.Config.default()
     let explicit_adv_host: bool = false
+    let raft_min_ticks: u64 = nomak.raft.DEFAULT_ELECTION_TIMEOUT_MIN_TICKS
+    let raft_max_ticks: u64 = nomak.raft.DEFAULT_ELECTION_TIMEOUT_MAX_TICKS
     let i: u64 = 0
     while i < args.len() {
         let flag: str = args[i]
@@ -160,6 +233,13 @@ priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.
             || flag == "--data-dir"
             || flag == "--default-partitions"
             || flag == "--max-frame-size"
+            || flag == "--raft-listen"
+            || flag == "--peers"
+            || flag == "--raft-tick-ms"
+            || flag == "--raft-election-min-ticks"
+            || flag == "--raft-election-max-ticks"
+            || flag == "--raft-heartbeat-ticks"
+            || flag == "--raft-request-timeout-ms"
         {
             if i + 1 >= args.len() {
                 fail nomak.broker.Error.InvalidConfig { reason: "missing value for $flag" }
@@ -190,6 +270,27 @@ priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.
                 cfg = cfg.with_default_partitions(parse_i32_flag(flag, val)?)
             } else if flag == "--max-frame-size" {
                 cfg = cfg.with_max_frame_size(parse_u64_flag(flag, val)?)
+            } else if flag == "--raft-listen" {
+                let raddr: std.sys.SocketAddr = try {
+                    std.sys.SocketAddr.parse(val)?
+                } catch {
+                    std.Malformed { .. } => fail nomak.broker.Error.InvalidConfig { reason: "invalid --raft-listen address: $val" }
+                }
+                cfg = cfg.with_raft_listen_addr(raddr)
+            } else if flag == "--peers" {
+                cfg = cfg.with_peers(parse_peers_flag(val)?)
+            } else if flag == "--raft-tick-ms" {
+                cfg = cfg.with_raft_tick_interval_ms(parse_u64_flag(flag, val)?)
+            } else if flag == "--raft-election-min-ticks" {
+                raft_min_ticks = parse_u64_flag(flag, val)?
+                cfg = cfg.with_raft_election_ticks(raft_min_ticks, raft_max_ticks)
+            } else if flag == "--raft-election-max-ticks" {
+                raft_max_ticks = parse_u64_flag(flag, val)?
+                cfg = cfg.with_raft_election_ticks(raft_min_ticks, raft_max_ticks)
+            } else if flag == "--raft-heartbeat-ticks" {
+                cfg = cfg.with_raft_heartbeat_ticks(parse_u64_flag(flag, val)?)
+            } else if flag == "--raft-request-timeout-ms" {
+                cfg = cfg.with_raft_request_timeout_ms(parse_u64_flag(flag, val)?)
             }
             i += 2
         } else {
@@ -210,10 +311,41 @@ priv fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sy
     let _ = res
 }
 
-priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, nomak.broker.Error } {
+priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, nomak.broker.Error } {
     let cfg: nomak.broker.Config = parse_serve_config(serve_args)?
     let watcher: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer close_signal_watcher_quiet(move watcher)
+
+    let sig_fd: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(watcher)
+    if cfg.is_clustered() {
+        let (server, handle): (nomak.broker.ClusterServer, nomak.broker.ClusterServerHandle) = nomak.broker.ClusterServer.bind(cfg)?
+        defer nomak.broker.ClusterServerHandle.release(move handle)
+
+        let bound_kafka: u16 = handle.kafka_port()
+        let bound_raft: u16 = handle.raft_port()
+        let listen_text: str = cfg.listen_addr.with_port(bound_kafka).text()
+        let adv_port: i32 = if cfg.advertised_port > 0 { cfg.advertised_port } else { bound_kafka.to_i32() }
+        let print_res: Result<(), std.sys.IoError> = try {
+            print_line("nomak clustered broker listening on $listen_text (raft_port=$bound_raft, advertised=${cfg.advertised_host}:$adv_port, broker_id=${cfg.broker_id}, peers=${cfg.peers.len()}, data_dir=${cfg.data_dir})")?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if print_res is .Err(e) {
+            nomak.broker.ClusterServer.close(move server)
+            fail e
+        }
+
+        nomak.broker.ClusterServer.run_until(move server, sig_fd) {
+            let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+                .Ok(std.sys.Signals.try_recv(watcher)?)
+            } catch {
+                e => .Err(e)
+            }
+            sig_res is .Ok(.Some(_))
+        }?
+        return 0
+    }
 
     let (server, handle): (nomak.broker.Server, nomak.broker.ServerHandle) = nomak.broker.Server.bind(cfg)?
     defer nomak.broker.ServerHandle.release(move handle)
@@ -232,7 +364,6 @@ priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, s
         fail e
     }
 
-    let sig_fd: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(watcher)
     nomak.broker.Server.run_until(move server, sig_fd) {
         let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
             .Ok(std.sys.Signals.try_recv(watcher)?)
@@ -254,7 +385,7 @@ priv fn format_bases(bases: Vec<u64>) -> str {
     out
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, nomak.storage.Error, nomak.broker.Error } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, nomak.storage.Error, nomak.broker.Error } {
     if args.is_empty() || args[0] == "demo" {
         print_line(run_demo()?)?
         return 0
@@ -321,7 +452,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
     1
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
     let args: Vec<str> = std.os.args()
     try {
         dispatch(args)?

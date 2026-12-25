@@ -1,0 +1,260 @@
+namespace nomak.raft
+
+priv const RPC_WIRE_VERSION: u8 = 1u8
+priv const RPC_KIND_REQUEST_VOTE_REQ: u8 = 1u8
+priv const RPC_KIND_REQUEST_VOTE_RESP: u8 = 2u8
+priv const RPC_KIND_APPEND_ENTRIES_REQ: u8 = 3u8
+priv const RPC_KIND_APPEND_ENTRIES_RESP: u8 = 4u8
+
+/// Minimum valid frame body size: 4-byte CRC-32C + 1-byte version + 1-byte kind + 4-byte from + 4-byte to.
+priv const MIN_RPC_FRAME_BODY: u64 = 14
+
+/// Result of inspecting a streaming TCP receive buffer for a length-prefixed Raft RPC frame.
+@derive(Copy, Eq)
+pub enum RpcFrameStatus {
+    Incomplete { needed_bytes: u64 }
+    Complete { payload_start: u64, payload_end: u64, next_pos: u64 }
+}
+
+/// Inspects `buf` for a complete `[size: u32 BE][crc32c: u32 BE][payload]` Raft RPC frame,
+/// failing closed immediately if the 4-byte length prefix is invalid or exceeds `max_frame_bytes`.
+pub fn inspect_rpc_frame(buf: [u8], max_frame_bytes: u64) -> RpcFrameStatus fails { Error } {
+    if buf.len() < 4 {
+        return RpcFrameStatus.Incomplete { needed_bytes: 4 - buf.len() }
+    }
+    let body_len: u64 = std.bytes.load_u32_be(buf, 0).to_u64()
+    if body_len < MIN_RPC_FRAME_BODY {
+        fail Error.Wire { reason: "raft rpc frame too short: $body_len bytes" }
+    }
+    if body_len > max_frame_bytes {
+        fail Error.Wire { reason: "raft rpc frame size $body_len exceeds max $max_frame_bytes" }
+    }
+    let total: u64 = 4 + body_len
+    if buf.len() < total {
+        return RpcFrameStatus.Incomplete { needed_bytes: total - buf.len() }
+    }
+    RpcFrameStatus.Complete {
+        payload_start: 4,
+        payload_end: total,
+        next_pos: total,
+    }
+}
+
+priv fn push_i32_be(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_be(v.to_u32())
+}
+
+priv fn read_u8_at(src: [u8], mut pos: u64, ctx: str) -> u8 fails { Error } {
+    if pos >= src.len() {
+        fail Error.Wire { reason: "unexpected eof reading $ctx" }
+    }
+    let v: u8 = src[pos]
+    pos += 1
+    v
+}
+
+priv fn read_u32_at(src: [u8], mut pos: u64, ctx: str) -> u32 fails { Error } {
+    if pos + 4 > src.len() {
+        fail Error.Wire { reason: "unexpected eof reading $ctx" }
+    }
+    let v: u32 = std.bytes.load_u32_be(src, pos)
+    pos += 4
+    v
+}
+
+priv fn read_i32_at(src: [u8], mut pos: u64, ctx: str) -> i32 fails { Error } {
+    read_u32_at(src, mut pos, ctx)?.to_i32()
+}
+
+priv fn read_u64_at(src: [u8], mut pos: u64, ctx: str) -> u64 fails { Error } {
+    if pos + 8 > src.len() {
+        fail Error.Wire { reason: "unexpected eof reading $ctx" }
+    }
+    let v: u64 = std.bytes.load_u64_be(src, pos)
+    pos += 8
+    v
+}
+
+/// Encodes one [[Message]] into a length-prefixed, CRC-32C-protected binary frame.
+pub fn encode_message_frame(msg: Message, max_frame_bytes: u64) -> Vec<u8> fails { Error } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    body.push_byte(RPC_WIRE_VERSION)
+    match msg.payload {
+        .RequestVoteReq { req } => {
+            body.push_byte(RPC_KIND_REQUEST_VOTE_REQ)
+            push_i32_be(mut body, msg.from)
+            push_i32_be(mut body, msg.to)
+            body.push_u64_be(req.term)
+            push_i32_be(mut body, req.candidate_id)
+            body.push_u64_be(req.last_log_index)
+            body.push_u64_be(req.last_log_term)
+        }
+        .RequestVoteResp { resp } => {
+            body.push_byte(RPC_KIND_REQUEST_VOTE_RESP)
+            push_i32_be(mut body, msg.from)
+            push_i32_be(mut body, msg.to)
+            body.push_u64_be(resp.term)
+            body.push_byte(if resp.vote_granted { 1u8 } else { 0u8 })
+        }
+        .AppendEntriesReq { req } => {
+            body.push_byte(RPC_KIND_APPEND_ENTRIES_REQ)
+            push_i32_be(mut body, msg.from)
+            push_i32_be(mut body, msg.to)
+            body.push_u64_be(req.term)
+            push_i32_be(mut body, req.leader_id)
+            body.push_u64_be(req.prev_log_index)
+            body.push_u64_be(req.prev_log_term)
+            body.push_u64_be(req.leader_commit)
+            if req.entries.len() > 0xffffffffu64 {
+                fail Error.Wire { reason: "too many entries in AppendEntriesRequest" }
+            }
+            body.push_u32_be(req.entries.len().to_u32())
+            for i in 0..req.entries.len() {
+                let e: LogEntry = req.entries[i]
+                body.push_u64_be(e.index)
+                body.push_u64_be(e.term)
+                if e.data.len() > 0xffffffffu64 {
+                    fail Error.Wire { reason: "log entry data exceeds u32 max" }
+                }
+                body.push_u32_be(e.data.len().to_u32())
+                body.push_bytes(e.data.view_of())
+            }
+        }
+        .AppendEntriesResp { resp } => {
+            body.push_byte(RPC_KIND_APPEND_ENTRIES_RESP)
+            push_i32_be(mut body, msg.from)
+            push_i32_be(mut body, msg.to)
+            body.push_u64_be(resp.term)
+            body.push_byte(if resp.success { 1u8 } else { 0u8 })
+            body.push_u64_be(resp.match_index)
+            body.push_u64_be(resp.conflict_index)
+            body.push_u64_be(resp.conflict_term)
+        }
+    }
+
+    let frame_body_len: u64 = 4 + body.len()
+    if frame_body_len > max_frame_bytes || frame_body_len > 0xffffffffu64 {
+        fail Error.Wire { reason: "encoded raft rpc frame ($frame_body_len bytes) exceeds max $max_frame_bytes" }
+    }
+    let crc: u32 = std.hash.crc32c(body.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + frame_body_len)
+    out.push_u32_be(frame_body_len.to_u32())
+    out.push_u32_be(crc)
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one Raft RPC frame body (bytes `[payload_start..payload_end]` returned by
+/// [[inspect_rpc_frame]]), verifying its CRC-32C checksum and rejecting trailing bytes.
+pub fn decode_message_payload(payload: [u8]) -> Message fails { Error } {
+    if payload.len() < MIN_RPC_FRAME_BODY {
+        fail Error.Wire { reason: "raft rpc payload too short: ${payload.len()} bytes" }
+    }
+    let stored_crc: u32 = std.bytes.load_u32_be(payload, 0)
+    let body: [u8] = payload[4..payload.len()]
+    let computed_crc: u32 = std.hash.crc32c(body)
+    if stored_crc != computed_crc {
+        fail Error.Wire { reason: "raft rpc crc32c mismatch: expected $stored_crc, computed $computed_crc" }
+    }
+
+    let pos: u64 = 0
+    let ver: u8 = read_u8_at(body, mut pos, "version")?
+    if ver != RPC_WIRE_VERSION {
+        fail Error.Wire { reason: "unsupported raft rpc wire version: $ver" }
+    }
+    let kind: u8 = read_u8_at(body, mut pos, "kind")?
+    let from: i32 = read_i32_at(body, mut pos, "from")?
+    let to: i32 = read_i32_at(body, mut pos, "to")?
+
+    let msg_payload: MessagePayload = if kind == RPC_KIND_REQUEST_VOTE_REQ {
+        let term: u64 = read_u64_at(body, mut pos, "rv.term")?
+        let candidate_id: i32 = read_i32_at(body, mut pos, "rv.candidate_id")?
+        let last_log_index: u64 = read_u64_at(body, mut pos, "rv.last_log_index")?
+        let last_log_term: u64 = read_u64_at(body, mut pos, "rv.last_log_term")?
+        MessagePayload.RequestVoteReq {
+            req: RequestVoteRequest { term, candidate_id, last_log_index, last_log_term },
+        }
+    } else if kind == RPC_KIND_REQUEST_VOTE_RESP {
+        let term: u64 = read_u64_at(body, mut pos, "rvr.term")?
+        let granted_b: u8 = read_u8_at(body, mut pos, "rvr.vote_granted")?
+        if granted_b > 1u8 {
+            fail Error.Wire { reason: "invalid boolean byte $granted_b in RequestVoteResponse" }
+        }
+        MessagePayload.RequestVoteResp {
+            resp: RequestVoteResponse { term, vote_granted: granted_b == 1u8 },
+        }
+    } else if kind == RPC_KIND_APPEND_ENTRIES_REQ {
+        let term: u64 = read_u64_at(body, mut pos, "ae.term")?
+        let leader_id: i32 = read_i32_at(body, mut pos, "ae.leader_id")?
+        let prev_log_index: u64 = read_u64_at(body, mut pos, "ae.prev_log_index")?
+        let prev_log_term: u64 = read_u64_at(body, mut pos, "ae.prev_log_term")?
+        let leader_commit: u64 = read_u64_at(body, mut pos, "ae.leader_commit")?
+        let entry_count: u64 = read_u32_at(body, mut pos, "ae.entry_count")?.to_u64()
+        // Validate minimum bytes needed (20 bytes per entry header) before allocating.
+        let remaining: u64 = body.len() - pos
+        if entry_count > remaining / 20 {
+            fail Error.Wire { reason: "entry_count $entry_count exceeds remaining frame bytes $remaining" }
+        }
+        let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(entry_count)
+        for _ in 0..entry_count {
+            let idx: u64 = read_u64_at(body, mut pos, "entry.index")?
+            let eterm: u64 = read_u64_at(body, mut pos, "entry.term")?
+            let dlen: u64 = read_u32_at(body, mut pos, "entry.data_len")?.to_u64()
+            if dlen > body.len() - pos {
+                fail Error.Wire { reason: "entry data length $dlen exceeds remaining frame bytes" }
+            }
+            let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
+            data.push_bytes(body[pos..(pos + dlen)])
+            pos += dlen
+            entries.push(LogEntry { index: idx, term: eterm, data })
+        }
+        MessagePayload.AppendEntriesReq {
+            req: AppendEntriesRequest {
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit,
+            },
+        }
+    } else if kind == RPC_KIND_APPEND_ENTRIES_RESP {
+        let term: u64 = read_u64_at(body, mut pos, "aer.term")?
+        let ok_b: u8 = read_u8_at(body, mut pos, "aer.success")?
+        if ok_b > 1u8 {
+            fail Error.Wire { reason: "invalid boolean byte $ok_b in AppendEntriesResponse" }
+        }
+        let match_index: u64 = read_u64_at(body, mut pos, "aer.match_index")?
+        let conflict_index: u64 = read_u64_at(body, mut pos, "aer.conflict_index")?
+        let conflict_term: u64 = read_u64_at(body, mut pos, "aer.conflict_term")?
+        MessagePayload.AppendEntriesResp {
+            resp: AppendEntriesResponse {
+                term,
+                success: ok_b == 1u8,
+                match_index,
+                conflict_index,
+                conflict_term,
+            },
+        }
+    } else {
+        fail Error.Wire { reason: "unknown raft rpc kind: $kind" }
+    }
+
+    if pos != body.len() {
+        fail Error.Wire { reason: "trailing bytes in raft rpc payload: ${body.len() - pos}" }
+    }
+    Message { from, to, payload: msg_payload }
+}
+
+/// Decodes a complete length-prefixed Raft RPC frame, returning `(message, consumed_bytes)`.
+pub fn decode_message_frame(buf: [u8], max_frame_bytes: u64) -> (Message, u64) fails { Error } {
+    match inspect_rpc_frame(buf, max_frame_bytes)? {
+        .Incomplete { needed_bytes } => {
+            fail Error.Wire { reason: "incomplete raft rpc frame (need $needed_bytes more bytes)" }
+        }
+        .Complete { payload_start, payload_end, next_pos } => {
+            let msg: Message = decode_message_payload(buf[payload_start..payload_end])?
+            (msg, next_pos)
+        }
+    }
+}

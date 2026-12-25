@@ -1,0 +1,38 @@
+namespace nomak.raft
+
+/// Typed errors raised by Raft configuration, persistence, RPC framing, or client proposals.
+@derive(Eq)
+pub enum Error {
+    InvalidConfig { reason: str }
+    Storage { error: nomak.storage.Error }
+    CorruptState { path: str, reason: str }
+    Wire { reason: str }
+    NotLeader { leader_id: Option<i32> }
+    Io { kind: std.sys.IoKind, path: str }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .InvalidConfig { reason } => out.push("invalid raft config: $reason")
+            .Storage { error } => out.push("raft storage error: $error")
+            .CorruptState { path, reason } => out.push("corrupt raft state ($path): $reason")
+            .Wire { reason } => out.push("raft wire error: $reason")
+            .NotLeader { leader_id } => {
+                match leader_id {
+                    .Some(lid) => out.push("not raft leader (current leader: $lid)")
+                    .None => out.push("not raft leader (no leader elected)")
+                }
+            }
+            .Io { kind, path } => out.push("raft io error ($kind) on $path")
+        }
+    }
+}
+
+priv fn wrap_io(e: std.sys.IoError) -> Error {
+    Error.Io { kind: e.kind, path: e.path.clone() }
+}
+
+priv fn wrap_storage(e: nomak.storage.Error) -> Error {
+    Error.Storage { error: e.clone() }
+}

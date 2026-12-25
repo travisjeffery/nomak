@@ -43,9 +43,11 @@ pub enum FrameOutcome {
     ProtocolError { error: nomak.protocol.Error }
 }
 
-/// Single-broker Kafka state machine managing persistent topics, partitions, and `CommitLog`s.
+/// Single-broker (or Raft-replicated cluster-member) Kafka state machine managing persistent
+/// topics, partitions, and `CommitLog`s.
 pub linear struct Broker {
     priv config: Config
+    priv last_applied_raft_index: u64
     priv topics: Vec<TopicState>
     priv name_to_idx: Map<str, u64>
     priv id_to_idx: Map<nomak.protocol.Uuid, u64>
@@ -87,10 +89,12 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
     }
 
     let maybe_meta: Option<PersistedMetadata> = load_metadata(config.data_dir)?
+    let last_applied_raft_index: u64 = 0
     let topics: Vec<TopicState> = Vec.new_linear<TopicState>()
     let name_to_idx: Map<str, u64> = Map.new()
     let id_to_idx: Map<nomak.protocol.Uuid, u64> = Map.new()
     if maybe_meta is .Some(meta) {
+        last_applied_raft_index = meta.last_applied_raft_index
         let mpath: str = metadata_path(config.data_dir)
         for i in 0..meta.topics.len() {
             let pt: PersistedTopic = meta.topics[i]
@@ -141,7 +145,7 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
         }
     }
 
-    let broker: Broker = Broker { config: config.clone(), topics, name_to_idx, id_to_idx }
+    let broker: Broker = Broker { config: config.clone(), last_applied_raft_index, topics, name_to_idx, id_to_idx }
     if maybe_meta is .None {
         let save_res: Result<(), Error> = try {
             broker.persist_metadata()?
@@ -164,6 +168,11 @@ pub fn Broker.config(b: Broker) -> view Config {
 /// Updates the advertised port (used by `BoundServer` when binding to ephemeral port `0`).
 pub fn Broker.set_advertised_port(mut b: Broker, port: i32) {
     b.config.advertised_port = port
+}
+
+/// Returns the highest Raft log index already applied to this broker's durable state.
+pub fn Broker.last_applied_raft_index(b: Broker) -> u64 {
+    b.last_applied_raft_index
 }
 
 /// Returns the number of topics currently hosted by this broker.
@@ -228,9 +237,280 @@ priv fn Broker.persist_metadata(b: Broker) needs { std.sys.Fs } fails { Error } 
         version: METADATA_FORMAT_VERSION,
         broker_id: b.config.broker_id,
         cluster_id: b.config.cluster_id.clone(),
+        last_applied_raft_index: b.last_applied_raft_index,
         topics: list,
     }
     save_metadata(b.config.data_dir, meta)?
+}
+
+/// Applies one committed Raft [[ClusterCommand]] at 1-based `raft_index` idempotently,
+/// persisting `last_applied_raft_index` so crashes and restarts never double-apply entries.
+pub fn Broker.apply_cluster_command(
+    mut b: Broker,
+    raft_index: u64,
+    cmd: ClusterCommand,
+) -> ClusterApplyOutcome needs { std.sys.Fs } fails { Error } {
+    if raft_index <= b.last_applied_raft_index {
+        return ClusterApplyOutcome.AlreadyApplied
+    }
+    match cmd {
+        .NoOp => {
+            b.last_applied_raft_index = raft_index
+            b.persist_metadata()?
+            ClusterApplyOutcome.NoOp
+        }
+        .CreateTopic { name, num_partitions, .. } => {
+            let prev_idx: u64 = b.last_applied_raft_index
+            b.last_applied_raft_index = raft_index
+            match b.create_topic(name, num_partitions) {
+                .Ok(tid) => ClusterApplyOutcome.CreateTopic {
+                    topic_id: tid,
+                    error_code: nomak.protocol.ErrorCode.None,
+                }
+                .Err(ec) => {
+                    // Topic creation rejected deterministically (e.g. already existed); still advance applied index.
+                    let save_res: Result<(), Error> = try {
+                        b.persist_metadata()?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    if save_res is .Err(e) {
+                        b.last_applied_raft_index = prev_idx
+                        fail e
+                    }
+                    ClusterApplyOutcome.CreateTopic {
+                        topic_id: nomak.protocol.Uuid.zero(),
+                        error_code: ec,
+                    }
+                }
+            }
+        }
+        .ProduceBatch { topic, partition, leader_epoch, sync, records } => {
+            let outcome: PartitionAppendOutcome = match b.name_to_idx.lookup(topic) {
+                .None => PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition }
+                .Some(t_idx) => {
+                    if partition < 0 || partition.to_u64() >= b.topics[t_idx].partitions.len() {
+                        PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition }
+                    } else if records.is_empty() {
+                        let p_idx: u64 = partition.to_u64()
+                        PartitionAppendOutcome.Ok {
+                            base_offset: b.topics[t_idx].partitions[p_idx].next_offset(),
+                            log_start_offset: b.topics[t_idx].partitions[p_idx].log_start_offset(),
+                        }
+                    } else {
+                        let p_idx: u64 = partition.to_u64()
+                        b.topics[t_idx].partitions[p_idx].append_batches(records.view_of(), leader_epoch, sync)
+                    }
+                }
+            }
+            b.last_applied_raft_index = raft_index
+            b.persist_metadata()?
+            ClusterApplyOutcome.Produce { outcome }
+        }
+    }
+}
+
+/// Validates that `(topic, partition)` exists and `raw` contains well-formed RecordBatch v2 frames
+/// within `max_record_bytes`, before proposing a `ProduceBatch` command to Raft.
+pub fn Broker.validate_produce_batch(
+    b: Broker,
+    topic: str,
+    partition: i32,
+    raw: [u8],
+) -> Result<(), nomak.protocol.ErrorCode> {
+    let .Some(t_idx) = b.name_to_idx.lookup(topic) else {
+        return .Err(nomak.protocol.ErrorCode.UnknownTopicOrPartition)
+    }
+    if partition < 0 || partition.to_u64() >= b.topics[t_idx].partitions.len() {
+        return .Err(nomak.protocol.ErrorCode.UnknownTopicOrPartition)
+    }
+    if raw.is_empty() {
+        return .Ok(())
+    }
+    let headers: Vec<nomak.protocol.RecordBatchHeader> = try {
+        nomak.protocol.validate_record_batches(raw)?
+    } catch {
+        e => return .Err(map_batch_protocol_error(e))
+    }
+    let max_rec: u64 = b.config.storage.max_record_bytes
+    for i in 0..headers.len() {
+        if headers[i].records_count <= 0 {
+            return .Err(nomak.protocol.ErrorCode.InvalidRecord)
+        }
+        if headers[i].total_len() > max_rec {
+            return .Err(nomak.protocol.ErrorCode.MessageTooLarge)
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a `CreatableTopic` request in multi-broker Raft cluster mode.
+pub fn Broker.validate_create_topic_clustered(
+    b: Broker,
+    spec: nomak.protocol.CreatableTopic,
+    member_ids: Vec<i32>,
+) -> Result<(i32, i16), (nomak.protocol.ErrorCode, str)> {
+    if !is_valid_topic_name(spec.name) {
+        return .Err((nomak.protocol.ErrorCode.InvalidTopicException, "invalid topic name"))
+    }
+    if b.name_to_idx.contains(spec.name) {
+        return .Err((nomak.protocol.ErrorCode.TopicAlreadyExists, "topic already exists"))
+    }
+    let cluster_size: i16 = member_ids.len().to_i16()
+    if !spec.assignments.is_empty() {
+        let count: i32 = spec.assignments.len().to_i32()
+        if count > MAX_PARTITIONS_PER_TOPIC {
+            return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "too many partitions in assignment"))
+        }
+        let seen: Set<i32> = Set.new()
+        let first_rf: i16 = 0i16
+        for i in 0..spec.assignments.len() {
+            let a: nomak.protocol.CreatableReplicaAssignment = spec.assignments[i]
+            if a.partition_index < 0 || a.partition_index >= count || seen.contains(a.partition_index) {
+                return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "invalid partition index in replica assignment"))
+            }
+            let _ = seen.insert(a.partition_index)
+            if a.broker_ids.is_empty() {
+                return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "replica assignment must list at least one broker"))
+            }
+            if i == 0 {
+                first_rf = a.broker_ids.len().to_i16()
+            }
+            for j in 0..a.broker_ids.len() {
+                if !member_ids.contains(a.broker_ids[j]) {
+                    return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "unknown broker id in replica assignment"))
+                }
+            }
+        }
+        return .Ok((count, first_rf))
+    }
+
+    let num_parts: i32 = if spec.num_partitions == -1 {
+        b.config.default_partitions
+    } else {
+        spec.num_partitions
+    }
+    if num_parts < 1 || num_parts > MAX_PARTITIONS_PER_TOPIC {
+        return .Err((nomak.protocol.ErrorCode.InvalidPartitions, "num_partitions must be between 1 and $MAX_PARTITIONS_PER_TOPIC"))
+    }
+    let rf: i16 = if spec.replication_factor == -1i16 { cluster_size } else { spec.replication_factor }
+    if rf < 1i16 || rf > cluster_size {
+        return .Err((nomak.protocol.ErrorCode.InvalidReplicationFactor, "replication_factor must be between 1 and $cluster_size"))
+    }
+    .Ok((num_parts, rf))
+}
+
+priv fn Broker.build_clustered_metadata_topic(
+    b: Broker,
+    t_idx: u64,
+    leader_id: Option<i32>,
+    leader_epoch: i32,
+    replica_nodes: Vec<i32>,
+) -> nomak.protocol.MetadataTopic {
+    let pcount: u64 = b.topics[t_idx].partitions.len()
+    let partitions: Vec<nomak.protocol.MetadataPartition> = Vec.with_capacity<nomak.protocol.MetadataPartition>(pcount)
+    let part_err: i16 = if leader_id is .Some(_) {
+        nomak.protocol.ErrorCode.None.code()
+    } else {
+        nomak.protocol.ErrorCode.LeaderNotAvailable.code()
+    }
+    let lid: i32 = leader_id ?? -1
+    for p in 0..pcount {
+        partitions.push(nomak.protocol.MetadataPartition {
+            error_code: part_err,
+            partition_index: p.to_i32(),
+            leader_id: lid,
+            leader_epoch,
+            replica_nodes: replica_nodes.clone(),
+            isr_nodes: replica_nodes.clone(),
+            offline_replicas: [],
+        })
+    }
+    nomak.protocol.MetadataTopic {
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        name: .Some(b.topics[t_idx].name.clone()),
+        topic_id: b.topics[t_idx].topic_id,
+        is_internal: false,
+        partitions,
+    }
+}
+
+/// Builds a `MetadataResponse` in multi-broker Raft cluster mode, advertising all cluster brokers,
+/// the current Raft controller/leader, and partition leadership and replica sets.
+///
+/// Does NOT auto-create missing topics locally (auto-creation in cluster mode is proposed through Raft
+/// by [[ClusterServer]] on the leader).
+pub fn Broker.handle_metadata_clustered(
+    b: Broker,
+    req: nomak.protocol.MetadataRequest,
+    version: i16,
+    cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
+    leader_id: Option<i32>,
+    leader_epoch: i32,
+) -> nomak.protocol.MetadataResponse {
+    let replica_nodes: Vec<i32> = Vec.with_capacity<i32>(cluster_brokers.len())
+    for i in 0..cluster_brokers.len() {
+        replica_nodes.push(cluster_brokers[i].node_id)
+    }
+
+    let topics_out: Vec<nomak.protocol.MetadataTopic> = []
+    let list_all: bool = match req.topics {
+        .None => true
+        .Some(ts) => version == 0 && ts.is_empty()
+    }
+
+    if list_all {
+        let sorted_names: Vec<str> = b.topic_names()
+        for i in 0..sorted_names.len() {
+            if b.name_to_idx.lookup(sorted_names[i]) is .Some(t_idx) {
+                topics_out.push(b.build_clustered_metadata_topic(t_idx, leader_id, leader_epoch, replica_nodes))
+            }
+        }
+    } else if req.topics is .Some(requested) {
+        for i in 0..requested.len() {
+            let sel: nomak.protocol.MetadataRequestTopic = requested[i]
+            match sel.name {
+                .Some(name) => {
+                    if !is_valid_topic_name(name) {
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.InvalidTopicException.code(),
+                            name: .Some(name.clone()),
+                            topic_id: nomak.protocol.Uuid.zero(),
+                        })
+                    } else if b.name_to_idx.lookup(name) is .Some(t_idx) {
+                        topics_out.push(b.build_clustered_metadata_topic(t_idx, leader_id, leader_epoch, replica_nodes))
+                    } else {
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                            name: .Some(name.clone()),
+                            topic_id: nomak.protocol.Uuid.zero(),
+                        })
+                    }
+                }
+                .None => {
+                    if b.id_to_idx.lookup(sel.topic_id) is .Some(t_idx) {
+                        topics_out.push(b.build_clustered_metadata_topic(t_idx, leader_id, leader_epoch, replica_nodes))
+                    } else {
+                        let missing_name: Option<str> = if version >= 12 { .None } else { .Some("") }
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.UnknownTopicId.code(),
+                            name: missing_name,
+                            topic_id: sel.topic_id,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    nomak.protocol.MetadataResponse {
+        throttle_time_ms: 0,
+        brokers: cluster_brokers.clone(),
+        cluster_id: .Some(b.config.cluster_id.clone()),
+        controller_id: leader_id ?? -1,
+        topics: topics_out,
+    }
 }
 
 /// Creates a new topic with `num_partitions` partitions backed by `CommitLog`s and persists metadata.

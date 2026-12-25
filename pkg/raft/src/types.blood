@@ -1,0 +1,114 @@
+namespace nomak.raft
+
+/// Raft server role in the consensus state machine.
+@derive(Copy, Eq, Hash)
+pub enum Role {
+    Follower
+    Candidate
+    Leader
+}
+
+impl std.Show for Role {
+    fn show(r: Self, mut out: str) {
+        match r {
+            .Follower => out.push("Follower")
+            .Candidate => out.push("Candidate")
+            .Leader => out.push("Leader")
+        }
+    }
+}
+
+/// Durable Raft hard state that MUST be persisted to stable storage before responding to RPCs.
+@derive(Copy, Eq, Hash, std.Json)
+pub struct HardState {
+    pub current_term: u64 = 0
+    pub voted_for: Option<i32> = .None
+}
+
+/// One replicated Raft log entry (1-based `index`). An empty `data` vector denotes a Raft NoOp entry.
+@derive(Eq, Hash)
+pub struct LogEntry {
+    pub index: u64
+    pub term: u64
+    pub data: Vec<u8> = []
+}
+
+/// Raft `RequestVote` RPC arguments (Figure 2).
+@derive(Copy, Eq, Hash)
+pub struct RequestVoteRequest {
+    pub term: u64
+    pub candidate_id: i32
+    pub last_log_index: u64
+    pub last_log_term: u64
+}
+
+/// Raft `RequestVote` RPC reply (Figure 2).
+@derive(Copy, Eq, Hash)
+pub struct RequestVoteResponse {
+    pub term: u64
+    pub vote_granted: bool
+}
+
+/// Raft `AppendEntries` RPC arguments (Figure 2).
+@derive(Eq, Hash)
+pub struct AppendEntriesRequest {
+    pub term: u64
+    pub leader_id: i32
+    pub prev_log_index: u64
+    pub prev_log_term: u64
+    pub entries: Vec<LogEntry> = []
+    pub leader_commit: u64 = 0
+}
+
+/// Raft `AppendEntries` RPC reply with conflict hints for fast log backtracking.
+@derive(Copy, Eq, Hash)
+pub struct AppendEntriesResponse {
+    pub term: u64
+    pub success: bool
+    /// Highest log index known to match the leader on success (`0` on rejection).
+    pub match_index: u64
+    /// First index in the follower's log with `conflict_term`, or `log_len + 1` if follower is shorter.
+    pub conflict_index: u64 = 0
+    /// Term of the conflicting entry at `prev_log_index`, or `0` if follower has no entry there.
+    pub conflict_term: u64 = 0
+}
+
+/// Typed Raft peer-to-peer RPC payload.
+@derive(Eq, Hash)
+pub enum MessagePayload {
+    RequestVoteReq { req: RequestVoteRequest }
+    RequestVoteResp { resp: RequestVoteResponse }
+    AppendEntriesReq { req: AppendEntriesRequest }
+    AppendEntriesResp { resp: AppendEntriesResponse }
+}
+
+/// Directed Raft RPC message between two cluster members.
+@derive(Eq, Hash)
+pub struct Message {
+    pub from: i32
+    pub to: i32
+    pub payload: MessagePayload
+}
+
+/// Batch of side effects produced by a [[Node]] since the last `take_ready()` call.
+///
+/// Hosts must persist `hard_state` and `truncate_from` + `new_entries` to [[Store]]
+/// BEFORE transmitting `messages`, then apply `committed_entries` in order to the state machine.
+@derive(Eq)
+pub struct Ready {
+    pub hard_state: HardState
+    pub hard_state_changed: bool
+    /// If `.Some(idx)` (1-based), truncate durable log entries with `index >= idx` before appending.
+    pub truncate_from: Option<u64>
+    pub new_entries: Vec<LogEntry>
+    pub messages: Vec<Message>
+    pub committed_entries: Vec<LogEntry>
+}
+
+pub fn Ready.is_empty(r: Ready) -> bool {
+    !r.hard_state_changed
+        && r.truncate_from is .None
+        && r.new_entries.is_empty()
+        && r.messages.is_empty()
+        && r.committed_entries.is_empty()
+}

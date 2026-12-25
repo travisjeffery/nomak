@@ -1,0 +1,113 @@
+namespace nomak.raft
+
+test "raft rpc encode and decode round-trip all 4 message variants" {
+    let msgs: Vec<Message> = [
+        Message {
+            from: 1,
+            to: 2,
+            payload: MessagePayload.RequestVoteReq {
+                req: RequestVoteRequest {
+                    term: 7,
+                    candidate_id: 1,
+                    last_log_index: 42,
+                    last_log_term: 6,
+                },
+            },
+        },
+        Message {
+            from: 2,
+            to: 1,
+            payload: MessagePayload.RequestVoteResp {
+                resp: RequestVoteResponse { term: 7, vote_granted: true },
+            },
+        },
+        Message {
+            from: 1,
+            to: 3,
+            payload: MessagePayload.AppendEntriesReq {
+                req: AppendEntriesRequest {
+                    term: 7,
+                    leader_id: 1,
+                    prev_log_index: 2,
+                    prev_log_term: 5,
+                    entries: [
+                        LogEntry { index: 3, term: 7, data: [] },
+                        LogEntry { index: 4, term: 7, data: std.bytes.of_str("create-topic:orders") },
+                    ],
+                    leader_commit: 3,
+                },
+            },
+        },
+        Message {
+            from: 3,
+            to: 1,
+            payload: MessagePayload.AppendEntriesResp {
+                resp: AppendEntriesResponse {
+                    term: 7,
+                    success: false,
+                    match_index: 0,
+                    conflict_index: 2,
+                    conflict_term: 4,
+                },
+            },
+        },
+    ]
+
+    for i in 0..msgs.len() {
+        let frame: Vec<u8> = encode_message_frame(msgs[i], DEFAULT_MAX_RPC_FRAME_BYTES)?
+        let (decoded, consumed) = decode_message_frame(frame.view_of(), DEFAULT_MAX_RPC_FRAME_BYTES)?
+        assert consumed == frame.len()
+        assert decoded == msgs[i]
+    }
+}
+
+test "raft rpc frame inspector detects incomplete, oversized, corrupt crc, and trailing bytes" {
+    let msg: Message = Message {
+        from: 0,
+        to: 1,
+        payload: MessagePayload.RequestVoteResp {
+            resp: RequestVoteResponse { term: 3, vote_granted: false },
+        },
+    }
+    let frame: Vec<u8> = encode_message_frame(msg, DEFAULT_MAX_RPC_FRAME_BYTES)?
+
+    // Partial header and partial body report Incomplete
+    assert inspect_rpc_frame(frame[0..2], DEFAULT_MAX_RPC_FRAME_BYTES)? is .Incomplete { needed_bytes: 2 }
+    assert inspect_rpc_frame(frame[0..(frame.len() - 1)], DEFAULT_MAX_RPC_FRAME_BYTES)? is .Incomplete { needed_bytes: 1 }
+
+    // Oversized frame fails closed on 4-byte prefix alone
+    let oversized_res: Result<RpcFrameStatus, Error> = try {
+        .Ok(inspect_rpc_frame(frame[0..4], 16)?)
+    } catch {
+        e => .Err(e)
+    }
+    assert oversized_res is .Err(Error.Wire { .. })
+
+    // Single-bit CRC tamper fails closed
+    let tampered: Vec<u8> = frame.clone()
+    let last_idx: u64 = tampered.len() - 1
+    tampered[last_idx] = tampered[last_idx] ^ 0x01u8
+    let crc_res: Result<(Message, u64), Error> = try {
+        .Ok(decode_message_frame(tampered.view_of(), DEFAULT_MAX_RPC_FRAME_BYTES)?)
+    } catch {
+        e => .Err(e)
+    }
+    assert crc_res is .Err(Error.Wire { .. })
+
+    // Trailing bytes inside payload fail closed
+    let bad_payload: Vec<u8> = []
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    inner.push_bytes(frame[8..frame.len()])
+    inner.push_byte(0x99u8)
+    let new_crc: u32 = std.hash.crc32c(inner.view_of())
+    let trail_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    trail_buf.push_u32_be(new_crc)
+    trail_buf.push_bytes(inner.view_of())
+    bad_payload = std.bytes.Bytes.into_vec(move trail_buf)
+    let trail_res: Result<Message, Error> = try {
+        .Ok(decode_message_payload(bad_payload.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    assert trail_res is .Err(Error.Wire { .. })
+}

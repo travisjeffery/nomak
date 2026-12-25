@@ -1,0 +1,103 @@
+namespace nomak.raft
+
+test "raft store persists hard state, appends, conflict truncation, and recovers across reopen" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/raft-store-mem"
+        let scfg: nomak.storage.Config = nomak.storage.Config.default()
+            .with_segment_max_bytes(128)
+            .with_index_interval_bytes(32)
+
+        {
+            let store: Store = Store.open(dir, scfg)?
+            defer Store.close_quiet(move store)
+            assert store.hard_state() == HardState { current_term: 0, voted_for: .None }
+            assert store.log_len() == 0
+
+            let r1: Ready = Ready {
+                hard_state: HardState { current_term: 2, voted_for: .Some(1) },
+                hard_state_changed: true,
+                truncate_from: .None,
+                new_entries: [
+                    LogEntry { index: 1, term: 1, data: std.bytes.of_str("cmd-1") },
+                    LogEntry { index: 2, term: 1, data: std.bytes.of_str("cmd-2") },
+                    LogEntry { index: 3, term: 2, data: std.bytes.of_str("cmd-3-old") },
+                ],
+                messages: [],
+                committed_entries: [],
+            }
+            store.persist_ready(r1, true)?
+            assert store.log_len() == 3
+
+            // Truncate conflicting entry 3 and replace with two term-3 entries
+            let r2: Ready = Ready {
+                hard_state: HardState { current_term: 3, voted_for: .Some(2) },
+                hard_state_changed: true,
+                truncate_from: .Some(3),
+                new_entries: [
+                    LogEntry { index: 3, term: 3, data: std.bytes.of_str("cmd-3-new") },
+                    LogEntry { index: 4, term: 3, data: std.bytes.of_str("cmd-4-new") },
+                ],
+                messages: [],
+                committed_entries: [],
+            }
+            store.persist_ready(r2, true)?
+            assert store.log_len() == 4
+        }
+
+        // Reopen and verify recovered hard state and entries
+        let reopened: Store = Store.open(dir, scfg)?
+        defer Store.close_quiet(move reopened)
+        assert reopened.hard_state() == HardState { current_term: 3, voted_for: .Some(2) }
+        assert reopened.log_len() == 4
+        let entries: Vec<LogEntry> = reopened.load_entries()?
+        assert entries.len() == 4
+        assert entries[0] == LogEntry { index: 1, term: 1, data: std.bytes.of_str("cmd-1") }
+        assert entries[1] == LogEntry { index: 2, term: 1, data: std.bytes.of_str("cmd-2") }
+        assert entries[2] == LogEntry { index: 3, term: 3, data: std.bytes.of_str("cmd-3-new") }
+        assert entries[3] == LogEntry { index: 4, term: 3, data: std.bytes.of_str("cmd-4-new") }
+    }
+}
+
+priv fn close_tempdir_quiet(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.r#test.TempDir.close(move tmp)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
+}
+
+test "raft store persists across real-disk TempDir restart" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-raft-store-")?
+        defer close_tempdir_quiet(move tmp)
+        let dir: str = tmp.join("node-1")?
+        let scfg: nomak.storage.Config = nomak.storage.Config.default()
+
+        {
+            let store: Store = Store.open(dir, scfg)?
+            defer Store.close_quiet(move store)
+            store.persist_ready(
+                Ready {
+                    hard_state: HardState { current_term: 5, voted_for: .Some(0) },
+                    hard_state_changed: true,
+                    truncate_from: .None,
+                    new_entries: [
+                        LogEntry { index: 1, term: 5, data: std.bytes.of_str("disk-entry") },
+                    ],
+                    messages: [],
+                    committed_entries: [],
+                },
+                true,
+            )?
+        }
+
+        let reopened: Store = Store.open(dir, scfg)?
+        defer Store.close_quiet(move reopened)
+        assert reopened.hard_state() == HardState { current_term: 5, voted_for: .Some(0) }
+        let entries: Vec<LogEntry> = reopened.load_entries()?
+        assert entries.len() == 1
+        assert entries[0].data == std.bytes.of_str("disk-entry")
+    }
+}

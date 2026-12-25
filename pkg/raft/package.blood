@@ -1,0 +1,13 @@
+/// `nomak.raft`: Raft consensus engine, persistent WAL/hard-state store backed by
+/// `nomak.storage`, and fail-closed binary peer RPC codec for multi-broker clustering.
+Package {
+    name: "nomak.raft"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "nomak.storage", caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

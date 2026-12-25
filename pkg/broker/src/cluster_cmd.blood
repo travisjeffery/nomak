@@ -1,0 +1,146 @@
+namespace nomak.broker
+
+priv const CMD_TAG_NOOP: u8 = 0u8
+priv const CMD_TAG_CREATE_TOPIC: u8 = 1u8
+priv const CMD_TAG_PRODUCE_BATCH: u8 = 2u8
+
+/// Replicated broker state-machine command stored in the Raft log and applied identically on
+/// every broker in the cluster upon quorum commit.
+@derive(Eq)
+pub enum ClusterCommand {
+    NoOp
+    CreateTopic {
+        name: str
+        num_partitions: i32
+        replication_factor: i16
+    }
+    ProduceBatch {
+        topic: str
+        partition: i32
+        leader_epoch: i32
+        sync: bool
+        records: Vec<u8>
+    }
+}
+
+/// Result of applying one committed [[ClusterCommand]] to a local [[Broker]].
+@derive(Copy, Eq)
+pub enum ClusterApplyOutcome {
+    AlreadyApplied
+    NoOp
+    CreateTopic {
+        topic_id: nomak.protocol.Uuid
+        error_code: nomak.protocol.ErrorCode
+    }
+    Produce {
+        outcome: PartitionAppendOutcome
+    }
+}
+
+priv fn push_cmd_str(mut out: std.bytes.Bytes, s: str) fails { Error } {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    if raw.len() > 65535 {
+        fail Error.InvalidConfig { reason: "cluster command string exceeds 65535 bytes" }
+    }
+    out.push_u16_be(raw.len().to_u16())
+    out.push_bytes(raw.view_of())
+}
+
+priv fn read_cmd_str(src: [u8], mut pos: u64, ctx: str) -> str fails { Error } {
+    if pos + 2 > src.len() {
+        fail Error.CorruptMetadata { path: "raft", reason: "unexpected eof reading $ctx length" }
+    }
+    let slen: u64 = std.bytes.load_u16_be(src, pos).to_u64()
+    pos += 2
+    if slen > src.len() - pos {
+        fail Error.CorruptMetadata { path: "raft", reason: "unexpected eof reading $ctx bytes" }
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(src[pos..(pos + slen)])?
+    } catch {
+        std.Malformed { .. } => fail Error.CorruptMetadata { path: "raft", reason: "invalid UTF-8 in $ctx" }
+    }
+    pos += slen
+    text
+}
+
+/// Encodes one [[ClusterCommand]] into compact big-endian bytes for Raft log replication.
+pub fn encode_cluster_command(cmd: ClusterCommand) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    match cmd {
+        .NoOp => {
+            out.push_byte(CMD_TAG_NOOP)
+        }
+        .CreateTopic { name, num_partitions, replication_factor } => {
+            out.push_byte(CMD_TAG_CREATE_TOPIC)
+            push_cmd_str(mut out, name)?
+            out.push_u32_be(num_partitions.to_u32())
+            out.push_u16_be(replication_factor.to_u16())
+        }
+        .ProduceBatch { topic, partition, leader_epoch, sync, records } => {
+            if records.len() > 0xffffffffu64 {
+                fail Error.InvalidConfig { reason: "produce batch payload exceeds u32 max" }
+            }
+            out.push_byte(CMD_TAG_PRODUCE_BATCH)
+            push_cmd_str(mut out, topic)?
+            out.push_u32_be(partition.to_u32())
+            out.push_u32_be(leader_epoch.to_u32())
+            out.push_byte(if sync { 1u8 } else { 0u8 })
+            out.push_u32_be(records.len().to_u32())
+            out.push_bytes(records.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one [[ClusterCommand]] from a committed Raft `LogEntry.data` byte slice.
+/// Empty payloads decode to `ClusterCommand.NoOp` (Raft election barrier entries).
+pub fn decode_cluster_command(src: [u8]) -> ClusterCommand fails { Error } {
+    if src.is_empty() {
+        return ClusterCommand.NoOp
+    }
+    let tag: u8 = src[0]
+    let pos: u64 = 1
+    if tag == CMD_TAG_NOOP {
+        if pos != src.len() {
+            fail Error.CorruptMetadata { path: "raft", reason: "trailing bytes in NoOp command" }
+        }
+        return ClusterCommand.NoOp
+    }
+    if tag == CMD_TAG_CREATE_TOPIC {
+        let name: str = read_cmd_str(src, mut pos, "topic name")?
+        if pos + 6 != src.len() {
+            fail Error.CorruptMetadata { path: "raft", reason: "invalid CreateTopic command length" }
+        }
+        let num_partitions: i32 = std.bytes.load_u32_be(src, pos).to_i32()
+        let replication_factor: i16 = std.bytes.load_u16_be(src, pos + 4).to_i16()
+        return ClusterCommand.CreateTopic { name, num_partitions, replication_factor }
+    }
+    if tag == CMD_TAG_PRODUCE_BATCH {
+        let topic: str = read_cmd_str(src, mut pos, "produce topic")?
+        if pos + 13 > src.len() {
+            fail Error.CorruptMetadata { path: "raft", reason: "truncated ProduceBatch command header" }
+        }
+        let partition: i32 = std.bytes.load_u32_be(src, pos).to_i32()
+        let leader_epoch: i32 = std.bytes.load_u32_be(src, pos + 4).to_i32()
+        let sync_b: u8 = src[pos + 8]
+        if sync_b > 1u8 {
+            fail Error.CorruptMetadata { path: "raft", reason: "invalid sync byte $sync_b in ProduceBatch" }
+        }
+        let rlen: u64 = std.bytes.load_u32_be(src, pos + 9).to_u64()
+        pos += 13
+        if pos + rlen != src.len() {
+            fail Error.CorruptMetadata { path: "raft", reason: "ProduceBatch payload length mismatch" }
+        }
+        let records: Vec<u8> = Vec.with_capacity<u8>(rlen)
+        records.push_bytes(src[pos..(pos + rlen)])
+        return ClusterCommand.ProduceBatch {
+            topic,
+            partition,
+            leader_epoch,
+            sync: sync_b == 1u8,
+            records,
+        }
+    }
+    fail Error.CorruptMetadata { path: "raft", reason: "unknown cluster command tag: $tag" }
+}

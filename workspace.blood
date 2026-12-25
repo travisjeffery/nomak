@@ -1,5 +1,5 @@
 /// `nomak` workspace: Kafka-compatible distributed commit log broker in Blood.
 Workspace {
     toolchain: "0.0.22"
-    members: ["pkg/storage", "pkg/protocol", "pkg/broker", "app"]
+    members: ["pkg/storage", "pkg/protocol", "pkg/raft", "pkg/broker", "app"]
 }

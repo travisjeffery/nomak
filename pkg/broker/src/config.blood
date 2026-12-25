@@ -21,7 +21,10 @@ pub const DEFAULT_PARTITIONS: i32 = 1
 /// Upper bound on partitions per topic for a single broker.
 pub const MAX_PARTITIONS_PER_TOPIC: i32 = 1024
 
-/// Configuration for a single-node [[Broker]] and [[Server]].
+/// Default timeout in milliseconds waiting for a Raft consensus commit on client writes.
+pub const DEFAULT_RAFT_REQUEST_TIMEOUT_MS: u64 = 5_000
+
+/// Configuration for a [[Broker]], [[Server]], or multi-broker [[ClusterServer]].
 @derive(Eq)
 pub struct Config {
     pub broker_id: i32 = DEFAULT_BROKER_ID
@@ -35,6 +38,16 @@ pub struct Config {
     pub default_partitions: i32 = DEFAULT_PARTITIONS
     pub max_frame_size: u64 = nomak.protocol.DEFAULT_MAX_FRAME_SIZE
     pub storage: nomak.storage.Config = nomak.storage.Config.default()
+    /// Optional TCP bind address for Raft peer-to-peer RPCs. Set together with `peers` to enable
+    /// multi-broker Raft cluster mode.
+    pub raft_listen_addr: Option<std.sys.SocketAddr> = .None
+    /// Cluster peer membership list (empty = single-broker mode; non-empty = Raft cluster mode).
+    pub peers: Vec<nomak.raft.PeerInfo> = []
+    pub raft_tick_interval_ms: u64 = nomak.raft.DEFAULT_TICK_INTERVAL_MS
+    pub raft_election_min_ticks: u64 = nomak.raft.DEFAULT_ELECTION_TIMEOUT_MIN_TICKS
+    pub raft_election_max_ticks: u64 = nomak.raft.DEFAULT_ELECTION_TIMEOUT_MAX_TICKS
+    pub raft_heartbeat_ticks: u64 = nomak.raft.DEFAULT_HEARTBEAT_INTERVAL_TICKS
+    pub raft_request_timeout_ms: u64 = DEFAULT_RAFT_REQUEST_TIMEOUT_MS
 }
 
 pub fn Config.default() -> Config {
@@ -81,6 +94,50 @@ pub fn Config.with_storage(c: Config, storage: nomak.storage.Config) -> Config {
     Config { storage, ..c.clone() }
 }
 
+pub fn Config.with_raft_listen_addr(c: Config, addr: std.sys.SocketAddr) -> Config {
+    Config { raft_listen_addr: .Some(addr), ..c.clone() }
+}
+
+pub fn Config.with_peers(c: Config, peers: Vec<nomak.raft.PeerInfo>) -> Config {
+    Config { peers: peers.clone(), ..c.clone() }
+}
+
+pub fn Config.with_raft_tick_interval_ms(c: Config, raft_tick_interval_ms: u64) -> Config {
+    Config { raft_tick_interval_ms, ..c.clone() }
+}
+
+pub fn Config.with_raft_election_ticks(c: Config, min_ticks: u64, max_ticks: u64) -> Config {
+    Config {
+        raft_election_min_ticks: min_ticks,
+        raft_election_max_ticks: max_ticks,
+        ..c.clone()
+    }
+}
+
+pub fn Config.with_raft_heartbeat_ticks(c: Config, raft_heartbeat_ticks: u64) -> Config {
+    Config { raft_heartbeat_ticks, ..c.clone() }
+}
+
+pub fn Config.with_raft_request_timeout_ms(c: Config, raft_request_timeout_ms: u64) -> Config {
+    Config { raft_request_timeout_ms, ..c.clone() }
+}
+
+/// Returns true when multi-broker Raft clustering is enabled (`peers` or `raft_listen_addr` configured).
+pub fn Config.is_clustered(c: Config) -> bool {
+    !c.peers.is_empty() || c.raft_listen_addr is .Some(_)
+}
+
+/// Builds the nested [[nomak.raft.Config]] for this broker.
+pub fn Config.raft_config(c: Config) -> nomak.raft.Config {
+    nomak.raft.Config.default()
+        .with_node_id(c.broker_id)
+        .with_peers(c.peers)
+        .with_tick_interval_ms(c.raft_tick_interval_ms)
+        .with_election_timeout_ticks(c.raft_election_min_ticks, c.raft_election_max_ticks)
+        .with_heartbeat_interval_ticks(c.raft_heartbeat_ticks)
+        .with_storage(c.storage)
+}
+
 /// Returns the port advertised in `MetadataResponse`, falling back to `listen_addr.port()`.
 pub fn Config.effective_advertised_port(c: Config) -> i32 {
     if c.advertised_port > 0 {
@@ -117,5 +174,33 @@ pub fn Config.validate(c: Config) fails { Error } {
         c.storage.validate()?
     } catch {
         e => fail wrap_storage(e)
+    }
+    if c.is_clustered() {
+        if c.raft_listen_addr is .None {
+            fail Error.InvalidConfig { reason: "raft_listen_addr is required when peers are configured" }
+        }
+        if c.raft_request_timeout_ms == 0 {
+            fail Error.InvalidConfig { reason: "raft_request_timeout_ms must be > 0" }
+        }
+        let rcfg: nomak.raft.Config = c.raft_config()
+        try {
+            rcfg.validate()?
+        } catch {
+            e => fail wrap_raft(e)
+        }
+        for i in 0..c.peers.len() {
+            let p: nomak.raft.PeerInfo = c.peers[i]
+            let parsed_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+                .Ok(std.sys.SocketAddr.parse(p.raft_addr)?)
+            } catch {
+                e => .Err(e)
+            }
+            if parsed_res is .Err(_) {
+                fail Error.InvalidConfig { reason: "invalid peer raft_addr for node ${p.node_id}: ${p.raft_addr}" }
+            }
+            if p.client_host.is_empty() || p.client_port < 0 || p.client_port > 65535 {
+                fail Error.InvalidConfig { reason: "invalid peer client endpoint for node ${p.node_id}" }
+            }
+        }
     }
 }

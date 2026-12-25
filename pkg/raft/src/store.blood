@@ -1,0 +1,250 @@
+namespace nomak.raft
+
+/// Filename for persisted Raft hard state (`current_term`, `voted_for`) inside `raft_dir`.
+pub const HARD_STATE_FILE_NAME: str = "hard_state.json"
+
+/// Current on-disk Raft hard-state JSON schema version.
+pub const HARD_STATE_FORMAT_VERSION: u32 = 1u32
+
+/// Minimum binary size of a persisted `LogEntry` payload: `index(8) + term(8) + data_len(4)`.
+priv const ENTRY_HEADER_BYTES: u64 = 20
+
+@derive(Copy, Eq, std.Json)
+priv struct PersistedHardState {
+    version: u32 = HARD_STATE_FORMAT_VERSION
+    current_term: u64 = 0
+    voted_for: Option<i32> = .None
+}
+
+/// Durable storage for a Raft node's hard state (`current_term`, `voted_for`) and replicated log,
+/// backed by [[nomak.storage.CommitLog]] for CRC-32C integrity, crash recovery, and truncation.
+pub linear struct Store {
+    priv dir: str
+    priv hard_state: HardState
+    priv log: nomak.storage.CommitLog
+}
+
+pub fn hard_state_path(raft_dir: str) -> str {
+    std.path.join(raft_dir, HARD_STATE_FILE_NAME)
+}
+
+pub fn raft_log_dir(raft_dir: str) -> str {
+    std.path.join(raft_dir, "log")
+}
+
+/// Encodes one [[LogEntry]] into big-endian bytes for storage inside `CommitLog`.
+pub fn encode_log_entry(entry: LogEntry) -> Vec<u8> fails { Error } {
+    if entry.data.len() > 0xffffffffu64 {
+        fail Error.Wire { reason: "raft log entry payload exceeds u32 max" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ENTRY_HEADER_BYTES + entry.data.len())
+    out.push_u64_be(entry.index)
+    out.push_u64_be(entry.term)
+    out.push_u32_be(entry.data.len().to_u32())
+    out.push_bytes(entry.data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one [[LogEntry]] from a `CommitLog` record payload.
+pub fn decode_log_entry(src: [u8], path: str) -> LogEntry fails { Error } {
+    if src.len() < ENTRY_HEADER_BYTES {
+        fail Error.CorruptState { path: path.clone(), reason: "raft log entry shorter than 20-byte header" }
+    }
+    let index: u64 = std.bytes.load_u64_be(src, 0)
+    let term: u64 = std.bytes.load_u64_be(src, 8)
+    let dlen: u64 = std.bytes.load_u32_be(src, 16).to_u64()
+    if ENTRY_HEADER_BYTES + dlen != src.len() {
+        fail Error.CorruptState {
+            path: path.clone(),
+            reason: "raft log entry length mismatch: header says $dlen, actual ${src.len() - ENTRY_HEADER_BYTES}",
+        }
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
+    data.push_bytes(src[ENTRY_HEADER_BYTES..src.len()])
+    LogEntry { index, term, data }
+}
+
+priv fn load_hard_state(raft_dir: str) -> HardState needs { std.sys.Fs } fails { Error } {
+    let path: str = hard_state_path(raft_dir)
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if !exists {
+        return HardState {}
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io { kind, path: ep }
+        std.Malformed { .. } => fail Error.CorruptState { path, reason: "hard_state.json is not valid UTF-8" }
+    }
+    let parsed: PersistedHardState = try {
+        std.json.decode<PersistedHardState>(text)?
+    } catch {
+        std.json.Bad { .. } => fail Error.CorruptState { path, reason: "hard_state.json is not valid JSON" }
+    }
+    if parsed.version != HARD_STATE_FORMAT_VERSION {
+        fail Error.CorruptState { path, reason: "unsupported hard_state version ${parsed.version}" }
+    }
+    HardState {
+        current_term: parsed.current_term,
+        voted_for: parsed.voted_for,
+    }
+}
+
+priv fn write_hard_state(raft_dir: str, hs: HardState) needs { std.sys.Fs } fails { Error } {
+    let path: str = hard_state_path(raft_dir)
+    let payload: PersistedHardState = PersistedHardState {
+        version: HARD_STATE_FORMAT_VERSION,
+        current_term: hs.current_term,
+        voted_for: hs.voted_for,
+    }
+    let encoded: str = std.json.encode<PersistedHardState>(payload)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Opens or initializes a persistent [[Store]] under `raft_dir`.
+///
+/// Rebuilds the underlying `CommitLog` sparse index, truncates torn trailing log bytes, and
+/// verifies 1-based contiguous Raft log indices.
+pub fn Store.open(raft_dir: str, storage_cfg: nomak.storage.Config) -> Store needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(raft_dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let hs: HardState = load_hard_state(raft_dir)?
+    let ldir: str = raft_log_dir(raft_dir)
+    let log: nomak.storage.CommitLog = try {
+        nomak.storage.CommitLog.open(ldir, storage_cfg)?
+    } catch {
+        e => fail wrap_storage(e)
+    }
+    errdefer nomak.storage.CommitLog.close_quiet(move log)
+
+    if log.earliest_offset() != 0 {
+        fail Error.CorruptState {
+            path: ldir,
+            reason: "raft commit log earliest offset must be 0, got ${log.earliest_offset()}",
+        }
+    }
+    // Verify stored entries are well-formed and have contiguous 1-based Raft indices.
+    let count: u64 = log.next_offset()
+    for slot in 0..count {
+        let rec: nomak.storage.Record = try {
+            log.read(slot)?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+        let entry: LogEntry = decode_log_entry(rec.payload.view_of(), ldir)?
+        let expected_index: u64 = slot + 1
+        if entry.index != expected_index {
+            fail Error.CorruptState {
+                path: ldir,
+                reason: "raft log index mismatch at slot $slot: expected $expected_index, got ${entry.index}",
+            }
+        }
+    }
+
+    Store { dir: raft_dir.clone(), hard_state: hs, log }
+}
+
+/// Returns the last persisted [[HardState]].
+pub fn Store.hard_state(s: Store) -> HardState {
+    s.hard_state
+}
+
+/// Returns the number of persisted Raft log entries (highest persisted 1-based index).
+pub fn Store.log_len(s: Store) -> u64 {
+    s.log.next_offset()
+}
+
+/// Reads all persisted Raft log entries in ascending 1-based index order.
+pub fn Store.load_entries(s: Store) -> Vec<LogEntry> needs { std.sys.Fs } fails { Error } {
+    let count: u64 = s.log.next_offset()
+    let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(count)
+    let ldir: str = raft_log_dir(s.dir)
+    for slot in 0..count {
+        let rec: nomak.storage.Record = try {
+            s.log.read(slot)?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+        entries.push(decode_log_entry(rec.payload.view_of(), ldir)?)
+    }
+    entries
+}
+
+/// Persists `hs` durably to `<raft_dir>/hard_state.json`.
+pub fn Store.save_hard_state(mut s: Store, hs: HardState) needs { std.sys.Fs } fails { Error } {
+    write_hard_state(s.dir, hs)?
+    s.hard_state = hs
+}
+
+/// Applies durable hard-state, log truncation, and new-entry appends from a [[Ready]] batch.
+pub fn Store.persist_ready(mut s: Store, ready: Ready, sync: bool) needs { std.sys.Fs } fails { Error } {
+    if ready.hard_state_changed {
+        s.save_hard_state(ready.hard_state)?
+    }
+    let touched_log: bool = false
+    if ready.truncate_from is .Some(from_idx) {
+        if from_idx == 0 {
+            fail Error.CorruptState { path: s.dir.clone(), reason: "cannot truncate raft log at index 0" }
+        }
+        let target_offset: u64 = from_idx - 1
+        if target_offset < s.log.next_offset() {
+            try {
+                s.log.truncate_to(target_offset)?
+            } catch {
+                e => fail wrap_storage(e)
+            }
+            touched_log = true
+        }
+    }
+    for i in 0..ready.new_entries.len() {
+        let entry: LogEntry = ready.new_entries[i]
+        let expected_index: u64 = s.log.next_offset() + 1
+        if entry.index != expected_index {
+            fail Error.CorruptState {
+                path: s.dir.clone(),
+                reason: "non-contiguous raft append: expected index $expected_index, got ${entry.index}",
+            }
+        }
+        let encoded: Vec<u8> = encode_log_entry(entry)?
+        let _ = try {
+            s.log.append(encoded.view_of())?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+        touched_log = true
+    }
+    if sync && touched_log {
+        try {
+            s.log.sync()?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+    }
+}
+
+/// Consumes the store and closes the underlying `CommitLog`.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } fails { Error } {
+    let Store { log, .. } = move s
+    try {
+        nomak.storage.CommitLog.close(move log)?
+    } catch {
+        e => fail wrap_storage(e)
+    }
+}
+
+/// Consumes the store and closes the underlying `CommitLog`, ignoring I/O errors.
+pub fn Store.close_quiet(move s: Store) needs { std.sys.Fs } {
+    let Store { log, .. } = move s
+    nomak.storage.CommitLog.close_quiet(move log)
+}

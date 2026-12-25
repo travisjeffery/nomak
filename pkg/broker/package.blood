@@ -1,14 +1,15 @@
-/// `nomak.broker`: single-broker Kafka-compatible TCP server, topic/partition
-/// manager backed by `nomak.storage`, and `nomak.protocol` request dispatcher.
+/// `nomak.broker`: Kafka-compatible single-broker and multi-broker Raft-clustered TCP server,
+/// topic/partition manager backed by `nomak.storage`, and `nomak.protocol` request dispatcher.
 Package {
     name: "nomak.broker"
     version: "0.1.0"
     src: "src"
-    caps: [.Fs, .Net]
+    caps: [.Clock, .Fs, .Net]
     test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
     deps: [
         Dep { name: "nomak.storage", caps: [.Fs] }
         Dep { name: "nomak.protocol", caps: [] }
+        Dep { name: "nomak.raft", caps: [.Fs] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

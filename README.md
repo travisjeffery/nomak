@@ -32,16 +32,22 @@ blood pkg fetch
 blood check
 
 # Run static lints across workspace members
-blood lint pkg/storage pkg/protocol pkg/broker app
+blood lint pkg/storage pkg/protocol pkg/raft pkg/broker app
 
-# Run all unit tests, loopback TCP tests, verify.spec model checks, conformance checks, and property tests
+# Run all unit tests, loopback TCP & multi-node Raft cluster tests, verify.spec model/liveness/conformance checks, and property tests
 blood test
 
 # Run the CLI (runs the self-contained Milestone 1 commit log demo with no arguments)
 blood run nomak.main
 
-# Start the single-broker Kafka-compatible TCP server
+# Start a single-broker Kafka-compatible TCP server
 blood run nomak.main -- serve --listen 127.0.0.1:9092 --data-dir /tmp/nomak-data
+
+# Start a 3-broker Raft cluster locally (run each command in a separate terminal)
+PEERS="1=127.0.0.1:19091@127.0.0.1:9091,2=127.0.0.1:19092@127.0.0.1:9092,3=127.0.0.1:19093@127.0.0.1:9093"
+blood run nomak.main -- serve --broker-id 1 --listen 127.0.0.1:9091 --raft-listen 127.0.0.1:19091 --peers "$PEERS" --data-dir /tmp/nomak-n1
+blood run nomak.main -- serve --broker-id 2 --listen 127.0.0.1:9092 --raft-listen 127.0.0.1:19092 --peers "$PEERS" --data-dir /tmp/nomak-n2
+blood run nomak.main -- serve --broker-id 3 --listen 127.0.0.1:9093 --raft-listen 127.0.0.1:19093 --peers "$PEERS" --data-dir /tmp/nomak-n3
 
 # Serve with custom advertised endpoint, broker ID, and auto-create disabled
 blood run nomak.main -- serve \
@@ -78,17 +84,33 @@ blood build nomak.main -o ./nomak
 │       └── main_tests.blood        CLI and serve option/signal unit tests
 └── pkg/
     ├── broker/
-    │   ├── package.blood           Single-broker TCP server & topic manager (caps: [.Fs, .Net])
+    │   ├── package.blood           Single-broker & Raft-clustered TCP server & topic manager (caps: [.Clock, .Fs, .Net])
     │   └── src/
-    │       ├── error.blood         Typed broker errors (InvalidConfig, Storage, Protocol, CorruptMetadata, Io)
-    │       ├── config.blood        Broker & server configuration (listen/advertised addr, broker ID, data dir, auto-create)
-    │       ├── metadata_store.blood Persistent JSON topic metadata, topic name validation, deterministic BLAKE3 UUIDv8
+    │       ├── error.blood         Typed broker errors (InvalidConfig, Storage, Protocol, Raft, CorruptMetadata, Io)
+    │       ├── config.blood        Broker, server, and Raft cluster configuration (listen/advertised/raft addr, peers)
+    │       ├── metadata_store.blood Persistent JSON topic metadata, last_applied_raft_index, deterministic BLAKE3 UUIDv8
     │       ├── partition.blood     Linear Partition wrapping CommitLog with RecordBatch v2 offset index & recovery
-    │       ├── broker.blood        Linear Broker state machine & dispatch for all 6 core Kafka APIs + KIP-511 fallback
-    │       ├── server.blood        Non-blocking std.sys.Poll TCP reactor, fail-closed framing, ServerHandle shutdown
+    │       ├── cluster_cmd.blood   Binary ClusterCommand codec (NoOp, CreateTopic, ProduceBatch) for Raft replication
+    │       ├── broker.blood        Linear Broker state machine, 6-API Kafka dispatch, and idempotent Raft apply
+    │       ├── server.blood        Single-broker non-blocking std.sys.Poll TCP reactor & ServerHandle shutdown
+    │       ├── cluster_server.blood Multi-broker Raft + Kafka non-blocking TCP reactor & ClusterServerHandle telemetry
     │       ├── broker_tests.blood  Unit tests for all 6 APIs, KIP-511 fallback, error codes, and restart persistence
-    │       ├── server_tests.blood  Real loopback TCP integration tests (e2e, pipelining, malformed peers, restart)
+    │       ├── server_tests.blood  Single-broker loopback TCP integration tests (e2e, pipelining, malformed peers, restart)
+    │       ├── cluster_tests.blood Multi-node loopback Raft cluster tests (election, replication, failover, rejoin catch-up)
     │       └── broker_spec_tests.blood pkg/verify Spec.explore, verify.breaks, Spec.conform, and property tests
+    ├── raft/
+    │   ├── package.blood           Raft consensus engine, CommitLog-backed WAL store, and peer RPC codec (caps: [.Fs])
+    │   └── src/
+    │       ├── error.blood         Typed Raft errors (InvalidConfig, Storage, CorruptState, Wire, NotLeader, Io)
+    │       ├── config.blood        Raft cluster membership (PeerInfo), quorum math, and election/heartbeat tick config
+    │       ├── types.blood         Role, HardState, LogEntry, RequestVote/AppendEntries RPCs, Message, and Ready batch
+    │       ├── node.blood          Pure deterministic Raft state machine (leader election, heartbeats, fast backtracking, commit safety)
+    │       ├── store.blood         Linear Raft Store persisting hard_state.json and 1-based WAL entries in pkg/storage CommitLog
+    │       ├── rpc.blood           Fail-closed length-prefixed binary peer RPC codec with CRC-32C integrity checks
+    │       ├── rpc_tests.blood     Raft peer RPC round-trip, framing, oversized, and CRC-32C tamper unit tests
+    │       ├── store_tests.blood   Hard-state persistence, log conflict truncation, and MemFs/disk recovery unit tests
+    │       ├── raft_tests.blood    Single-node, 3-node failover/rejoin, Figure 8 commit safety, and stale-RPC unit tests
+    │       └── raft_spec_tests.blood pkg/verify Spec.explore, verify.breaks, Spec.conform, Spec.liveness, and property tests
     ├── protocol/
     │   ├── package.blood           Pure Kafka wire protocol codec package (caps: [])
     │   └── src/
@@ -159,9 +181,24 @@ blood build nomak.main -o ./nomak
 - **Non-blocking `std.sys.Poll` TCP reactor:** `Server` manages concurrent TCP clients on a single poll loop with linear ownership of the listener, every client `Fd`, and `Broker`. Handles fragmented TCP reads, pipelined requests, write backpressure, graceful `ServerHandle.shutdown()` / `SIGINT` / `SIGTERM`, and cleanly drops peers on EOF or negative/oversized/malformed frames without crashing the broker.
 - **Verification & Kafka client interop:** Verified with unit tests, real loopback TCP integration tests (e2e 6-API flow, pipelining, concurrent clients, malformed peer isolation, real-disk restart), `pkg/verify` (`Spec.explore`, `verify.breaks`, `Spec.conform`, `verify.property`), and end-to-end smoke testing with `franz-go` (`kgo` + `kadm`) across broker restarts.
 
+## Milestone 4: Multi-Broker Raft Clustering (`pkg/raft` + `ClusterServer`)
+
+- **Pure consensus core + explicit capabilities (`caps: [.Fs]`):** `nomak.raft.Node` is a pure, deterministic Raft state machine (Ongaro & Ousterhout, Figure 2) with zero I/O capabilities (`needs {}`). Callers advance logical time via `tick()`, deliver incoming RPCs via `step()`, submit leader proposals via `propose()`, and drain durable writes, outbound RPCs, and committed entries via `take_ready()`.
+- **Full Raft protocol semantics:** Randomized election timeouts, leader election with strict majority quorum and Section 5.4.1 up-to-date log checks, periodic leader heartbeats, `AppendEntries` log replication with conflict-term/index fast backtracking, Figure 8 / Section 5.4.2 current-term-only commit index advancement, and election NoOp barriers to commit prior-term entries promptly.
+- **Durable WAL & hard state backed by `pkg/storage`:** `nomak.raft.Store` is a linear handle storing `HardState` (`current_term`, `voted_for`) atomically in `<data_dir>/raft/hard_state.json` and 1-based Raft `LogEntry` records in a `nomak.storage.CommitLog` under `<data_dir>/raft/log/`, reusing `CommitLog`'s CRC-32C framing, sparse offset index, crash recovery, and `truncate_to` for conflicting suffix truncation. Hard state and log writes are always persisted before outbound Raft RPCs are transmitted.
+- **Fail-closed binary peer RPC codec:** Length-prefixed `[size: u32 BE][crc32c: u32 BE][payload]` framing (`pkg/raft/src/rpc.blood`) with strict frame-size bounds and Castagnoli CRC-32C verification across `RequestVote` and `AppendEntries` requests and responses.
+- **Unified Kafka + Raft reactor (`ClusterServer`):** Runs Kafka client TCP connections, inbound/outbound non-blocking Raft peer TCP connections (`connect_start`/`connect_finish`), wall-clock Raft ticks (`std.sys.Clock`), and pending client write completion on a single `std.sys.Poll` event loop per broker:
+  - Replicates `CreateTopic` metadata mutations and `ProduceBatch` RecordBatch v2 appends through the Raft log (`ClusterCommand`), applying committed entries idempotently via persisted `last_applied_raft_index`.
+  - Advertises all cluster brokers, active Raft `controller_id`, and partition `leader_id` / `leader_epoch` / `replica_nodes` / `isr_nodes` in `Metadata` responses on every node.
+  - Rejects `CreateTopics` on followers with `NOT_CONTROLLER` (41) and `Produce` / `Fetch` / `ListOffsets` on followers with `NOT_LEADER_OR_FOLLOWER` (6).
+  - Supports multi-broker CLI flags on `nomak serve`: `--raft-listen`, `--peers`, `--raft-tick-ms`, `--raft-election-min-ticks`, `--raft-election-max-ticks`, `--raft-heartbeat-ticks`, and `--raft-request-timeout-ms`.
+- **Formal verification & loopback failover tests:**
+  - `pkg/raft/src/raft_spec_tests.blood` exhaustively proves Raft **Election Safety**, **Log Matching**, **Leader Completeness**, and **State Machine Safety** with `verify.spec` `Spec.explore`, verifies mutation detection (`verify.breaks`) against double-vote and stale-leader mutants, proves real `nomak.raft.Node` conformance with `Spec.conform`, proves eventual leader election with `Spec.liveness`, and runs randomized `verify.property` trials with partitions, packet drops/duplication/reordering, and disk restarts.
+  - `pkg/broker/src/cluster_tests.blood` exercises live 3-node loopback TCP Raft clusters end-to-end: leader election, follower write rejection, replicated `CreateTopics` + `Produce` + `Fetch`, leader kill and 2/3-quorum failover, post-failover reads/writes on the new leader, and restarted old-leader rejoin and catch-up.
+
 ## Roadmap
 
 - [x] **M1 — Segmented commit log:** append-only segments, sparse offset index, CRC-32C framing, crash recovery with torn-tail truncation, suffix truncation, unit tests, and `verify.spec` model & conformance checks.
 - [x] **M2 — Kafka binary wire protocol codec (`pkg/protocol`):** big-endian primitives, varints, compact strings/arrays, tagged fields, RecordBatch v2 with CRC-32C, fail-closed framing, and request/response codecs for core Kafka APIs (`ApiVersions`, `Metadata`, `Produce`, `Fetch`, `ListOffsets`, `CreateTopics`).
 - [x] **M3 — Single-broker TCP server (`pkg/broker`):** non-blocking `std.sys.Poll` TCP server, persistent topic/partition management backed by `pkg/storage`, full 6-API request dispatch, `nomak serve` CLI, `pkg/verify` model/conformance/property checks, and end-to-end compatibility with standard Kafka clients (`franz-go`).
-- [ ] **M4 — Multi-broker Raft clustering (`pkg/raft`):** replicated cluster metadata and partition leadership via Raft consensus with `pkg/verify` model-checked safety and liveness invariants.
+- [x] **M4 — Multi-broker Raft clustering (`pkg/raft`):** replicated cluster metadata and partition leadership via Raft consensus (`pkg/raft`), `ClusterServer` TCP reactor and cluster CLI flags, multi-node loopback election/failover/rejoin integration tests, and `pkg/verify` model-checked safety, liveness, conformance, and property proofs.
