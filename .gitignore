@@ -2,6 +2,7 @@
 .blood-db/
 /target/
 /nomak
+bench/results/
 *.o
 *.a
 *.so
