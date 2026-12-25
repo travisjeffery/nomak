@@ -44,6 +44,28 @@ pub enum FrameOutcome {
     ProtocolError { error: nomak.protocol.Error }
 }
 
+/// One segment of an outgoing TCP transmission queue: either a byte slice inside a connection's
+/// shared framing buffer or a zero-copy partition log file extent sent via `std.sys.Net.sendfile`.
+@derive(Copy, Eq)
+pub enum TxChunk {
+    Bytes { start: u64, end: u64 }
+    File {
+        topic_id: nomak.protocol.Uuid
+        partition_index: i32
+        seg_base_offset: u64
+        file_pos: u64
+        remaining: u64
+    }
+}
+
+/// Result of processing a raw Kafka request payload directly into a connection's transmit queue.
+@derive(Eq)
+pub enum StreamFrameOutcome {
+    Enqueued
+    NoReply
+    ProtocolError { error: nomak.protocol.Error }
+}
+
 /// Single-broker (or Raft-replicated cluster-member) Kafka state machine managing persistent
 /// topics, partitions, dynamic configs, idempotent producer IDs, classic consumer groups,
 /// committed offsets, and `CommitLog`s.
@@ -2398,6 +2420,355 @@ pub fn Broker.dispatch_request(
     req: nomak.protocol.DecodedRequest,
 ) -> DispatchOutcome needs { std.sys.Fs } {
     b.dispatch_request_at(req, 0)
+}
+
+/// Transfers up to `len` bytes from a partition segment log file directly to `sock` via
+/// `std.sys.Net.sendfile`. Returns `.None` if the topic, partition, or segment no longer exists.
+pub fn Broker.sendfile_partition_extent(
+    b: Broker,
+    sock: std.os.Fd,
+    topic_id: nomak.protocol.Uuid,
+    partition_index: i32,
+    seg_base_offset: u64,
+    file_pos: u64,
+    len: u64,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    if partition_index < 0 {
+        return .None
+    }
+    let .Some(t_idx) = b.id_to_idx.lookup(topic_id) else {
+        return .None
+    }
+    let p_idx: u64 = partition_index.to_u64()
+    if p_idx >= b.topics[t_idx].partitions.len() {
+        return .None
+    }
+    b.topics[t_idx].partitions[p_idx].sendfile_segment(sock, seg_base_offset, file_pos, len)?
+}
+
+priv fn push_tx_bytes_chunk(mut items: Vec<TxChunk>, tx_head: u64, start: u64, end: u64) {
+    if end <= start {
+        return
+    }
+    if items.len() > tx_head {
+        let last_i: u64 = items.len() - 1
+        if items[last_i] is TxChunk.Bytes { start: prev_start, end: prev_end } && prev_end == start {
+            items[last_i] = TxChunk.Bytes { start: prev_start, end }
+            return
+        }
+    }
+    items.push(TxChunk.Bytes { start, end })
+}
+
+priv fn write_fetch_records_len(
+    records_len: Option<u64>,
+    flex: bool,
+    mut w: nomak.protocol.Writer,
+) fails { nomak.protocol.Error } {
+    if flex {
+        match records_len {
+            .None => w.write_uvarint(0)
+            .Some(n) => {
+                if n >= 4_294_967_295 {
+                    fail nomak.protocol.Error.EncodeOverflow { value: n, max: 4_294_967_294, context: "compact bytes" }
+                }
+                w.write_uvarint((n + 1).to_u32())
+            }
+        }
+    } else {
+        match records_len {
+            .None => w.write_i32(-1)
+            .Some(n) => {
+                if n > 2_147_483_647 {
+                    fail nomak.protocol.Error.EncodeOverflow { value: n, max: 2_147_483_647, context: "bytes" }
+                }
+                w.write_i32(n.to_i32())
+            }
+        }
+    }
+}
+
+/// Encodes a `FetchResponse` (v4–v13) directly into `tx_buf` and `tx_items`, emitting
+/// `TxChunk.File` entries for record batch payloads so `Server` streams them via `sendfile`
+/// without copying payloads into userspace.
+priv fn Broker.enqueue_fetch_stream(
+    b: Broker,
+    correlation_id: i32,
+    version: i16,
+    req: nomak.protocol.FetchRequest,
+    mut tx_buf: std.bytes.Bytes,
+    mut tx_items: Vec<TxChunk>,
+    tx_head: u64,
+) fails { nomak.protocol.Error } {
+    let flex: bool = version >= nomak.protocol.FETCH_FLEXIBLE_VERSION
+    let hdr_ver: i16 = nomak.protocol.response_header_version(nomak.protocol.ApiKey.Fetch, version)
+    let header: nomak.protocol.ResponseHeader = nomak.protocol.ResponseHeader { correlation_id }
+
+    let frame_start: u64 = tx_buf.len()
+    let items_mark: u64 = tx_items.len()
+    tx_buf.push_u32_be(0u32)
+
+    let default_resp_cap: u64 = 52_428_800
+    let remaining_resp_bytes: u64 = if req.max_bytes > 0 { req.max_bytes.to_u64() } else { default_resp_cap }
+    let seg_start: u64 = frame_start
+    let total_file_bytes: u64 = 0
+
+    let w: nomak.protocol.Writer = nomak.protocol.Writer { buf: std.mem.replace(mut tx_buf, std.bytes.Bytes.new()) }
+    let enc_res: Result<(), nomak.protocol.Error> = try {
+        header.encode(hdr_ver, mut w)?
+        w.write_i32(0)
+        if version >= 7 {
+            w.write_i16(nomak.protocol.ErrorCode.None.code())
+            w.write_i32(0)
+        }
+        w.write_flex_array_len(req.topics.len(), flex)?
+        for i in 0..req.topics.len() {
+            let ft: nomak.protocol.FetchTopic = req.topics[i]
+            let resolved: Option<u64> = if version >= 13 {
+                b.id_to_idx.lookup(ft.topic_id)
+            } else {
+                b.name_to_idx.lookup(ft.topic)
+            }
+            let missing_err: nomak.protocol.ErrorCode = if version >= 13 {
+                nomak.protocol.ErrorCode.UnknownTopicId
+            } else {
+                nomak.protocol.ErrorCode.UnknownTopicOrPartition
+            }
+
+            if version <= 12 {
+                w.write_flex_string(ft.topic, flex)?
+            } else {
+                w.write_uuid(ft.topic_id)
+            }
+            w.write_flex_array_len(ft.partitions.len(), flex)?
+            for j in 0..ft.partitions.len() {
+                let fp: nomak.protocol.FetchPartition = ft.partitions[j]
+                w.write_i32(fp.partition)
+                let .Some(t_idx) = resolved else {
+                    w.write_i16(missing_err.code())
+                    w.write_i64(-1)
+                    w.write_i64(-1)
+                    if version >= 5 {
+                        w.write_i64(-1)
+                    }
+                    w.write_flex_nullable_array_len(.None, flex)?
+                    if version >= 11 {
+                        w.write_i32(-1)
+                    }
+                    write_fetch_records_len(.None, flex, mut w)?
+                    if flex {
+                        w.write_empty_tagged_fields()
+                    }
+                    continue
+                }
+
+                if fp.partition < 0 || fp.partition.to_u64() >= b.topics[t_idx].partitions.len() {
+                    w.write_i16(nomak.protocol.ErrorCode.UnknownTopicOrPartition.code())
+                    w.write_i64(-1)
+                    w.write_i64(-1)
+                    if version >= 5 {
+                        w.write_i64(-1)
+                    }
+                    w.write_flex_nullable_array_len(.None, flex)?
+                    if version >= 11 {
+                        w.write_i32(-1)
+                    }
+                    write_fetch_records_len(.None, flex, mut w)?
+                    if flex {
+                        w.write_empty_tagged_fields()
+                    }
+                    continue
+                }
+
+                let part_cap: u64 = if fp.partition_max_bytes > 0 { fp.partition_max_bytes.to_u64() } else { 0 }
+                let eff_cap: u64 = if part_cap < remaining_resp_bytes { part_cap } else { remaining_resp_bytes }
+                let plan: PartitionFetchPlan = b.topics[t_idx].partitions[fp.partition.to_u64()]
+                    .plan_fetch(fp.fetch_offset, eff_cap)
+
+                let sent_len: u64 = plan.records_len ?? 0
+                if sent_len >= remaining_resp_bytes {
+                    remaining_resp_bytes = 0
+                } else {
+                    remaining_resp_bytes -= sent_len
+                }
+
+                w.write_i16(plan.error_code.code())
+                w.write_i64(plan.high_watermark)
+                w.write_i64(plan.high_watermark)
+                if version >= 5 {
+                    w.write_i64(plan.log_start_offset)
+                }
+                w.write_flex_nullable_array_len(.Some(0), flex)?
+                if version >= 11 {
+                    w.write_i32(-1)
+                }
+                write_fetch_records_len(plan.records_len, flex, mut w)?
+
+                if !plan.extents.is_empty() {
+                    push_tx_bytes_chunk(mut tx_items, tx_head, seg_start, w.len())
+                    let real_tid: nomak.protocol.Uuid = b.topics[t_idx].topic_id
+                    for ei in 0..plan.extents.len() {
+                        let ext: FileExtent = plan.extents[ei]
+                        tx_items.push(TxChunk.File {
+                            topic_id: real_tid,
+                            partition_index: fp.partition,
+                            seg_base_offset: ext.segment_base_offset,
+                            file_pos: ext.file_pos,
+                            remaining: ext.len,
+                        })
+                        total_file_bytes += ext.len
+                    }
+                    seg_start = w.len()
+                }
+
+                if flex {
+                    w.write_empty_tagged_fields()
+                }
+            }
+            if flex {
+                w.write_empty_tagged_fields()
+            }
+        }
+        if flex {
+            w.write_empty_tagged_fields()
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+
+    let _ = std.mem.replace(mut tx_buf, move w.buf)
+    if enc_res is .Err(e) {
+        tx_buf.truncate(frame_start)
+        tx_items.truncate(items_mark)
+        fail e
+    }
+
+    push_tx_bytes_chunk(mut tx_items, tx_head, seg_start, tx_buf.len())
+    let buf_payload_len: u64 = tx_buf.len() - frame_start - nomak.protocol.FRAME_LENGTH_PREFIX_LEN
+    let total_payload_len: u64 = buf_payload_len + total_file_bytes
+    let max_limit: u64 = if b.config.max_frame_size > nomak.protocol.MAX_WIRE_FRAME_SIZE {
+        nomak.protocol.MAX_WIRE_FRAME_SIZE
+    } else {
+        b.config.max_frame_size
+    }
+    if total_payload_len > max_limit {
+        tx_buf.truncate(frame_start)
+        tx_items.truncate(items_mark)
+        fail nomak.protocol.Error.FrameTooLarge { size: total_payload_len, max: max_limit }
+    }
+    tx_buf.put_u32_be(frame_start, total_payload_len.to_u32())
+}
+
+/// Decodes one Kafka request payload, dispatches it at `now_ms`, and enqueues the response frame
+/// directly into `(tx_buf, tx_items)`. `Fetch` responses use zero-copy `TxChunk.File` extents;
+/// all other responses encode directly into `tx_buf` without intermediate frame copies.
+pub fn Broker.process_frame_payload_stream(
+    mut b: Broker,
+    payload: [u8],
+    now_ms: i64,
+    mut tx_buf: std.bytes.Bytes,
+    mut tx_items: Vec<TxChunk>,
+    tx_head: u64,
+) -> StreamFrameOutcome needs { std.sys.Fs } {
+    // Fast path for Fetch requests: decode directly and stream record batches via sendfile.
+    if payload.len() >= 8 {
+        let raw_key: i16 = std.bytes.load_u16_be(payload, 0).to_i16()
+        let api_version: i16 = std.bytes.load_u16_be(payload, 2).to_i16()
+        if raw_key == nomak.protocol.ApiKey.Fetch.code()
+            && api_version >= nomak.protocol.FETCH_MIN_VERSION
+            && api_version <= nomak.protocol.FETCH_MAX_VERSION
+        {
+            let fetch_res: Result<(), nomak.protocol.Error> = try {
+                let hdr_ver: i16 = nomak.protocol.request_header_version(nomak.protocol.ApiKey.Fetch, api_version)
+                let cur: nomak.protocol.Cursor = nomak.protocol.Cursor.new()
+                let header: nomak.protocol.RequestHeader = nomak.protocol.RequestHeader.decode(payload, mut cur, hdr_ver)?
+                let req: nomak.protocol.FetchRequest = nomak.protocol.FetchRequest.decode(payload, mut cur, api_version)?
+                cur.expect_eof(payload, "request payload")?
+                b.enqueue_fetch_stream(header.correlation_id, api_version, req, mut tx_buf, mut tx_items, tx_head)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            return match fetch_res {
+                .Ok(_) => StreamFrameOutcome.Enqueued
+                .Err(error) => StreamFrameOutcome.ProtocolError { error }
+            }
+        }
+    }
+
+    let decoded_res: Result<nomak.protocol.DecodedRequest, nomak.protocol.Error> = try {
+        .Ok(nomak.protocol.decode_request_payload(payload)?)
+    } catch {
+        e => .Err(e)
+    }
+
+    match decoded_res {
+        .Ok(req) => {
+            match b.dispatch_request_at(req, now_ms) {
+                .NoReply => StreamFrameOutcome.NoReply
+                .Reply { correlation_id, api_version, body } => {
+                    let start: u64 = tx_buf.len()
+                    let enc_res: Result<(), nomak.protocol.Error> = try {
+                        nomak.protocol.encode_response_frame_into(
+                            correlation_id,
+                            api_version,
+                            body,
+                            b.config.max_frame_size,
+                            mut tx_buf,
+                        )?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match enc_res {
+                        .Ok(_) => {
+                            push_tx_bytes_chunk(mut tx_items, tx_head, start, tx_buf.len())
+                            StreamFrameOutcome.Enqueued
+                        }
+                        .Err(error) => StreamFrameOutcome.ProtocolError { error }
+                    }
+                }
+            }
+        }
+        .Err(err) => {
+            if err is nomak.protocol.Error.UnsupportedVersion { api_key, .. }
+                && api_key == nomak.protocol.ApiKey.ApiVersions.code()
+            {
+                let env_res: Result<(i16, i16, i32), nomak.protocol.Error> = try {
+                    .Ok(nomak.protocol.peek_request_envelope(payload)?)
+                } catch {
+                    e => .Err(e)
+                }
+                if env_res is .Ok((_, _, correlation_id)) {
+                    let start: u64 = tx_buf.len()
+                    let resp: nomak.protocol.ApiVersionsResponse = nomak.protocol.ApiVersionsResponse.unsupported_version(
+                        nomak.protocol.default_supported_apis(),
+                    )
+                    let fb_res: Result<(), nomak.protocol.Error> = try {
+                        nomak.protocol.encode_response_frame_into(
+                            correlation_id,
+                            0,
+                            nomak.protocol.ResponseBody.ApiVersions(resp),
+                            b.config.max_frame_size,
+                            mut tx_buf,
+                        )?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match fb_res {
+                        .Ok(_) => {
+                            push_tx_bytes_chunk(mut tx_items, tx_head, start, tx_buf.len())
+                            return StreamFrameOutcome.Enqueued
+                        }
+                        .Err(error) => return StreamFrameOutcome.ProtocolError { error }
+                    }
+                }
+            }
+            StreamFrameOutcome.ProtocolError { error: err }
+        }
+    }
 }
 
 /// Decodes one Kafka request payload, dispatches it at timestamp `now_ms` (including KIP-511

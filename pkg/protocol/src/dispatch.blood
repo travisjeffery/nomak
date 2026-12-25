@@ -320,6 +320,67 @@ pub fn encode_response_payload_with_header(
     Writer.into_vec(move w)
 }
 
+/// Encodes a size-prefixed Kafka response frame (`[size: i32 BE][ResponseHeader][ResponseBody]`)
+/// directly onto the end of `out`, avoiding intermediate payload copies.
+pub fn encode_response_frame_into(
+    correlation_id: i32,
+    api_version: i16,
+    body: ResponseBody,
+    max_frame_size: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let api_key: ApiKey = body.api_key()
+    let hdr_ver: i16 = response_header_version(api_key, api_version)
+    let header: ResponseHeader = ResponseHeader { correlation_id }
+    let start_pos: u64 = out.len()
+    out.push_u32_be(0u32)
+    let w: Writer = Writer { buf: std.mem.replace(mut out, std.bytes.Bytes.new()) }
+    let enc_res: Result<(), Error> = try {
+        header.encode(hdr_ver, mut w)?
+        match body {
+            .ApiVersions(resp) => resp.encode(api_version, mut w)?
+            .Metadata(resp) => resp.encode(api_version, mut w)?
+            .Produce(resp) => resp.encode(api_version, mut w)?
+            .Fetch(resp) => resp.encode(api_version, mut w)?
+            .ListOffsets(resp) => resp.encode(api_version, mut w)?
+            .CreateTopics(resp) => resp.encode(api_version, mut w)?
+            .DeleteTopics(resp) => resp.encode(api_version, mut w)?
+            .CreatePartitions(resp) => resp.encode(api_version, mut w)?
+            .DescribeConfigs(resp) => resp.encode(api_version, mut w)?
+            .AlterConfigs(resp) => resp.encode(api_version, mut w)?
+            .IncrementalAlterConfigs(resp) => resp.encode(api_version, mut w)?
+            .InitProducerId(resp) => resp.encode(api_version, mut w)?
+            .DescribeCluster(resp) => resp.encode(api_version, mut w)?
+            .FindCoordinator(resp) => resp.encode(api_version, mut w)?
+            .JoinGroup(resp) => resp.encode(api_version, mut w)?
+            .SyncGroup(resp) => resp.encode(api_version, mut w)?
+            .Heartbeat(resp) => resp.encode(api_version, mut w)?
+            .LeaveGroup(resp) => resp.encode(api_version, mut w)?
+            .OffsetCommit(resp) => resp.encode(api_version, mut w)?
+            .OffsetFetch(resp) => resp.encode(api_version, mut w)?
+            .DescribeGroups(resp) => resp.encode(api_version, mut w)?
+            .ListGroups(resp) => resp.encode(api_version, mut w)?
+            .DeleteGroups(resp) => resp.encode(api_version, mut w)?
+            .OffsetDelete(resp) => resp.encode(api_version, mut w)?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.mem.replace(mut out, move w.buf)
+    if enc_res is .Err(e) {
+        out.truncate(start_pos)
+        fail e
+    }
+    let payload_len: u64 = out.len() - start_pos - FRAME_LENGTH_PREFIX_LEN
+    let limit: u64 = effective_max_frame(max_frame_size)
+    if payload_len > limit {
+        out.truncate(start_pos)
+        fail Error.FrameTooLarge { size: payload_len, max: limit }
+    }
+    out.put_u32_be(start_pos, payload_len.to_u32())
+}
+
 /// Encodes a size-prefixed Kafka response frame (`[size: i32 BE][ResponseHeader][ResponseBody]`).
 pub fn encode_response_frame(
     correlation_id: i32,
@@ -327,8 +388,9 @@ pub fn encode_response_frame(
     body: ResponseBody,
     max_frame_size: u64,
 ) -> Vec<u8> fails { Error } {
-    let payload: Vec<u8> = encode_response_payload(correlation_id, api_version, body)?
-    encode_frame(payload.view_of(), max_frame_size)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(68)
+    encode_response_frame_into(correlation_id, api_version, body, max_frame_size, mut out)?
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Encodes a KIP-511 v0 `ApiVersions` `UNSUPPORTED_VERSION` response frame for any unsupported

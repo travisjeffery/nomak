@@ -12,10 +12,26 @@ priv linear struct Conn {
     token: u64
     fd: std.os.Fd
     rx: std.bytes.Bytes
-    tx: std.bytes.Bytes
+    rx_pos: u64
+    tx_buf: std.bytes.Bytes
+    tx_items: Vec<TxChunk>
+    tx_head: u64
     wants_write: bool
     read_eof: bool
     closed: bool
+}
+
+priv fn conn_has_pending_tx(c: Conn) -> bool {
+    c.tx_head < c.tx_items.len()
+}
+
+priv fn conn_enqueue_bytes(mut c: Conn, data: [u8]) {
+    if data.is_empty() {
+        return
+    }
+    let start: u64 = c.tx_buf.len()
+    c.tx_buf.push_bytes(data)
+    push_tx_bytes_chunk(mut c.tx_items, c.tx_head, start, c.tx_buf.len())
 }
 
 /// Shareable, `Portable` control handle for a bound [[Server]], enabling cross-task graceful
@@ -303,7 +319,10 @@ priv fn accept_pending(
                         token: tok,
                         fd,
                         rx: std.bytes.Bytes.new(),
-                        tx: std.bytes.Bytes.new(),
+                        rx_pos: 0,
+                        tx_buf: std.bytes.Bytes.new(),
+                        tx_items: [],
+                        tx_head: 0,
                         wants_write: false,
                         read_eof: false,
                         closed: false,
@@ -322,26 +341,26 @@ priv fn drain_conn_frames(
     now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs } {
-    while !conn.closed && !conn.rx.is_empty() {
+    while !conn.closed && conn.rx_pos < conn.rx.len() {
+        let rx_base: u64 = conn.rx_pos
         let status_res: Result<nomak.protocol.FrameStatus, nomak.protocol.Error> = try {
-            .Ok(nomak.protocol.inspect_frame(conn.rx.view_of(), max_frame_size)?)
+            .Ok(nomak.protocol.inspect_frame(conn.rx.view_range(rx_base, conn.rx.len()), max_frame_size)?)
         } catch {
             e => .Err(e)
         }
         match status_res {
             .Ok(.Incomplete { .. }) => break
             .Ok(.Complete { payload_start, payload_end, next_pos }) => {
-                let outcome: FrameOutcome = broker.process_frame_payload_at(
-                    conn.rx.view_range(payload_start, payload_end),
+                let outcome: StreamFrameOutcome = broker.process_frame_payload_stream(
+                    conn.rx.view_range(rx_base + payload_start, rx_base + payload_end),
                     now_ms,
+                    mut conn.tx_buf,
+                    mut conn.tx_items,
+                    conn.tx_head,
                 )
-                conn.rx.consume(next_pos)
+                conn.rx_pos = rx_base + next_pos
                 match outcome {
-                    .SendFrame { bytes } => {
-                        conn.tx.push_bytes(bytes.view_of())
-                        atomic_inc(total_requests)
-                    }
-                    .NoReply => {
+                    .Enqueued | .NoReply => {
                         atomic_inc(total_requests)
                     }
                     .ProtocolError { .. } => {
@@ -357,28 +376,101 @@ priv fn drain_conn_frames(
             }
         }
     }
+
+    if conn.rx_pos == conn.rx.len() {
+        conn.rx.clear()
+        conn.rx_pos = 0
+    } else if conn.rx_pos >= READ_CHUNK_BYTES && conn.rx_pos * 2 >= conn.rx.len() {
+        conn.rx.consume(conn.rx_pos)
+        conn.rx_pos = 0
+    }
 }
 
-priv fn flush_conn_tx(mut conn: Conn) needs { std.sys.Net } {
-    while !conn.closed && !conn.tx.is_empty() {
-        let send_res: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Net.send_from(conn.fd, conn.tx, 0)?)
-        } catch {
-            e => .Err(e)
-        }
-        match send_res {
-            .Ok(sent) => {
-                if sent == 0 {
-                    break
+priv fn flush_conn_tx(mut conn: Conn, broker: Broker) needs { std.sys.Fs, std.sys.Net } {
+    while !conn.closed && conn.tx_head < conn.tx_items.len() {
+        match conn.tx_items[conn.tx_head] {
+            .Bytes { start, end } => {
+                if start >= end {
+                    conn.tx_head += 1
+                    continue
                 }
-                conn.tx.consume(sent)
+                let send_res: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.send_vectored2(conn.fd, conn.tx_buf.view_range(start, end), [])?)
+                } catch {
+                    e => .Err(e)
+                }
+                match send_res {
+                    .Ok(sent) => {
+                        if sent == 0 {
+                            break
+                        }
+                        let next_start: u64 = start + sent
+                        if next_start >= end {
+                            conn.tx_head += 1
+                        } else {
+                            conn.tx_items[conn.tx_head] = TxChunk.Bytes { start: next_start, end }
+                        }
+                    }
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+                    .Err(_) => {
+                        conn.closed = true
+                        break
+                    }
+                }
             }
-            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
-            .Err(_) => {
-                conn.closed = true
-                break
+            .File { topic_id, partition_index, seg_base_offset, file_pos, remaining } => {
+                if remaining == 0 {
+                    conn.tx_head += 1
+                    continue
+                }
+                let sf_res: Result<Option<u64>, std.sys.IoError> = try {
+                    .Ok(broker.sendfile_partition_extent(
+                        conn.fd,
+                        topic_id,
+                        partition_index,
+                        seg_base_offset,
+                        file_pos,
+                        remaining,
+                    )?)
+                } catch {
+                    e => .Err(e)
+                }
+                match sf_res {
+                    .Ok(.Some(sent)) => {
+                        if sent == 0 {
+                            conn.closed = true
+                            break
+                        }
+                        if sent >= remaining {
+                            conn.tx_head += 1
+                        } else {
+                            conn.tx_items[conn.tx_head] = TxChunk.File {
+                                topic_id,
+                                partition_index,
+                                seg_base_offset,
+                                file_pos: file_pos + sent,
+                                remaining: remaining - sent,
+                            }
+                        }
+                    }
+                    .Ok(.None) => {
+                        conn.closed = true
+                        break
+                    }
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+                    .Err(_) => {
+                        conn.closed = true
+                        break
+                    }
+                }
             }
         }
+    }
+
+    if conn.tx_head >= conn.tx_items.len() {
+        conn.tx_items.clear()
+        conn.tx_head = 0
+        conn.tx_buf.clear()
     }
 }
 
@@ -423,16 +515,16 @@ priv fn service_conn_event(
         }
     }
 
-    if !conn.closed && !conn.tx.is_empty() {
-        flush_conn_tx(mut conn)
+    if !conn.closed && conn_has_pending_tx(conn) {
+        flush_conn_tx(mut conn, broker)
     }
 
-    if !conn.closed && conn.read_eof && conn.tx.is_empty() {
+    if !conn.closed && conn.read_eof && !conn_has_pending_tx(conn) {
         conn.closed = true
     }
 
     if !conn.closed {
-        let need_write: bool = !conn.tx.is_empty()
+        let need_write: bool = conn_has_pending_tx(conn)
         if need_write != conn.wants_write || conn.read_eof {
             let interest: std.sys.Interest = if conn.read_eof {
                 std.sys.Interest.of(std.sys.InterestFlag.Writable)
