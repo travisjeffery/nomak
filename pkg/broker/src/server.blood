@@ -398,7 +398,11 @@ priv fn flush_conn_tx(mut conn: Conn, broker: Broker) needs { std.sys.Fs, std.sy
                     continue
                 }
                 let send_res: Result<u64, std.sys.IoError> = try {
-                    .Ok(std.sys.Net.send_vectored2(conn.fd, conn.tx_buf.view_range(start, end), [])?)
+                    if end == conn.tx_buf.len() {
+                        .Ok(std.sys.Net.send_from(conn.fd, conn.tx_buf, start)?)
+                    } else {
+                        .Ok(std.sys.Net.send_vectored2(conn.fd, conn.tx_buf.view_range(start, end), [])?)
+                    }
                 } catch {
                     e => .Err(e)
                 }

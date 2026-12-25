@@ -2582,10 +2582,11 @@ priv fn Broker.enqueue_fetch_stream(
 
                 let part_cap: u64 = if fp.partition_max_bytes > 0 { fp.partition_max_bytes.to_u64() } else { 0 }
                 let eff_cap: u64 = if part_cap < remaining_resp_bytes { part_cap } else { remaining_resp_bytes }
-                let plan: PartitionFetchPlan = b.topics[t_idx].partitions[fp.partition.to_u64()]
-                    .plan_fetch(fp.fetch_offset, eff_cap)
+                let p_idx: u64 = fp.partition.to_u64()
+                let plan: PartitionFetchRange = b.topics[t_idx].partitions[p_idx]
+                    .plan_fetch_range(fp.fetch_offset, eff_cap)
 
-                let sent_len: u64 = plan.records_len ?? 0
+                let sent_len: u64 = if plan.has_records { plan.records_len } else { 0 }
                 if sent_len >= remaining_resp_bytes {
                     remaining_resp_bytes = 0
                 } else {
@@ -2602,22 +2603,19 @@ priv fn Broker.enqueue_fetch_stream(
                 if version >= 11 {
                     w.write_i32(-1)
                 }
-                write_fetch_records_len(plan.records_len, flex, mut w)?
+                let rec_opt: Option<u64> = if plan.has_records { .Some(plan.records_len) } else { .None }
+                write_fetch_records_len(rec_opt, flex, mut w)?
 
-                if !plan.extents.is_empty() {
+                if plan.start_idx < plan.end_idx {
                     push_tx_bytes_chunk(mut tx_items, tx_head, seg_start, w.len())
                     let real_tid: nomak.protocol.Uuid = b.topics[t_idx].topic_id
-                    for ei in 0..plan.extents.len() {
-                        let ext: FileExtent = plan.extents[ei]
-                        tx_items.push(TxChunk.File {
-                            topic_id: real_tid,
-                            partition_index: fp.partition,
-                            seg_base_offset: ext.segment_base_offset,
-                            file_pos: ext.file_pos,
-                            remaining: ext.len,
-                        })
-                        total_file_bytes += ext.len
-                    }
+                    total_file_bytes += b.topics[t_idx].partitions[p_idx].emit_fetch_extents(
+                        real_tid,
+                        fp.partition,
+                        plan.start_idx,
+                        plan.end_idx,
+                        mut tx_items,
+                    )
                     seg_start = w.len()
                 }
 

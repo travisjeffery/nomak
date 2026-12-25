@@ -13,6 +13,8 @@ pub struct BatchIndexEntry {
     pub size_bytes: u64
 }
 
+priv const INDEX_FLUSH_BYTES: u64 = 4_096
+
 /// One append-only partition segment storing contiguous Kafka RecordBatch v2 frames
 /// in `<base_offset>.log` alongside a sparse `<base_offset>.index`.
 priv linear struct PartitionSegment {
@@ -20,8 +22,12 @@ priv linear struct PartitionSegment {
     next_offset: u64
     size_bytes: u64
     bytes_since_last_index: u64
+    index_file_len: u64
+    last_indexed_rel: u32
+    has_index_entries: bool
+    pending_index: std.bytes.Bytes
     log_fd: std.os.Fd
-    index: nomak.storage.OffsetIndex
+    index_fd: std.os.Fd
 }
 
 /// Outcome of appending Kafka RecordBatch v2 payload bytes to a [[Partition]].
@@ -48,14 +54,16 @@ pub struct FileExtent {
     pub len: u64
 }
 
-/// Zero-copy fetch plan describing the metadata and contiguous segment byte extents for a `Fetch`.
-@derive(Eq)
-pub struct PartitionFetchPlan {
+/// Zero-copy fetch plan header (Copy, zero heap allocations) for a `Fetch` against one [[Partition]].
+@derive(Copy, Eq)
+pub struct PartitionFetchRange {
     pub error_code: nomak.protocol.ErrorCode
     pub high_watermark: i64
     pub log_start_offset: i64
-    pub records_len: Option<u64>
-    pub extents: Vec<FileExtent>
+    pub has_records: bool
+    pub records_len: u64
+    pub start_idx: u64
+    pub end_idx: u64
 }
 
 /// Outcome of a `ListOffsets` lookup against a [[Partition]].
@@ -124,8 +132,45 @@ priv fn part_read_up_to_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes
     total
 }
 
+priv fn PartitionSegment.flush_index(mut seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
+    if seg.pending_index.is_empty() {
+        return
+    }
+    let len: u64 = seg.pending_index.len()
+    part_write_all_at(seg.index_fd, seg.index_file_len, seg.pending_index.view_of())?
+    seg.index_file_len += len
+    seg.pending_index.clear()
+}
+
+priv fn PartitionSegment.record_index_entry(mut seg: PartitionSegment, offset: u64, file_pos: u64) needs { std.sys.Fs } fails { Error } {
+    if offset < seg.base_offset {
+        return
+    }
+    let rel64: u64 = offset - seg.base_offset
+    if rel64 > 4_294_967_295 || file_pos > 4_294_967_295 {
+        return
+    }
+    let rel: u32 = rel64.to_u32()
+    if seg.has_index_entries && rel <= seg.last_indexed_rel {
+        return
+    }
+    seg.pending_index.push_u32_be(rel)
+    seg.pending_index.push_u32_be(file_pos.to_u32())
+    seg.last_indexed_rel = rel
+    seg.has_index_entries = true
+    if seg.pending_index.len() >= INDEX_FLUSH_BYTES {
+        seg.flush_index()?
+    }
+}
+
 priv fn PartitionSegment.close(move seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
-    let PartitionSegment { log_fd, index, .. } = move seg
+    let flush_res: Result<(), Error> = try {
+        seg.flush_index()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let PartitionSegment { log_fd, index_fd, .. } = move seg
     let log_res: Result<(), Error> = try {
         std.sys.Fs.close(move log_fd)?
         .Ok(())
@@ -133,10 +178,13 @@ priv fn PartitionSegment.close(move seg: PartitionSegment) needs { std.sys.Fs } 
         e => .Err(wrap_io(e))
     }
     let idx_res: Result<(), Error> = try {
-        nomak.storage.OffsetIndex.close(move index)?
+        std.sys.Fs.close(move index_fd)?
         .Ok(())
     } catch {
-        e => .Err(wrap_storage(e))
+        e => .Err(wrap_io(e))
+    }
+    if flush_res is .Err(e) {
+        fail e
     }
     if log_res is .Err(e) {
         fail e
@@ -147,9 +195,16 @@ priv fn PartitionSegment.close(move seg: PartitionSegment) needs { std.sys.Fs } 
 }
 
 priv fn PartitionSegment.close_quiet(move seg: PartitionSegment) needs { std.sys.Fs } {
-    let PartitionSegment { log_fd, index, .. } = move seg
+    let res: Result<(), Error> = try {
+        seg.flush_index()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
+    let PartitionSegment { log_fd, index_fd, .. } = move seg
     close_part_fd_quiet(move log_fd)
-    nomak.storage.OffsetIndex.close_quiet(move index)
+    close_part_fd_quiet(move index_fd)
 }
 
 priv fn close_part_segments_quiet(move segs: Vec<PartitionSegment>) needs { std.sys.Fs } {
@@ -166,12 +221,13 @@ priv fn PartitionSegment.sync_log(seg: PartitionSegment) needs { std.sys.Fs } fa
     }
 }
 
-priv fn PartitionSegment.sync_all(seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
+priv fn PartitionSegment.sync_all(mut seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
+    seg.flush_index()?
     seg.sync_log()?
     try {
-        seg.index.sync()?
+        std.sys.Fs.sync(seg.index_fd, std.os.SyncMode.Stable)?
     } catch {
-        e => fail wrap_storage(e)
+        e => fail wrap_io(e)
     }
 }
 
@@ -191,12 +247,12 @@ priv fn PartitionSegment.open_and_recover(
         e => fail wrap_io(e)
     }
 
-    let idx_res: Result<nomak.storage.OffsetIndex, Error> = try {
-        .Ok(nomak.storage.OffsetIndex.open(index_path, base_offset)?)
+    let idx_res: Result<std.os.Fd, Error> = try {
+        .Ok(std.sys.Fs.open(index_path, std.sys.OpenHow.ReadWriteCreate)?)
     } catch {
-        e => .Err(wrap_storage(e))
+        e => .Err(wrap_io(e))
     }
-    let index: nomak.storage.OffsetIndex = match move idx_res {
+    let index_fd: std.os.Fd = match move idx_res {
         .Ok(v) => v
         .Err(e) => {
             close_part_fd_quiet(move log_fd)
@@ -209,8 +265,12 @@ priv fn PartitionSegment.open_and_recover(
         next_offset: base_offset,
         size_bytes: 0,
         bytes_since_last_index: 0,
+        index_file_len: 0,
+        last_indexed_rel: 0,
+        has_index_entries: false,
+        pending_index: std.bytes.Bytes.new(),
         log_fd,
-        index,
+        index_fd,
     }
 
     let rec_res: Result<(), Error> = try {
@@ -220,9 +280,9 @@ priv fn PartitionSegment.open_and_recover(
             e => fail wrap_io(e)
         }
         try {
-            seg.index.clear()?
+            std.sys.Fs.truncate(seg.index_fd, 0)?
         } catch {
-            e => fail wrap_storage(e)
+            e => fail wrap_io(e)
         }
 
         let pos: u64 = 0
@@ -258,11 +318,7 @@ priv fn PartitionSegment.open_and_recover(
                     break
                 }
                 if pos == 0 || since_idx >= storage_cfg.index_interval_bytes {
-                    try {
-                        seg.index.append(next_off, pos)?
-                    } catch {
-                        e => fail wrap_storage(e)
-                    }
+                    seg.record_index_entry(next_off, pos)?
                     since_idx = 0
                 }
                 let last_offset: i64 = hdr.last_offset()
@@ -281,6 +337,7 @@ priv fn PartitionSegment.open_and_recover(
             }
         }
 
+        seg.flush_index()?
         if had_torn_tail {
             try {
                 std.sys.Fs.truncate(seg.log_fd, pos)?
@@ -449,13 +506,109 @@ pub fn Partition.append_batches_in_place(
         }
     }
 
+    // Fast path for a single RecordBatch v2 (the common Produce case): avoids Vec allocation.
+    let raw_len: u64 = end - start
+    let first_hdr: nomak.protocol.RecordBatchHeader = try {
+        nomak.protocol.decode_record_batch_header(raw_buf.view_range(start, end), 0, true)?
+    } catch {
+        e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
+    }
+    let max_rec: u64 = p.storage_cfg.max_record_bytes
+    if first_hdr.total_len() == raw_len {
+        if first_hdr.records_count <= 0 {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.InvalidRecord }
+        }
+        if raw_len > max_rec {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.MessageTooLarge }
+        }
+        let assign_offset: i64 = p.next_offset
+        raw_buf.put_u64_be(start, assign_offset.to_u64())
+        raw_buf.put_u32_be(start + 12, leader_epoch.to_u32())
+
+        let last_seg_idx: u64 = p.segments.len() - 1
+        let seg_max: u64 = p.storage_cfg.segment_max_bytes
+        if p.segments[last_seg_idx].size_bytes > 0 && p.segments[last_seg_idx].size_bytes + raw_len > seg_max {
+            let roll_res: Result<PartitionSegment, Error> = try {
+                p.segments[last_seg_idx].sync_all()?
+                let next_base: u64 = p.next_offset.to_u64()
+                let empty_batches: Vec<BatchIndexEntry> = []
+                .Ok(PartitionSegment.open_and_recover(p.dir, next_base, p.segments.len(), p.storage_cfg, mut empty_batches)?)
+            } catch {
+                e => .Err(e)
+            }
+            match move roll_res {
+                .Ok(fresh) => {
+                    p.segments.push_linear(move fresh)
+                    last_seg_idx = p.segments.len() - 1
+                }
+                .Err(_) => {
+                    return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+                }
+            }
+        }
+
+        let write_pos: u64 = p.segments[last_seg_idx].size_bytes
+        let write_res: Result<(), Error> = try {
+            part_write_all_at(p.segments[last_seg_idx].log_fd, write_pos, raw_buf.view_range(start, end))?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if write_res is .Err(_) {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+        }
+
+        if write_pos == 0 || p.segments[last_seg_idx].bytes_since_last_index >= p.storage_cfg.index_interval_bytes {
+            let idx_res: Result<(), Error> = try {
+                p.segments[last_seg_idx].record_index_entry(assign_offset.to_u64(), write_pos)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            if idx_res is .Err(_) {
+                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+            }
+            p.segments[last_seg_idx].bytes_since_last_index = 0
+        }
+
+        let last_offset: i64 = assign_offset + first_hdr.last_offset_delta.to_i64()
+        p.batches.push(BatchIndexEntry {
+            segment_idx: last_seg_idx,
+            file_pos: write_pos,
+            base_offset: assign_offset,
+            last_offset,
+            base_timestamp: first_hdr.base_timestamp,
+            max_timestamp: first_hdr.max_timestamp,
+            size_bytes: raw_len,
+        })
+        p.segments[last_seg_idx].size_bytes = write_pos + raw_len
+        p.segments[last_seg_idx].bytes_since_last_index += raw_len
+        p.next_offset = last_offset + 1
+        p.segments[last_seg_idx].next_offset = p.next_offset.to_u64()
+
+        if sync || p.storage_cfg.sync_on_append {
+            let sync_res: Result<(), Error> = try {
+                p.segments[last_seg_idx].sync_log()?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            if sync_res is .Err(_) {
+                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+            }
+        }
+        return PartitionAppendOutcome.Ok {
+            base_offset: assign_offset,
+            log_start_offset: p.log_start_offset,
+        }
+    }
+
     let headers: Vec<nomak.protocol.RecordBatchHeader> = try {
         nomak.protocol.validate_record_batches(raw_buf.view_range(start, end))?
     } catch {
         e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
     }
 
-    let max_rec: u64 = p.storage_cfg.max_record_bytes
     for i in 0..headers.len() {
         if headers[i].records_count <= 0 {
             return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.InvalidRecord }
@@ -545,8 +698,8 @@ pub fn Partition.append_batches_in_place(
             let last_offset: i64 = assign_offset + hdr.last_offset_delta.to_i64()
 
             if seg_file_pos == 0 || p.segments[last_seg_idx].bytes_since_last_index >= idx_interval {
-                let idx_res: Result<(), nomak.storage.Error> = try {
-                    p.segments[last_seg_idx].index.append(assign_offset.to_u64(), seg_file_pos)?
+                let idx_res: Result<(), Error> = try {
+                    p.segments[last_seg_idx].record_index_entry(assign_offset.to_u64(), seg_file_pos)?
                     .Ok(())
                 } catch {
                     e => .Err(e)
@@ -728,39 +881,45 @@ pub fn Partition.fetch_batches(
     }
 }
 
-/// Plans a zero-copy `Fetch` against this partition without reading record bytes into userspace,
-/// returning coalesced contiguous segment file extents and total byte length.
-pub fn Partition.plan_fetch(
+/// Plans a zero-copy `Fetch` against this partition without reading record bytes or allocating,
+/// returning the batch index range `[start_idx, end_idx)` and total byte length.
+pub fn Partition.plan_fetch_range(
     p: Partition,
     fetch_offset: i64,
     max_bytes: u64,
-) -> PartitionFetchPlan {
+) -> PartitionFetchRange {
     if fetch_offset < p.log_start_offset || fetch_offset > p.next_offset {
-        return PartitionFetchPlan {
+        return PartitionFetchRange {
             error_code: nomak.protocol.ErrorCode.OffsetOutOfRange,
             high_watermark: p.next_offset,
             log_start_offset: p.log_start_offset,
-            records_len: .None,
-            extents: [],
+            has_records: false,
+            records_len: 0,
+            start_idx: 0,
+            end_idx: 0,
         }
     }
     if fetch_offset == p.next_offset || max_bytes == 0 {
-        return PartitionFetchPlan {
+        return PartitionFetchRange {
             error_code: nomak.protocol.ErrorCode.None,
             high_watermark: p.next_offset,
             log_start_offset: p.log_start_offset,
-            records_len: .Some(0),
-            extents: [],
+            has_records: true,
+            records_len: 0,
+            start_idx: 0,
+            end_idx: 0,
         }
     }
 
     let .Some(start_idx) = p.find_first_batch(fetch_offset) else {
-        return PartitionFetchPlan {
+        return PartitionFetchRange {
             error_code: nomak.protocol.ErrorCode.None,
             high_watermark: p.next_offset,
             log_start_offset: p.log_start_offset,
-            records_len: .Some(0),
-            extents: [],
+            has_records: true,
+            records_len: 0,
+            start_idx: 0,
+            end_idx: 0,
         }
     }
 
@@ -775,7 +934,28 @@ pub fn Partition.plan_fetch(
         end_idx += 1
     }
 
-    let extents: Vec<FileExtent> = Vec.with_capacity<FileExtent>(1)
+    PartitionFetchRange {
+        error_code: nomak.protocol.ErrorCode.None,
+        high_watermark: p.next_offset,
+        log_start_offset: p.log_start_offset,
+        has_records: true,
+        records_len: total_bytes,
+        start_idx,
+        end_idx,
+    }
+}
+
+/// Emits coalesced `TxChunk.File` entries for `p.batches[start_idx..end_idx]` directly into
+/// `tx_items`, returning total file bytes queued.
+pub fn Partition.emit_fetch_extents(
+    p: Partition,
+    topic_id: nomak.protocol.Uuid,
+    partition_index: i32,
+    start_idx: u64,
+    end_idx: u64,
+    mut tx_items: Vec<TxChunk>,
+) -> u64 {
+    let total: u64 = 0
     let idx: u64 = start_idx
     while idx < end_idx {
         let seg_idx: u64 = p.batches[idx].segment_idx
@@ -789,20 +969,16 @@ pub fn Partition.plan_fetch(
             run_len += p.batches[idx].size_bytes
             idx += 1
         }
-        extents.push(FileExtent {
-            segment_base_offset: p.segments[seg_idx].base_offset,
+        tx_items.push(TxChunk.File {
+            topic_id,
+            partition_index,
+            seg_base_offset: p.segments[seg_idx].base_offset,
             file_pos: run_start,
-            len: run_len,
+            remaining: run_len,
         })
+        total += run_len
     }
-
-    PartitionFetchPlan {
-        error_code: nomak.protocol.ErrorCode.None,
-        high_watermark: p.next_offset,
-        log_start_offset: p.log_start_offset,
-        records_len: .Some(total_bytes),
-        extents,
-    }
+    total
 }
 
 priv fn Partition.find_segment_by_base(p: Partition, base_offset: u64) -> Option<u64> {
@@ -889,9 +1065,9 @@ pub fn Partition.list_offset(p: Partition, timestamp: i64) -> PartitionOffsetOut
     PartitionOffsetOutcome { timestamp: -1, offset: -1, leader_epoch: -1 }
 }
 
-/// Flushes and fsyncs the partition's active segment `.log` and `.index` files.
+/// Flushes and fsyncs the partition's active segment `.log` file.
 pub fn Partition.sync(p: Partition) needs { std.sys.Fs } fails { Error } {
-    p.segments[p.segments.len() - 1].sync_all()?
+    p.segments[p.segments.len() - 1].sync_log()?
 }
 
 /// Consumes the partition handle and closes all open segment file descriptors.
