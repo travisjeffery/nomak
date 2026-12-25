@@ -88,16 +88,19 @@ blood build nomak.main -o ./nomak
     │   └── src/
     │       ├── error.blood         Typed broker errors (InvalidConfig, Storage, Protocol, Raft, CorruptMetadata, Io)
     │       ├── config.blood        Broker, server, and Raft cluster configuration (listen/advertised/raft addr, peers)
-    │       ├── metadata_store.blood Persistent JSON topic metadata, last_applied_raft_index, deterministic BLAKE3 UUIDv8
+    │       ├── metadata_store.blood Persistent JSON topic/config/group/offset/producer metadata & BLAKE3 UUIDv8
     │       ├── partition.blood     Linear Partition wrapping CommitLog with RecordBatch v2 offset index & recovery
+    │       ├── group_coordinator.blood Pure classic GroupCoordinator state machine, KIP-394/345, offsets, expiry
     │       ├── cluster_cmd.blood   Binary ClusterCommand codec (NoOp, CreateTopic, ProduceBatch) for Raft replication
-    │       ├── broker.blood        Linear Broker state machine, 6-API Kafka dispatch, and idempotent Raft apply
+    │       ├── broker.blood        Linear Broker state machine, 23-API Kafka dispatch, and idempotent Raft apply
     │       ├── server.blood        Single-broker non-blocking std.sys.Poll TCP reactor & ServerHandle shutdown
     │       ├── cluster_server.blood Multi-broker Raft + Kafka non-blocking TCP reactor & ClusterServerHandle telemetry
-    │       ├── broker_tests.blood  Unit tests for all 6 APIs, KIP-511 fallback, error codes, and restart persistence
+    │       ├── broker_tests.blood  Unit tests for core APIs, KIP-511 fallback, error codes, and restart persistence
+    │       ├── m5_tests.blood      Unit & loopback TCP e2e tests for consumer groups, offsets, InitProducerId, compression, admin
     │       ├── server_tests.blood  Single-broker loopback TCP integration tests (e2e, pipelining, malformed peers, restart)
     │       ├── cluster_tests.blood Multi-node loopback Raft cluster tests (election, replication, failover, rejoin catch-up)
-    │       └── broker_spec_tests.blood pkg/verify Spec.explore, verify.breaks, Spec.conform, and property tests
+    │       ├── broker_spec_tests.blood pkg/verify Spec.explore, verify.breaks, Spec.conform, and property tests
+    │       └── group_spec_tests.blood pkg/verify Spec.explore, verify.breaks, Spec.conform, and property tests for GroupCoordinator
     ├── raft/
     │   ├── package.blood           Raft consensus engine, CommitLog-backed WAL store, and peer RPC codec (caps: [.Fs])
     │   └── src/
@@ -117,19 +120,33 @@ blood build nomak.main -o ./nomak
     │       ├── error.blood         Typed protocol errors (UnexpectedEof, FrameTooLarge, CrcMismatch, ...)
     │       ├── wire.blood          Big-endian primitives, varint/varlong, compact strings/arrays, UUID, TAG_BUFFER
     │       ├── frame.blood         Size-prefixed TCP frame codec (`[size: i32 BE][payload]`) with fail-closed cap
-    │       ├── types.blood         ApiKey, ErrorCode, RequestHeader (v0–v2), ResponseHeader (v0–v1)
-    │       ├── record_batch.blood  Kafka RecordBatch v2 + Record v2 framing with CRC-32C validation
+    │       ├── types.blood         ApiKey (23 APIs), ErrorCode, RequestHeader (v0–v2), ResponseHeader (v0–v1)
+    │       ├── record_batch.blood  Kafka RecordBatch v2 + Record v2 framing, CRC-32C, and zero-decompression passthrough
     │       ├── api_versions.blood  ApiVersions (key 18, v0–v3 flexible + KIP-511 v0 fallback)
     │       ├── metadata.blood      Metadata (key 3, v0–v12 flexible + topic UUIDs)
     │       ├── produce.blood       Produce (key 0, v0–v9 flexible)
     │       ├── fetch.blood         Fetch (key 1, v4–v13 flexible + topic UUIDs)
     │       ├── list_offsets.blood  ListOffsets (key 2, v1–v7 flexible)
     │       ├── create_topics.blood CreateTopics (key 19, v2–v7 flexible + topic UUIDs)
-    │       ├── dispatch.blood      Top-level request decode / response encode dispatch helpers
+    │       ├── delete_topics.blood DeleteTopics (key 20, v1–v6 flexible + topic UUIDs)
+    │       ├── create_partitions.blood CreatePartitions (key 37, v0–v3 flexible)
+    │       ├── configs.blood       DescribeConfigs (32, v0–v4), AlterConfigs (33, v0–v2), IncrementalAlterConfigs (44, v0–v1)
+    │       ├── init_producer_id.blood InitProducerId (key 22, v0–v4 flexible)
+    │       ├── describe_cluster.blood DescribeCluster (key 60, v0–v1 flexible)
+    │       ├── find_coordinator.blood FindCoordinator (key 10, v0–v4 flexible)
+    │       ├── join_group.blood    JoinGroup (key 11, v0–v9 flexible)
+    │       ├── sync_group.blood    SyncGroup (key 14, v0–v5 flexible)
+    │       ├── heartbeat.blood     Heartbeat (key 12, v0–v4 flexible)
+    │       ├── leave_group.blood   LeaveGroup (key 13, v0–v5 flexible)
+    │       ├── offset_commit.blood OffsetCommit (key 8, v2–v9 flexible)
+    │       ├── offset_fetch.blood  OffsetFetch (key 9, v1–v9 flexible)
+    │       ├── group_admin.blood   DescribeGroups (15, v0–v5), ListGroups (16, v0–v5), DeleteGroups (42, v0–v2)
+    │       ├── dispatch.blood      Top-level 23-API request decode / response encode dispatch helpers
     │       ├── wire_tests.blood    Primitive, varint/zigzag, compact, nullable, and tagged-field unit tests
     │       ├── frame_tests.blood   Framing, partial chunk, oversized, and negative-length unit tests
-    │       ├── record_batch_tests.blood RecordBatch v2 golden vector, CRC-32C tamper, and offset-patch tests
-    │       ├── protocol_tests.blood Golden Kafka wire vectors and all 6 API request/response round-trip tests
+    │       ├── record_batch_tests.blood RecordBatch v2 golden vector, compression passthrough, CRC-32C tamper & offset-patch tests
+    │       ├── protocol_tests.blood Golden Kafka wire vectors and core API request/response round-trip tests
+    │       ├── m5_protocol_tests.blood Golden vectors and full version round-trip tests for all 17 M5 APIs
     │       └── protocol_spec_tests.blood pkg/verify Spec.explore, Spec.conform, and codec property tests
     └── storage/
         ├── package.blood           Commit log library package (caps: [.Fs])
@@ -196,9 +213,25 @@ blood build nomak.main -o ./nomak
   - `pkg/raft/src/raft_spec_tests.blood` exhaustively proves Raft **Election Safety**, **Log Matching**, **Leader Completeness**, and **State Machine Safety** with `verify.spec` `Spec.explore`, verifies mutation detection (`verify.breaks`) against double-vote and stale-leader mutants, proves real `nomak.raft.Node` conformance with `Spec.conform`, proves eventual leader election with `Spec.liveness`, and runs randomized `verify.property` trials with partitions, packet drops/duplication/reordering, and disk restarts.
   - `pkg/broker/src/cluster_tests.blood` exercises live 3-node loopback TCP Raft clusters end-to-end: leader election, follower write rejection, replicated `CreateTopics` + `Produce` + `Fetch`, leader kill and 2/3-quorum failover, post-failover reads/writes on the new leader, and restarted old-leader rejoin and catch-up.
 
+## Milestone 5: Kafka Parity — Consumer Groups, Offsets, Admin, Idempotent Producer, & Compression Passthrough
+
+- **RecordBatch v2 zero-decompression passthrough (`pkg/protocol` + `pkg/broker`):**
+  - Accepts compressed RecordBatch v2 frames (`gzip`, `snappy`, `lz4`, `zstd`) with strict magic, framing, bounds, and Castagnoli CRC-32C validation, patching `base_offset` and `partition_leader_epoch` in place (outside the CRC-32C covered region), persisting raw batch bytes directly in `pkg/storage`, and serving them verbatim to `Fetch` consumers without decompressing or recompressing.
+- **Classic Consumer Group Coordinator & durable offsets (`pkg/broker/src/group_coordinator.blood`):**
+  - Full wire-protocol and broker support for `FindCoordinator` (key 10, v0–v4), `JoinGroup` (key 11, v0–v9), `SyncGroup` (key 14, v0–v5), `Heartbeat` (key 12, v0–v4), `LeaveGroup` (key 13, v0–v5), `OffsetCommit` (key 8, v2–v9), `OffsetFetch` (key 9, v1–v9 single- & multi-group), `DescribeGroups` (key 15, v0–v5), `ListGroups` (key 16, v0–v5), and `DeleteGroups` (key 42, v0–v2).
+  - Implements the classic consumer group state machine (`Empty -> PreparingRebalance -> CompletingRebalance -> Stable -> Dead`), deterministic single-leader election, common-protocol selection, KIP-394 `MEMBER_ID_REQUIRED` (v4+), KIP-345 static `group_instance_id` fencing (`FENCED_INSTANCE_ID`), clock-driven session timeout eviction, and durable JSON persistence of committed offsets and monotonic generation IDs across broker restarts.
+- **Admin & Idempotent Producer parity (`pkg/protocol` + `pkg/broker`):**
+  - Full codecs and handlers for `DeleteTopics` (key 20, v1–v6 by name or topic UUID with linear handle shutdown and disk cleanup), `CreatePartitions` (key 37, v0–v3 online partition expansion), `DescribeConfigs` (key 32, v0–v4), `AlterConfigs` (key 33, v0–v2), `IncrementalAlterConfigs` (key 44, v0–v1 with `SET`/`DELETE`/`APPEND`/`SUBTRACT`), `InitProducerId` (key 22, v0–v4 with persisted monotonic producer IDs and KIP-360/transactional epoch bumping), and `DescribeCluster` (key 60, v0–v1).
+  - Accurately advertises all 23 supported APIs and version ranges in `ApiVersions` (key 18).
+- **Verification (`pkg/verify` + loopback TCP):**
+  - `pkg/protocol/src/m5_protocol_tests.blood` and `record_batch_tests.blood` verify golden Kafka wire vectors, every flexible/non-flexible API version, and all 4 compressed RecordBatch v2 codecs.
+  - `pkg/broker/src/m5_tests.blood` tests the full consumer-group lifecycle + real-disk offset restart persistence, `InitProducerId` + compressed Produce/Fetch passthrough, and Admin APIs end-to-end over loopback TCP.
+  - `pkg/broker/src/group_spec_tests.blood` proves `GroupCoordinator` generation monotonicity, single leader per generation, state-membership consistency, and offset commit monotonicity/persistence via `verify.spec` (`Spec.explore`, `verify.breaks` mutation gates, `Spec.conform`, and `verify.property`).
+
 ## Roadmap
 
 - [x] **M1 — Segmented commit log:** append-only segments, sparse offset index, CRC-32C framing, crash recovery with torn-tail truncation, suffix truncation, unit tests, and `verify.spec` model & conformance checks.
 - [x] **M2 — Kafka binary wire protocol codec (`pkg/protocol`):** big-endian primitives, varints, compact strings/arrays, tagged fields, RecordBatch v2 with CRC-32C, fail-closed framing, and request/response codecs for core Kafka APIs (`ApiVersions`, `Metadata`, `Produce`, `Fetch`, `ListOffsets`, `CreateTopics`).
 - [x] **M3 — Single-broker TCP server (`pkg/broker`):** non-blocking `std.sys.Poll` TCP server, persistent topic/partition management backed by `pkg/storage`, full 6-API request dispatch, `nomak serve` CLI, `pkg/verify` model/conformance/property checks, and end-to-end compatibility with standard Kafka clients (`franz-go`).
 - [x] **M4 — Multi-broker Raft clustering (`pkg/raft`):** replicated cluster metadata and partition leadership via Raft consensus (`pkg/raft`), `ClusterServer` TCP reactor and cluster CLI flags, multi-node loopback election/failover/rejoin integration tests, and `pkg/verify` model-checked safety, liveness, conformance, and property proofs.
+- [x] **M5 — Kafka parity (consumer groups, offsets, admin, compression passthrough):** RecordBatch v2 zero-decompression passthrough (`gzip`/`snappy`/`lz4`/`zstd`), classic `GroupCoordinator` + persistent offsets (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`, `DescribeGroups`, `ListGroups`, `DeleteGroups`), Admin & Producer parity (`DeleteTopics`, `CreatePartitions`, `DescribeConfigs`, `AlterConfigs`, `IncrementalAlterConfigs`, `InitProducerId`, `DescribeCluster`), 23-API `ApiVersions` advertisement, loopback TCP e2e suites, and `pkg/verify` formal proofs.

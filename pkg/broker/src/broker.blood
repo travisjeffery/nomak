@@ -5,6 +5,7 @@ pub linear struct TopicState {
     pub name: str
     pub topic_id: nomak.protocol.Uuid
     pub partitions: Vec<Partition>
+    pub configs: Map<str, str>
 }
 
 priv fn close_partitions_quiet(move parts: Vec<Partition>) needs { std.sys.Fs } {
@@ -44,10 +45,15 @@ pub enum FrameOutcome {
 }
 
 /// Single-broker (or Raft-replicated cluster-member) Kafka state machine managing persistent
-/// topics, partitions, and `CommitLog`s.
+/// topics, partitions, dynamic configs, idempotent producer IDs, classic consumer groups,
+/// committed offsets, and `CommitLog`s.
 pub linear struct Broker {
     priv config: Config
     priv last_applied_raft_index: u64
+    priv next_producer_id: i64
+    priv transactional_producers: Map<str, (i64, i16)>
+    priv broker_configs: Map<str, str>
+    priv group_coordinator: GroupCoordinator
     priv topics: Vec<TopicState>
     priv name_to_idx: Map<str, u64>
     priv id_to_idx: Map<nomak.protocol.Uuid, u64>
@@ -90,11 +96,33 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
 
     let maybe_meta: Option<PersistedMetadata> = load_metadata(config.data_dir)?
     let last_applied_raft_index: u64 = 0
+    let next_producer_id: i64 = 1
+    let transactional_producers: Map<str, (i64, i16)> = Map.new()
+    let broker_configs: Map<str, str> = Map.new()
+    let group_coordinator: GroupCoordinator = GroupCoordinator.new()
     let topics: Vec<TopicState> = Vec.new_linear<TopicState>()
     let name_to_idx: Map<str, u64> = Map.new()
     let id_to_idx: Map<nomak.protocol.Uuid, u64> = Map.new()
     if maybe_meta is .Some(meta) {
         last_applied_raft_index = meta.last_applied_raft_index
+        next_producer_id = if meta.next_producer_id >= 1 { meta.next_producer_id } else { 1 }
+        for i in 0..meta.transactional_producers.len() {
+            let pe: PersistedProducerEntry = meta.transactional_producers[i]
+            if !pe.transactional_id.is_empty() && pe.producer_id >= 0 {
+                transactional_producers.insert(pe.transactional_id.clone(), (pe.producer_id, pe.producer_epoch))
+                if pe.producer_id >= next_producer_id {
+                    next_producer_id = pe.producer_id + 1
+                }
+            }
+        }
+        for i in 0..meta.broker_configs.len() {
+            let bc: PersistedConfigEntry = meta.broker_configs[i]
+            if !bc.name.is_empty() {
+                broker_configs.insert(bc.name.clone(), bc.value.clone())
+            }
+        }
+        group_coordinator = GroupCoordinator.restore(meta.groups, meta.committed_offsets)
+
         let mpath: str = metadata_path(config.data_dir)
         for i in 0..meta.topics.len() {
             let pt: PersistedTopic = meta.topics[i]
@@ -134,6 +162,12 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
                     fail e
                 }
             }
+            let t_cfgs: Map<str, str> = Map.new()
+            for j in 0..pt.configs.len() {
+                if !pt.configs[j].name.is_empty() {
+                    t_cfgs.insert(pt.configs[j].name.clone(), pt.configs[j].value.clone())
+                }
+            }
             let idx: u64 = topics.len()
             name_to_idx.insert(pt.name.clone(), idx)
             id_to_idx.insert(tid, idx)
@@ -141,11 +175,22 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
                 name: pt.name.clone(),
                 topic_id: tid,
                 partitions: parts,
+                configs: t_cfgs,
             })
         }
     }
 
-    let broker: Broker = Broker { config: config.clone(), last_applied_raft_index, topics, name_to_idx, id_to_idx }
+    let broker: Broker = Broker {
+        config: config.clone(),
+        last_applied_raft_index,
+        next_producer_id,
+        transactional_producers,
+        broker_configs,
+        group_coordinator,
+        topics,
+        name_to_idx,
+        id_to_idx,
+    }
     if maybe_meta is .None {
         let save_res: Result<(), Error> = try {
             broker.persist_metadata()?
@@ -224,6 +269,57 @@ pub fn Broker.partition_offsets(b: Broker, name: str, partition: i32) -> Option<
     ))
 }
 
+/// Returns the next monotonic producer ID to be allocated by `InitProducerId`.
+pub fn Broker.next_producer_id(b: Broker) -> i64 {
+    b.next_producer_id
+}
+
+/// Borrows the broker's [[GroupCoordinator]] state for inspection.
+pub fn Broker.group_coordinator(b: Broker) -> view GroupCoordinator {
+    b.group_coordinator
+}
+
+/// Expires timed-out consumer group members at monotonic timestamp `now_ms`.
+pub fn Broker.expire_group_members(mut b: Broker, now_ms: i64) -> u64 {
+    b.group_coordinator.expire_members(now_ms)
+}
+
+priv fn snapshot_config_map(m: Map<str, str>) -> Vec<PersistedConfigEntry> {
+    let keys: Vec<str> = []
+    let kv: [str] = m.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort()
+    let out: Vec<PersistedConfigEntry> = Vec.with_capacity<PersistedConfigEntry>(keys.len())
+    for i in 0..keys.len() {
+        if m.lookup(keys[i]) is .Some(v) {
+            out.push(PersistedConfigEntry { name: keys[i].clone(), value: v })
+        }
+    }
+    out
+}
+
+priv fn snapshot_transactional_producers(m: Map<str, (i64, i16)>) -> Vec<PersistedProducerEntry> {
+    let keys: Vec<str> = []
+    let kv: [str] = m.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort()
+    let out: Vec<PersistedProducerEntry> = Vec.with_capacity<PersistedProducerEntry>(keys.len())
+    for i in 0..keys.len() {
+        if m.lookup(keys[i]) is .Some((pid, epoch)) {
+            out.push(PersistedProducerEntry {
+                transactional_id: keys[i].clone(),
+                producer_id: pid,
+                producer_epoch: epoch,
+            })
+        }
+    }
+    out
+}
+
 priv fn Broker.persist_metadata(b: Broker) needs { std.sys.Fs } fails { Error } {
     let list: Vec<PersistedTopic> = Vec.with_capacity<PersistedTopic>(b.topics.len())
     for i in 0..b.topics.len() {
@@ -231,6 +327,7 @@ priv fn Broker.persist_metadata(b: Broker) needs { std.sys.Fs } fails { Error } 
             name: b.topics[i].name.clone(),
             topic_id_hex: uuid_to_hex(b.topics[i].topic_id),
             num_partitions: b.topics[i].partitions.len().to_i32(),
+            configs: snapshot_config_map(b.topics[i].configs),
         })
     }
     let meta: PersistedMetadata = PersistedMetadata {
@@ -238,9 +335,24 @@ priv fn Broker.persist_metadata(b: Broker) needs { std.sys.Fs } fails { Error } 
         broker_id: b.config.broker_id,
         cluster_id: b.config.cluster_id.clone(),
         last_applied_raft_index: b.last_applied_raft_index,
+        next_producer_id: b.next_producer_id,
+        transactional_producers: snapshot_transactional_producers(b.transactional_producers),
+        broker_configs: snapshot_config_map(b.broker_configs),
+        groups: b.group_coordinator.snapshot_groups(),
+        committed_offsets: b.group_coordinator.snapshot_offsets(),
         topics: list,
     }
     save_metadata(b.config.data_dir, meta)?
+}
+
+priv fn Broker.persist_metadata_quiet(b: Broker) needs { std.sys.Fs } {
+    let res: Result<(), Error> = try {
+        b.persist_metadata()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
 }
 
 /// Applies one committed Raft [[ClusterCommand]] at 1-based `raft_index` idempotently,
@@ -547,6 +659,7 @@ pub fn Broker.create_topic(
         name: name.clone(),
         topic_id: tid,
         partitions: parts,
+        configs: Map.new(),
     })
 
     let save_res: Result<(), Error> = try {
@@ -800,6 +913,27 @@ pub fn Broker.handle_create_topics(
                 } else {
                     match b.create_topic(spec.name, num_parts) {
                         .Ok(tid) => {
+                            let cfg_results: Vec<nomak.protocol.CreatableTopicConfigResult> = []
+                            if !spec.configs.is_empty() {
+                                if b.name_to_idx.lookup(spec.name) is .Some(t_idx) {
+                                    for ci in 0..spec.configs.len() {
+                                        let cc: nomak.protocol.CreatableTopicConfig = spec.configs[ci]
+                                        if !cc.name.is_empty() {
+                                            if cc.value is .Some(v) {
+                                                b.topics[t_idx].configs.insert(cc.name.clone(), v.clone())
+                                            }
+                                            cfg_results.push(nomak.protocol.CreatableTopicConfigResult {
+                                                name: cc.name.clone(),
+                                                value: cc.value.clone(),
+                                                read_only: false,
+                                                config_source: nomak.protocol.CONFIG_SOURCE_DYNAMIC_TOPIC,
+                                                is_sensitive: false,
+                                            })
+                                        }
+                                    }
+                                    b.persist_metadata_quiet()
+                                }
+                            }
                             results.push(nomak.protocol.CreatableTopicResult {
                                 name: spec.name.clone(),
                                 topic_id: tid,
@@ -807,7 +941,7 @@ pub fn Broker.handle_create_topics(
                                 error_message: .None,
                                 num_partitions: num_parts,
                                 replication_factor: rf,
-                                configs: .Some([]),
+                                configs: .Some(cfg_results),
                             })
                         }
                         .Err(ec) => {
@@ -1078,13 +1212,1040 @@ pub fn Broker.handle_list_offsets(
     }
 }
 
-/// Dispatches a decoded Kafka request to the matching API handler.
-pub fn Broker.dispatch_request(
+/// Deletes an existing topic by name, closing all linear partition handles, removing on-disk
+/// topic log files, and persisting updated metadata.
+pub fn Broker.delete_topic(
+    mut b: Broker,
+    name: str,
+) -> Result<nomak.protocol.Uuid, nomak.protocol.ErrorCode> needs { std.sys.Fs } {
+    let .Some(target_idx) = b.name_to_idx.lookup(name) else {
+        return .Err(nomak.protocol.ErrorCode.UnknownTopicOrPartition)
+    }
+    let removed_tid: nomak.protocol.Uuid = b.topics[target_idx].topic_id
+    let old_topics: Vec<TopicState> = std.mem.replace(mut b.topics, Vec.new_linear<TopicState>())
+    let kept_topics: Vec<TopicState> = Vec.new_linear<TopicState>()
+    let cur_idx: u64 = 0
+    for t in move old_topics {
+        if cur_idx == target_idx {
+            let TopicState { partitions, .. } = move t
+            close_partitions_quiet(move partitions)
+        } else {
+            kept_topics.push_linear(move t)
+        }
+        cur_idx += 1
+    }
+    let empty_topics: Vec<TopicState> = std.mem.replace(mut b.topics, move kept_topics)
+    close_topics_quiet(move empty_topics)
+    b.name_to_idx = Map.new()
+    b.id_to_idx = Map.new()
+    for i in 0..b.topics.len() {
+        b.name_to_idx.insert(b.topics[i].name.clone(), i)
+        b.id_to_idx.insert(b.topics[i].topic_id, i)
+    }
+    let tdir: str = topic_dir(b.config.data_dir, name)
+    let rm_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove_tree(tdir)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = rm_res
+    let save_res: Result<(), Error> = try {
+        b.persist_metadata()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if save_res is .Err(_) {
+        return .Err(nomak.protocol.ErrorCode.KafkaStorageError)
+    }
+    .Ok(removed_tid)
+}
+
+/// Handles `DeleteTopicsRequest` (v1–v6), supporting both topic names (v1–v6) and topic UUIDs (v6).
+pub fn Broker.handle_delete_topics(
+    mut b: Broker,
+    req: nomak.protocol.DeleteTopicsRequest,
+    version: i16,
+) -> nomak.protocol.DeleteTopicsResponse needs { std.sys.Fs } {
+    let responses: Vec<nomak.protocol.DeletableTopicResult> = []
+    if version >= 6 {
+        for i in 0..req.topics.len() {
+            let sel: nomak.protocol.DeleteTopicState = req.topics[i]
+            match sel.name {
+                .Some(name) => {
+                    if !is_valid_topic_name(name) {
+                        responses.push(nomak.protocol.DeletableTopicResult {
+                            name: .Some(name.clone()),
+                            topic_id: nomak.protocol.Uuid.zero(),
+                            error_code: nomak.protocol.ErrorCode.InvalidTopicException.code(),
+                            error_message: .Some("invalid topic name"),
+                        })
+                    } else {
+                        match b.delete_topic(name) {
+                            .Ok(tid) => responses.push(nomak.protocol.DeletableTopicResult {
+                                name: .Some(name.clone()),
+                                topic_id: tid,
+                                error_code: nomak.protocol.ErrorCode.None.code(),
+                                error_message: .None,
+                            })
+                            .Err(ec) => responses.push(nomak.protocol.DeletableTopicResult {
+                                name: .Some(name.clone()),
+                                topic_id: nomak.protocol.Uuid.zero(),
+                                error_code: ec.code(),
+                                error_message: .Some("topic not found"),
+                            })
+                        }
+                    }
+                }
+                .None => {
+                    match b.id_to_idx.lookup(sel.topic_id) {
+                        .None => responses.push(nomak.protocol.DeletableTopicResult {
+                            name: .None,
+                            topic_id: sel.topic_id,
+                            error_code: nomak.protocol.ErrorCode.UnknownTopicId.code(),
+                            error_message: .Some("unknown topic id"),
+                        })
+                        .Some(t_idx) => {
+                            let name: str = b.topics[t_idx].name.clone()
+                            match b.delete_topic(name) {
+                                .Ok(tid) => responses.push(nomak.protocol.DeletableTopicResult {
+                                    name: .Some(name),
+                                    topic_id: tid,
+                                    error_code: nomak.protocol.ErrorCode.None.code(),
+                                    error_message: .None,
+                                })
+                                .Err(ec) => responses.push(nomak.protocol.DeletableTopicResult {
+                                    name: .Some(name),
+                                    topic_id: sel.topic_id,
+                                    error_code: ec.code(),
+                                    error_message: .Some("failed to delete topic"),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..req.topic_names.len() {
+            let name: str = req.topic_names[i]
+            if !is_valid_topic_name(name) {
+                responses.push(nomak.protocol.DeletableTopicResult {
+                    name: .Some(name.clone()),
+                    topic_id: nomak.protocol.Uuid.zero(),
+                    error_code: nomak.protocol.ErrorCode.InvalidTopicException.code(),
+                    error_message: .Some("invalid topic name"),
+                })
+            } else {
+                match b.delete_topic(name) {
+                    .Ok(tid) => responses.push(nomak.protocol.DeletableTopicResult {
+                        name: .Some(name.clone()),
+                        topic_id: tid,
+                        error_code: nomak.protocol.ErrorCode.None.code(),
+                        error_message: .None,
+                    })
+                    .Err(ec) => responses.push(nomak.protocol.DeletableTopicResult {
+                        name: .Some(name.clone()),
+                        topic_id: nomak.protocol.Uuid.zero(),
+                        error_code: ec.code(),
+                        error_message: .Some("topic not found"),
+                    })
+                }
+            }
+        }
+    }
+    nomak.protocol.DeleteTopicsResponse { throttle_time_ms: 0, responses }
+}
+
+/// Handles `CreatePartitionsRequest` (v0–v3), expanding partition counts online and persisting metadata.
+pub fn Broker.handle_create_partitions(
+    mut b: Broker,
+    req: nomak.protocol.CreatePartitionsRequest,
+    _version: i16,
+) -> nomak.protocol.CreatePartitionsResponse needs { std.sys.Fs } {
+    let results: Vec<nomak.protocol.CreatePartitionsTopicResult> = Vec.with_capacity<nomak.protocol.CreatePartitionsTopicResult>(req.topics.len())
+    for i in 0..req.topics.len() {
+        let t: nomak.protocol.CreatePartitionsTopic = req.topics[i]
+        let .Some(t_idx) = b.name_to_idx.lookup(t.name) else {
+            results.push(nomak.protocol.CreatePartitionsTopicResult {
+                name: t.name.clone(),
+                error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                error_message: .Some("topic does not exist"),
+            })
+            continue
+        }
+        let cur_count: i32 = b.topics[t_idx].partitions.len().to_i32()
+        if t.count <= cur_count || t.count > MAX_PARTITIONS_PER_TOPIC {
+            results.push(nomak.protocol.CreatePartitionsTopicResult {
+                name: t.name.clone(),
+                error_code: nomak.protocol.ErrorCode.InvalidPartitions.code(),
+                error_message: .Some("new partition count must exceed $cur_count and be <= $MAX_PARTITIONS_PER_TOPIC"),
+            })
+            continue
+        }
+        let added: i32 = t.count - cur_count
+        if t.assignments is .Some(asgns) {
+            if asgns.len().to_i32() != added {
+                results.push(nomak.protocol.CreatePartitionsTopicResult {
+                    name: t.name.clone(),
+                    error_code: nomak.protocol.ErrorCode.InvalidReplicaAssignment.code(),
+                    error_message: .Some("assignments length must equal number of new partitions"),
+                })
+                continue
+            }
+            let bad_asgn: bool = for j in 0..asgns.len() {
+                if asgns[j].broker_ids.is_empty() {
+                    break true
+                }
+            } else {
+                false
+            }
+            if bad_asgn {
+                results.push(nomak.protocol.CreatePartitionsTopicResult {
+                    name: t.name.clone(),
+                    error_code: nomak.protocol.ErrorCode.InvalidReplicaAssignment.code(),
+                    error_message: .Some("replica assignment must list at least one broker"),
+                })
+                continue
+            }
+        }
+        if req.validate_only {
+            results.push(nomak.protocol.CreatePartitionsTopicResult {
+                name: t.name.clone(),
+                error_code: nomak.protocol.ErrorCode.None.code(),
+                error_message: .None,
+            })
+            continue
+        }
+
+        let new_parts: Vec<Partition> = Vec.new_linear<Partition>()
+        let open_failed: bool = for p_idx in cur_count..t.count {
+            let open_res: Result<Partition, Error> = try {
+                .Ok(Partition.open(b.config.data_dir, t.name, p_idx, b.config.storage)?)
+            } catch {
+                e => .Err(e)
+            }
+            match move open_res {
+                .Ok(part) => new_parts.push_linear(move part)
+                .Err(_) => break true
+            }
+        } else {
+            false
+        }
+        if open_failed {
+            close_partitions_quiet(move new_parts)
+            results.push(nomak.protocol.CreatePartitionsTopicResult {
+                name: t.name.clone(),
+                error_code: nomak.protocol.ErrorCode.KafkaStorageError.code(),
+                error_message: .Some("failed to open new partition log"),
+            })
+            continue
+        }
+        for p in move new_parts {
+            b.topics[t_idx].partitions.push_linear(move p)
+        }
+        let save_res: Result<(), Error> = try {
+            b.persist_metadata()?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if save_res is .Err(_) {
+            results.push(nomak.protocol.CreatePartitionsTopicResult {
+                name: t.name.clone(),
+                error_code: nomak.protocol.ErrorCode.KafkaStorageError.code(),
+                error_message: .Some("failed to persist updated partition metadata"),
+            })
+            continue
+        }
+        results.push(nomak.protocol.CreatePartitionsTopicResult {
+            name: t.name.clone(),
+            error_code: nomak.protocol.ErrorCode.None.code(),
+            error_message: .None,
+        })
+    }
+    nomak.protocol.CreatePartitionsResponse { throttle_time_ms: 0, results }
+}
+
+priv fn default_topic_configs(b: Broker) -> Vec<(str, str)> {
+    [
+        ("cleanup.policy", "delete"),
+        ("compression.type", "producer"),
+        ("max.message.bytes", "${b.config.storage.max_record_bytes}"),
+        ("min.insync.replicas", "1"),
+        ("retention.bytes", "-1"),
+        ("retention.ms", "604800000"),
+        ("segment.bytes", "${b.config.storage.segment_max_bytes}"),
+    ]
+}
+
+priv fn default_broker_configs(b: Broker) -> Vec<(str, str)> {
+    [
+        ("auto.create.topics.enable", if b.config.auto_create_topics { "true" } else { "false" }),
+        ("group.max.session.timeout.ms", "$DEFAULT_MAX_SESSION_TIMEOUT_MS"),
+        ("group.min.session.timeout.ms", "$DEFAULT_MIN_SESSION_TIMEOUT_MS"),
+        ("log.segment.bytes", "${b.config.storage.segment_max_bytes}"),
+        ("message.max.bytes", "${b.config.storage.max_record_bytes}"),
+        ("num.partitions", "${b.config.default_partitions}"),
+    ]
+}
+
+priv fn build_config_entries(
+    defaults: Vec<(str, str)>,
+    overrides: Map<str, str>,
+    dynamic_source: i8,
+    filter: Option<Vec<str>>,
+) -> Vec<nomak.protocol.DescribeConfigsResourceResult> {
+    let merged_keys: Set<str> = Set.new()
+    let default_map: Map<str, str> = Map.new()
+    for i in 0..defaults.len() {
+        let (k, v) = defaults[i]
+        let _ = merged_keys.insert(k.clone())
+        default_map.insert(k.clone(), v.clone())
+    }
+    let ov_keys: [str] = overrides.keys_view()
+    for i in 0..ov_keys.len() {
+        let _ = merged_keys.insert(ov_keys[i].clone())
+    }
+
+    let sorted_keys: Vec<str> = []
+    let mk: [str] = merged_keys.items_view()
+    for i in 0..mk.len() {
+        let k: str = mk[i]
+        if filter is .Some(fk) {
+            if !fk.contains(k) {
+                continue
+            }
+        }
+        sorted_keys.push(k.clone())
+    }
+    sorted_keys.sort()
+
+    let out: Vec<nomak.protocol.DescribeConfigsResourceResult> = Vec.with_capacity<nomak.protocol.DescribeConfigsResourceResult>(sorted_keys.len())
+    for i in 0..sorted_keys.len() {
+        let k: str = sorted_keys[i]
+        match overrides.lookup(k) {
+            .Some(v) => {
+                out.push(nomak.protocol.DescribeConfigsResourceResult {
+                    name: k.clone(),
+                    value: .Some(v),
+                    read_only: false,
+                    is_default: false,
+                    config_source: dynamic_source,
+                    is_sensitive: false,
+                    synonyms: [],
+                    config_type: 2i8,
+                    documentation: .None,
+                })
+            }
+            .None => {
+                let def_v: Option<str> = default_map.lookup(k)
+                out.push(nomak.protocol.DescribeConfigsResourceResult {
+                    name: k.clone(),
+                    value: def_v,
+                    read_only: false,
+                    is_default: true,
+                    config_source: nomak.protocol.CONFIG_SOURCE_DEFAULT,
+                    is_sensitive: false,
+                    synonyms: [],
+                    config_type: 2i8,
+                    documentation: .None,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn broker_resource_matches(b: Broker, resource_name: str) -> bool {
+    resource_name.is_empty() || resource_name == "${b.config.broker_id}"
+}
+
+/// Handles `DescribeConfigsRequest` (v0–v4) for `TOPIC` (2) and `BROKER` (4) resources.
+pub fn Broker.handle_describe_configs(
+    b: Broker,
+    req: nomak.protocol.DescribeConfigsRequest,
+    _version: i16,
+) -> nomak.protocol.DescribeConfigsResponse {
+    let results: Vec<nomak.protocol.DescribeConfigsResult> = Vec.with_capacity<nomak.protocol.DescribeConfigsResult>(req.resources.len())
+    for i in 0..req.resources.len() {
+        let r: nomak.protocol.DescribeConfigsResource = req.resources[i]
+        if r.resource_type == nomak.protocol.CONFIG_RESOURCE_TOPIC {
+            match b.name_to_idx.lookup(r.resource_name) {
+                .None => {
+                    results.push(nomak.protocol.DescribeConfigsResult {
+                        error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                        error_message: .Some("unknown topic"),
+                        resource_type: r.resource_type,
+                        resource_name: r.resource_name.clone(),
+                        configs: [],
+                    })
+                }
+                .Some(t_idx) => {
+                    let cfgs: Vec<nomak.protocol.DescribeConfigsResourceResult> = build_config_entries(
+                        default_topic_configs(b),
+                        b.topics[t_idx].configs,
+                        nomak.protocol.CONFIG_SOURCE_DYNAMIC_TOPIC,
+                        r.configuration_keys,
+                    )
+                    results.push(nomak.protocol.DescribeConfigsResult {
+                        error_code: nomak.protocol.ErrorCode.None.code(),
+                        error_message: .None,
+                        resource_type: r.resource_type,
+                        resource_name: r.resource_name.clone(),
+                        configs: cfgs,
+                    })
+                }
+            }
+        } else if r.resource_type == nomak.protocol.CONFIG_RESOURCE_BROKER {
+            if !broker_resource_matches(b, r.resource_name) {
+                results.push(nomak.protocol.DescribeConfigsResult {
+                    error_code: nomak.protocol.ErrorCode.BrokerNotAvailable.code(),
+                    error_message: .Some("unknown broker id"),
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                    configs: [],
+                })
+            } else {
+                let cfgs: Vec<nomak.protocol.DescribeConfigsResourceResult> = build_config_entries(
+                    default_broker_configs(b),
+                    b.broker_configs,
+                    nomak.protocol.CONFIG_SOURCE_DYNAMIC_BROKER,
+                    r.configuration_keys,
+                )
+                results.push(nomak.protocol.DescribeConfigsResult {
+                    error_code: nomak.protocol.ErrorCode.None.code(),
+                    error_message: .None,
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                    configs: cfgs,
+                })
+            }
+        } else {
+            results.push(nomak.protocol.DescribeConfigsResult {
+                error_code: nomak.protocol.ErrorCode.InvalidRequest.code(),
+                error_message: .Some("unsupported config resource type"),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name.clone(),
+                configs: [],
+            })
+        }
+    }
+    nomak.protocol.DescribeConfigsResponse { throttle_time_ms: 0, results }
+}
+
+/// Handles `AlterConfigsRequest` (v0–v2), replacing dynamic config overrides for `TOPIC` / `BROKER`.
+pub fn Broker.handle_alter_configs(
+    mut b: Broker,
+    req: nomak.protocol.AlterConfigsRequest,
+    _version: i16,
+) -> nomak.protocol.AlterConfigsResponse needs { std.sys.Fs } {
+    let responses: Vec<nomak.protocol.AlterConfigsResourceResponse> = Vec.with_capacity<nomak.protocol.AlterConfigsResourceResponse>(req.resources.len())
+    let dirty: bool = false
+
+    for i in 0..req.resources.len() {
+        let r: nomak.protocol.AlterConfigsResource = req.resources[i]
+        let bad_cfg: bool = for j in 0..r.configs.len() {
+            if r.configs[j].name.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        if bad_cfg {
+            responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                error_code: nomak.protocol.ErrorCode.InvalidConfig.code(),
+                error_message: .Some("config name must not be empty"),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name.clone(),
+            })
+            continue
+        }
+
+        if r.resource_type == nomak.protocol.CONFIG_RESOURCE_TOPIC {
+            let .Some(t_idx) = b.name_to_idx.lookup(r.resource_name) else {
+                responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    error_message: .Some("unknown topic"),
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                })
+                continue
+            }
+            if !req.validate_only {
+                let next_map: Map<str, str> = Map.new()
+                for j in 0..r.configs.len() {
+                    if r.configs[j].value is .Some(v) {
+                        next_map.insert(r.configs[j].name.clone(), v.clone())
+                    }
+                }
+                b.topics[t_idx].configs = next_map
+                dirty = true
+            }
+            responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                error_code: nomak.protocol.ErrorCode.None.code(),
+                error_message: .None,
+                resource_type: r.resource_type,
+                resource_name: r.resource_name.clone(),
+            })
+        } else if r.resource_type == nomak.protocol.CONFIG_RESOURCE_BROKER {
+            if !broker_resource_matches(b, r.resource_name) {
+                responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                    error_code: nomak.protocol.ErrorCode.BrokerNotAvailable.code(),
+                    error_message: .Some("unknown broker id"),
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                })
+                continue
+            }
+            if !req.validate_only {
+                let next_map: Map<str, str> = Map.new()
+                for j in 0..r.configs.len() {
+                    if r.configs[j].value is .Some(v) {
+                        next_map.insert(r.configs[j].name.clone(), v.clone())
+                    }
+                }
+                b.broker_configs = next_map
+                dirty = true
+            }
+            responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                error_code: nomak.protocol.ErrorCode.None.code(),
+                error_message: .None,
+                resource_type: r.resource_type,
+                resource_name: r.resource_name.clone(),
+            })
+        } else {
+            responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                error_code: nomak.protocol.ErrorCode.InvalidRequest.code(),
+                error_message: .Some("unsupported config resource type"),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name.clone(),
+            })
+        }
+    }
+
+    if dirty {
+        b.persist_metadata_quiet()
+    }
+    nomak.protocol.AlterConfigsResponse { throttle_time_ms: 0, responses }
+}
+
+priv fn apply_incremental_ops(
+    base: Map<str, str>,
+    ops: Vec<nomak.protocol.IncrementalAlterableConfig>,
+) -> Result<Map<str, str>, str> {
+    let next: Map<str, str> = base.clone()
+    for i in 0..ops.len() {
+        let op: nomak.protocol.IncrementalAlterableConfig = ops[i]
+        if op.name.is_empty() {
+            return .Err("config name must not be empty")
+        }
+        if op.config_operation == nomak.protocol.ALTER_CONFIG_OP_SET {
+            match op.value {
+                .Some(v) => next.insert(op.name.clone(), v.clone())
+                .None => { let _ = next.remove(op.name) }
+            }
+        } else if op.config_operation == nomak.protocol.ALTER_CONFIG_OP_DELETE {
+            let _ = next.remove(op.name)
+        } else if op.config_operation == nomak.protocol.ALTER_CONFIG_OP_APPEND {
+            let add_val: str = op.value ?? ""
+            if !add_val.is_empty() {
+                match next.lookup(op.name) {
+                    .Some(existing) if !existing.is_empty() => {
+                        let items: Vec<str> = existing.split(",")
+                        if !items.contains(add_val) {
+                            let combined: str = "${existing},${add_val}"
+                            next.insert(op.name.clone(), combined)
+                        }
+                    }
+                    _ => next.insert(op.name.clone(), add_val.clone())
+                }
+            }
+        } else if op.config_operation == nomak.protocol.ALTER_CONFIG_OP_SUBTRACT {
+            let sub_val: str = op.value ?? ""
+            if next.lookup(op.name) is .Some(existing) {
+                let items: Vec<str> = existing.split(",")
+                let kept: Vec<str> = []
+                for j in 0..items.len() {
+                    if items[j] != sub_val {
+                        kept.push(items[j].clone())
+                    }
+                }
+                if kept.is_empty() {
+                    let _ = next.remove(op.name)
+                } else {
+                    next.insert(op.name.clone(), std.text.join(kept, ","))
+                }
+            }
+        } else {
+            return .Err("unsupported incremental config operation")
+        }
+    }
+    .Ok(next)
+}
+
+/// Handles `IncrementalAlterConfigsRequest` (v0–v1) supporting `SET`, `DELETE`, `APPEND`, and `SUBTRACT`.
+pub fn Broker.handle_incremental_alter_configs(
+    mut b: Broker,
+    req: nomak.protocol.IncrementalAlterConfigsRequest,
+    _version: i16,
+) -> nomak.protocol.IncrementalAlterConfigsResponse needs { std.sys.Fs } {
+    let responses: Vec<nomak.protocol.AlterConfigsResourceResponse> = Vec.with_capacity<nomak.protocol.AlterConfigsResourceResponse>(req.resources.len())
+    let dirty: bool = false
+
+    for i in 0..req.resources.len() {
+        let r: nomak.protocol.IncrementalAlterConfigsResource = req.resources[i]
+        if r.resource_type == nomak.protocol.CONFIG_RESOURCE_TOPIC {
+            let .Some(t_idx) = b.name_to_idx.lookup(r.resource_name) else {
+                responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    error_message: .Some("unknown topic"),
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                })
+                continue
+            }
+            match apply_incremental_ops(b.topics[t_idx].configs, r.configs) {
+                .Err(msg) => {
+                    responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                        error_code: nomak.protocol.ErrorCode.InvalidConfig.code(),
+                        error_message: .Some(msg),
+                        resource_type: r.resource_type,
+                        resource_name: r.resource_name.clone(),
+                    })
+                }
+                .Ok(updated) => {
+                    if !req.validate_only {
+                        b.topics[t_idx].configs = updated
+                        dirty = true
+                    }
+                    responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                        error_code: nomak.protocol.ErrorCode.None.code(),
+                        error_message: .None,
+                        resource_type: r.resource_type,
+                        resource_name: r.resource_name.clone(),
+                    })
+                }
+            }
+        } else if r.resource_type == nomak.protocol.CONFIG_RESOURCE_BROKER {
+            if !broker_resource_matches(b, r.resource_name) {
+                responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                    error_code: nomak.protocol.ErrorCode.BrokerNotAvailable.code(),
+                    error_message: .Some("unknown broker id"),
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                })
+                continue
+            }
+            match apply_incremental_ops(b.broker_configs, r.configs) {
+                .Err(msg) => {
+                    responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                        error_code: nomak.protocol.ErrorCode.InvalidConfig.code(),
+                        error_message: .Some(msg),
+                        resource_type: r.resource_type,
+                        resource_name: r.resource_name.clone(),
+                    })
+                }
+                .Ok(updated) => {
+                    if !req.validate_only {
+                        b.broker_configs = updated
+                        dirty = true
+                    }
+                    responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                        error_code: nomak.protocol.ErrorCode.None.code(),
+                        error_message: .None,
+                        resource_type: r.resource_type,
+                        resource_name: r.resource_name.clone(),
+                    })
+                }
+            }
+        } else {
+            responses.push(nomak.protocol.AlterConfigsResourceResponse {
+                error_code: nomak.protocol.ErrorCode.InvalidRequest.code(),
+                error_message: .Some("unsupported config resource type"),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name.clone(),
+            })
+        }
+    }
+
+    if dirty {
+        b.persist_metadata_quiet()
+    }
+    nomak.protocol.IncrementalAlterConfigsResponse { throttle_time_ms: 0, responses }
+}
+
+/// Handles `InitProducerIdRequest` (v0–v4), allocating persisted monotonic producer IDs and
+/// epochs so idempotent producers (`kafka-producer-perf-test.sh`, `kafka-clients`, `franz-go`,
+/// `librdkafka`) work out of the box.
+pub fn Broker.handle_init_producer_id(
+    mut b: Broker,
+    req: nomak.protocol.InitProducerIdRequest,
+    version: i16,
+) -> nomak.protocol.InitProducerIdResponse needs { std.sys.Fs } {
+    if req.transactional_id is .Some(txn_id) {
+        if txn_id.is_empty() {
+            return nomak.protocol.InitProducerIdResponse {
+                error_code: nomak.protocol.ErrorCode.InvalidRequest.code(),
+                producer_id: nomak.protocol.NO_PRODUCER_ID,
+                producer_epoch: nomak.protocol.NO_PRODUCER_EPOCH,
+            }
+        }
+        if req.transaction_timeout_ms <= 0 {
+            return nomak.protocol.InitProducerIdResponse {
+                error_code: nomak.protocol.ErrorCode.InvalidTxnTimeout.code(),
+                producer_id: nomak.protocol.NO_PRODUCER_ID,
+                producer_epoch: nomak.protocol.NO_PRODUCER_EPOCH,
+            }
+        }
+        let (pid, epoch) = match b.transactional_producers.lookup(txn_id) {
+            .Some((existing_pid, existing_epoch)) => {
+                if existing_epoch < 32767i16 {
+                    (existing_pid, existing_epoch + 1i16)
+                } else {
+                    let fresh: i64 = b.next_producer_id
+                    b.next_producer_id += 1
+                    (fresh, 0i16)
+                }
+            }
+            .None => {
+                let fresh: i64 = b.next_producer_id
+                b.next_producer_id += 1
+                (fresh, 0i16)
+            }
+        }
+        b.transactional_producers.insert(txn_id.clone(), (pid, epoch))
+        b.persist_metadata_quiet()
+        return nomak.protocol.InitProducerIdResponse {
+            throttle_time_ms: 0,
+            error_code: nomak.protocol.ErrorCode.None.code(),
+            producer_id: pid,
+            producer_epoch: epoch,
+        }
+    }
+
+    // Idempotent (non-transactional) producer: KIP-360 epoch bump on v3+ if existing PID supplied.
+    if version >= 3 && req.producer_id >= 0 && req.producer_epoch >= 0 {
+        if req.producer_epoch < 32767i16 {
+            return nomak.protocol.InitProducerIdResponse {
+                throttle_time_ms: 0,
+                error_code: nomak.protocol.ErrorCode.None.code(),
+                producer_id: req.producer_id,
+                producer_epoch: req.producer_epoch + 1i16,
+            }
+        }
+    }
+
+    let pid: i64 = b.next_producer_id
+    b.next_producer_id += 1
+    b.persist_metadata_quiet()
+    nomak.protocol.InitProducerIdResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        producer_id: pid,
+        producer_epoch: 0i16,
+    }
+}
+
+/// Handles `DescribeClusterRequest` (v0–v1) in single-broker mode.
+pub fn Broker.handle_describe_cluster(
+    b: Broker,
+    req: nomak.protocol.DescribeClusterRequest,
+    version: i16,
+) -> nomak.protocol.DescribeClusterResponse {
+    if version >= 1 && req.endpoint_type != nomak.protocol.ENDPOINT_TYPE_BROKER && req.endpoint_type != nomak.protocol.ENDPOINT_TYPE_CONTROLLER {
+        return nomak.protocol.DescribeClusterResponse {
+            throttle_time_ms: 0,
+            error_code: nomak.protocol.ErrorCode.UnsupportedEndpointType.code(),
+            error_message: .Some("unsupported endpoint type"),
+            endpoint_type: req.endpoint_type,
+            cluster_id: b.config.cluster_id.clone(),
+            controller_id: b.config.broker_id,
+            brokers: [],
+            cluster_authorized_operations: -2147483648,
+        }
+    }
+    nomak.protocol.DescribeClusterResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        error_message: .None,
+        endpoint_type: if version >= 1 { req.endpoint_type } else { nomak.protocol.ENDPOINT_TYPE_BROKER },
+        cluster_id: b.config.cluster_id.clone(),
+        controller_id: b.config.broker_id,
+        brokers: [
+            nomak.protocol.DescribeClusterBroker {
+                broker_id: b.config.broker_id,
+                host: b.config.advertised_host.clone(),
+                port: b.config.effective_advertised_port(),
+                rack: .None,
+            },
+        ],
+        cluster_authorized_operations: -2147483648,
+    }
+}
+
+/// Handles `DescribeClusterRequest` (v0–v1) in multi-broker Raft cluster mode.
+pub fn Broker.handle_describe_cluster_clustered(
+    b: Broker,
+    req: nomak.protocol.DescribeClusterRequest,
+    version: i16,
+    cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
+    leader_id: Option<i32>,
+) -> nomak.protocol.DescribeClusterResponse {
+    let brokers: Vec<nomak.protocol.DescribeClusterBroker> = Vec.with_capacity<nomak.protocol.DescribeClusterBroker>(cluster_brokers.len())
+    for i in 0..cluster_brokers.len() {
+        brokers.push(nomak.protocol.DescribeClusterBroker {
+            broker_id: cluster_brokers[i].node_id,
+            host: cluster_brokers[i].host.clone(),
+            port: cluster_brokers[i].port,
+            rack: cluster_brokers[i].rack.clone(),
+        })
+    }
+    nomak.protocol.DescribeClusterResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        error_message: .None,
+        endpoint_type: if version >= 1 { req.endpoint_type } else { nomak.protocol.ENDPOINT_TYPE_BROKER },
+        cluster_id: b.config.cluster_id.clone(),
+        controller_id: leader_id ?? -1,
+        brokers,
+        cluster_authorized_operations: -2147483648,
+    }
+}
+
+/// Handles `FindCoordinatorRequest` (v0–v4) in single-broker mode.
+pub fn Broker.handle_find_coordinator(
+    b: Broker,
+    req: nomak.protocol.FindCoordinatorRequest,
+    version: i16,
+) -> nomak.protocol.FindCoordinatorResponse {
+    let node_id: i32 = b.config.broker_id
+    let host: str = b.config.advertised_host.clone()
+    let port: i32 = b.config.effective_advertised_port()
+    if version >= 4 {
+        let coords: Vec<nomak.protocol.Coordinator> = Vec.with_capacity<nomak.protocol.Coordinator>(req.coordinator_keys.len())
+        for i in 0..req.coordinator_keys.len() {
+            let k: str = req.coordinator_keys[i]
+            if k.is_empty() {
+                coords.push(nomak.protocol.Coordinator {
+                    key: k.clone(),
+                    node_id: -1,
+                    host: "",
+                    port: -1,
+                    error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+                    error_message: .Some("coordinator key must not be empty"),
+                })
+            } else {
+                coords.push(nomak.protocol.Coordinator {
+                    key: k.clone(),
+                    node_id,
+                    host: host.clone(),
+                    port,
+                    error_code: nomak.protocol.ErrorCode.None.code(),
+                    error_message: .None,
+                })
+            }
+        }
+        return nomak.protocol.FindCoordinatorResponse {
+            throttle_time_ms: 0,
+            coordinators: coords,
+        }
+    }
+    if req.key.is_empty() {
+        return nomak.protocol.FindCoordinatorResponse {
+            throttle_time_ms: 0,
+            error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+            error_message: .Some("coordinator key must not be empty"),
+            node_id: -1,
+            host: "",
+            port: -1,
+        }
+    }
+    nomak.protocol.FindCoordinatorResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        error_message: .None,
+        node_id,
+        host,
+        port,
+    }
+}
+
+/// Handles `FindCoordinatorRequest` (v0–v4) in multi-broker Raft cluster mode, directing clients
+/// to the active Raft leader or returning `COORDINATOR_NOT_AVAILABLE` when election is in progress.
+pub fn Broker.handle_find_coordinator_clustered(
+    _b: Broker,
+    req: nomak.protocol.FindCoordinatorRequest,
+    version: i16,
+    cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
+    leader_id: Option<i32>,
+) -> nomak.protocol.FindCoordinatorResponse {
+    let found_leader: Option<nomak.protocol.MetadataBroker> = match leader_id {
+        .None => .None
+        .Some(lid) => {
+            let hit: Option<nomak.protocol.MetadataBroker> = .None
+            for i in 0..cluster_brokers.len() {
+                if cluster_brokers[i].node_id == lid {
+                    hit = .Some(cluster_brokers[i].clone())
+                    break
+                }
+            }
+            hit
+        }
+    }
+
+    if version >= 4 {
+        let coords: Vec<nomak.protocol.Coordinator> = Vec.with_capacity<nomak.protocol.Coordinator>(req.coordinator_keys.len())
+        for i in 0..req.coordinator_keys.len() {
+            let k: str = req.coordinator_keys[i]
+            match found_leader {
+                .Some(mb) => coords.push(nomak.protocol.Coordinator {
+                    key: k.clone(),
+                    node_id: mb.node_id,
+                    host: mb.host.clone(),
+                    port: mb.port,
+                    error_code: nomak.protocol.ErrorCode.None.code(),
+                    error_message: .None,
+                })
+                .None => coords.push(nomak.protocol.Coordinator {
+                    key: k.clone(),
+                    node_id: -1,
+                    host: "",
+                    port: -1,
+                    error_code: nomak.protocol.ErrorCode.CoordinatorNotAvailable.code(),
+                    error_message: .Some("coordinator not available"),
+                })
+            }
+        }
+        return nomak.protocol.FindCoordinatorResponse { throttle_time_ms: 0, coordinators: coords }
+    }
+
+    match found_leader {
+        .Some(mb) => nomak.protocol.FindCoordinatorResponse {
+            throttle_time_ms: 0,
+            error_code: nomak.protocol.ErrorCode.None.code(),
+            error_message: .None,
+            node_id: mb.node_id,
+            host: mb.host,
+            port: mb.port,
+        }
+        .None => nomak.protocol.FindCoordinatorResponse {
+            throttle_time_ms: 0,
+            error_code: nomak.protocol.ErrorCode.CoordinatorNotAvailable.code(),
+            error_message: .Some("coordinator not available"),
+            node_id: -1,
+            host: "",
+            port: -1,
+        }
+    }
+}
+
+/// Handles `JoinGroupRequest` (v0–v9) and persists monotonic group generation updates.
+pub fn Broker.handle_join_group(
+    mut b: Broker,
+    req: nomak.protocol.JoinGroupRequest,
+    client_id: str,
+    client_host: str,
+    version: i16,
+    now_ms: i64,
+) -> nomak.protocol.JoinGroupResponse needs { std.sys.Fs } {
+    let (resp, changed) = b.group_coordinator.handle_join_group(req, client_id, client_host, version, now_ms)
+    if changed {
+        b.persist_metadata_quiet()
+    }
+    resp
+}
+
+/// Handles `SyncGroupRequest` (v0–v5).
+pub fn Broker.handle_sync_group(
+    mut b: Broker,
+    req: nomak.protocol.SyncGroupRequest,
+    now_ms: i64,
+) -> nomak.protocol.SyncGroupResponse {
+    b.group_coordinator.handle_sync_group(req, now_ms)
+}
+
+/// Handles `HeartbeatRequest` (v0–v4).
+pub fn Broker.handle_heartbeat(
+    mut b: Broker,
+    req: nomak.protocol.HeartbeatRequest,
+    now_ms: i64,
+) -> nomak.protocol.HeartbeatResponse {
+    b.group_coordinator.handle_heartbeat(req, now_ms)
+}
+
+/// Handles `LeaveGroupRequest` (v0–v5).
+pub fn Broker.handle_leave_group(
+    mut b: Broker,
+    req: nomak.protocol.LeaveGroupRequest,
+    version: i16,
+) -> nomak.protocol.LeaveGroupResponse {
+    b.group_coordinator.handle_leave_group(req, version)
+}
+
+/// Handles `OffsetCommitRequest` (v2–v9) and durably persists committed offsets across restarts.
+pub fn Broker.handle_offset_commit(
+    mut b: Broker,
+    req: nomak.protocol.OffsetCommitRequest,
+    version: i16,
+) -> nomak.protocol.OffsetCommitResponse needs { std.sys.Fs } {
+    let (resp, changed) = b.group_coordinator.handle_offset_commit(req, version)
+    if changed {
+        b.persist_metadata_quiet()
+    }
+    resp
+}
+
+/// Handles `OffsetFetchRequest` (v1–v9).
+pub fn Broker.handle_offset_fetch(
+    b: Broker,
+    req: nomak.protocol.OffsetFetchRequest,
+    version: i16,
+) -> nomak.protocol.OffsetFetchResponse {
+    b.group_coordinator.handle_offset_fetch(req, version)
+}
+
+/// Handles `DescribeGroupsRequest` (v0–v5).
+pub fn Broker.handle_describe_groups(
+    b: Broker,
+    req: nomak.protocol.DescribeGroupsRequest,
+    version: i16,
+) -> nomak.protocol.DescribeGroupsResponse {
+    b.group_coordinator.handle_describe_groups(req, version)
+}
+
+/// Handles `ListGroupsRequest` (v0–v5).
+pub fn Broker.handle_list_groups(
+    b: Broker,
+    req: nomak.protocol.ListGroupsRequest,
+    version: i16,
+) -> nomak.protocol.ListGroupsResponse {
+    b.group_coordinator.handle_list_groups(req, version)
+}
+
+/// Handles `DeleteGroupsRequest` (v0–v2) and persists deleted group/offset removal.
+pub fn Broker.handle_delete_groups(
+    mut b: Broker,
+    req: nomak.protocol.DeleteGroupsRequest,
+    version: i16,
+) -> nomak.protocol.DeleteGroupsResponse needs { std.sys.Fs } {
+    let (resp, changed) = b.group_coordinator.handle_delete_groups(req, version)
+    if changed {
+        b.persist_metadata_quiet()
+    }
+    resp
+}
+
+/// Dispatches a decoded Kafka request against this [[Broker]] at timestamp `now_ms`.
+pub fn Broker.dispatch_request_at(
     mut b: Broker,
     req: nomak.protocol.DecodedRequest,
+    now_ms: i64,
 ) -> DispatchOutcome needs { std.sys.Fs } {
     let cid: i32 = req.header.correlation_id
     let ver: i16 = req.header.request_api_version
+    let client_id: str = req.header.client_id ?? ""
     match req.body {
         .ApiVersions(r) => DispatchOutcome.Reply {
             correlation_id: cid,
@@ -1100,6 +2261,91 @@ pub fn Broker.dispatch_request(
             correlation_id: cid,
             api_version: ver,
             body: nomak.protocol.ResponseBody.CreateTopics(b.handle_create_topics(r, ver)),
+        }
+        .DeleteTopics(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.DeleteTopics(b.handle_delete_topics(r, ver)),
+        }
+        .CreatePartitions(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.CreatePartitions(b.handle_create_partitions(r, ver)),
+        }
+        .DescribeConfigs(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.DescribeConfigs(b.handle_describe_configs(r, ver)),
+        }
+        .AlterConfigs(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.AlterConfigs(b.handle_alter_configs(r, ver)),
+        }
+        .IncrementalAlterConfigs(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.IncrementalAlterConfigs(b.handle_incremental_alter_configs(r, ver)),
+        }
+        .InitProducerId(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.InitProducerId(b.handle_init_producer_id(r, ver)),
+        }
+        .DescribeCluster(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.DescribeCluster(b.handle_describe_cluster(r, ver)),
+        }
+        .FindCoordinator(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.FindCoordinator(b.handle_find_coordinator(r, ver)),
+        }
+        .JoinGroup(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.JoinGroup(b.handle_join_group(r, client_id, "127.0.0.1", ver, now_ms)),
+        }
+        .SyncGroup(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.SyncGroup(b.handle_sync_group(r, now_ms)),
+        }
+        .Heartbeat(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.Heartbeat(b.handle_heartbeat(r, now_ms)),
+        }
+        .LeaveGroup(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.LeaveGroup(b.handle_leave_group(r, ver)),
+        }
+        .OffsetCommit(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.OffsetCommit(b.handle_offset_commit(r, ver)),
+        }
+        .OffsetFetch(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.OffsetFetch(b.handle_offset_fetch(r, ver)),
+        }
+        .DescribeGroups(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.DescribeGroups(b.handle_describe_groups(r, ver)),
+        }
+        .ListGroups(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.ListGroups(b.handle_list_groups(r, ver)),
+        }
+        .DeleteGroups(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.DeleteGroups(b.handle_delete_groups(r, ver)),
         }
         .Produce(r) => {
             let acks: i16 = r.acks
@@ -1127,11 +2373,20 @@ pub fn Broker.dispatch_request(
     }
 }
 
-/// Decodes one Kafka request payload, dispatches it (including KIP-511 `ApiVersions` v0 fallback
-/// on unsupported `ApiVersions` versions), and encodes the size-prefixed response frame.
-pub fn Broker.process_frame_payload(
+/// Dispatches a decoded Kafka request to the matching API handler (using logical timestamp `0`).
+pub fn Broker.dispatch_request(
+    mut b: Broker,
+    req: nomak.protocol.DecodedRequest,
+) -> DispatchOutcome needs { std.sys.Fs } {
+    b.dispatch_request_at(req, 0)
+}
+
+/// Decodes one Kafka request payload, dispatches it at timestamp `now_ms` (including KIP-511
+/// `ApiVersions` v0 fallback on unsupported `ApiVersions` versions), and encodes the response frame.
+pub fn Broker.process_frame_payload_at(
     mut b: Broker,
     payload: [u8],
+    now_ms: i64,
 ) -> FrameOutcome needs { std.sys.Fs } {
     let decoded_res: Result<nomak.protocol.DecodedRequest, nomak.protocol.Error> = try {
         .Ok(nomak.protocol.decode_request_payload(payload)?)
@@ -1141,7 +2396,7 @@ pub fn Broker.process_frame_payload(
 
     match decoded_res {
         .Ok(req) => {
-            match b.dispatch_request(req) {
+            match b.dispatch_request_at(req, now_ms) {
                 .NoReply => FrameOutcome.NoReply
                 .Reply { correlation_id, api_version, body } => {
                     let enc_res: Result<Vec<u8>, nomak.protocol.Error> = try {
@@ -1191,6 +2446,15 @@ pub fn Broker.process_frame_payload(
             FrameOutcome.ProtocolError { error: err }
         }
     }
+}
+
+/// Decodes one Kafka request payload, dispatches it (using logical timestamp `0`), and encodes
+/// the size-prefixed response frame.
+pub fn Broker.process_frame_payload(
+    mut b: Broker,
+    payload: [u8],
+) -> FrameOutcome needs { std.sys.Fs } {
+    b.process_frame_payload_at(payload, 0)
 }
 
 /// Consumes the broker and closes every open topic-partition `CommitLog`.

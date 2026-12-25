@@ -319,6 +319,7 @@ priv fn drain_conn_frames(
     mut conn: Conn,
     mut broker: Broker,
     max_frame_size: u64,
+    now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs } {
     while !conn.closed && !conn.rx.is_empty() {
@@ -330,8 +331,9 @@ priv fn drain_conn_frames(
         match status_res {
             .Ok(.Incomplete { .. }) => break
             .Ok(.Complete { payload_start, payload_end, next_pos }) => {
-                let outcome: FrameOutcome = broker.process_frame_payload(
+                let outcome: FrameOutcome = broker.process_frame_payload_at(
                     conn.rx.view_range(payload_start, payload_end),
+                    now_ms,
                 )
                 conn.rx.consume(next_pos)
                 match outcome {
@@ -386,6 +388,7 @@ priv fn service_conn_event(
     mut broker: Broker,
     mut poller: std.sys.Poller,
     max_frame_size: u64,
+    now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if ev.error {
@@ -406,7 +409,7 @@ priv fn service_conn_event(
                     break
                 }
                 .Ok(_) => {
-                    drain_conn_frames(mut conn, mut broker, max_frame_size, total_requests)
+                    drain_conn_frames(mut conn, mut broker, max_frame_size, now_ms, total_requests)
                     if conn.closed {
                         break
                     }
@@ -481,7 +484,7 @@ priv fn sweep_closed_conns(
 ///
 /// Deterministically closes all client connections, the listener socket, the poller, and every
 /// partition `CommitLog` before returning.
-pub fn Server.run(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn Server.run(move s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
     Server.run_until(move s, .None) { false }?
 }
 
@@ -492,7 +495,7 @@ pub fn Server.run_until(
     move s: Server,
     wake_fd: Option<std.os.BorrowedFd>,
     should_stop: || -> bool from { should_stop },
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
     let Server { broker, listener, poller, stopped, active_conns, total_requests, .. } = move s
     let max_frame_size: u64 = broker.config().max_frame_size
     let conns: Vec<Conn> = Vec.new_linear<Conn>()
@@ -531,6 +534,9 @@ pub fn Server.run_until(
             }
         }
 
+        let now_ms: i64 = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        let _ = broker.expire_group_members(now_ms)
+
         let any_closed: bool = false
         for i in 0..events.len() {
             let ev: std.sys.PollEvent = events[i]
@@ -547,6 +553,7 @@ pub fn Server.run_until(
                     mut broker,
                     mut poller,
                     max_frame_size,
+                    now_ms,
                     total_requests,
                 )
                 if conns[idx].closed {

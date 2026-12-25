@@ -21,7 +21,13 @@ pub enum ApiKey {
     CreateTopics
     DeleteTopics
     InitProducerId
+    DescribeConfigs
+    AlterConfigs
     SaslAuthenticate
+    CreatePartitions
+    DeleteGroups
+    IncrementalAlterConfigs
+    DescribeCluster
     Unknown { code: i16 }
 }
 
@@ -46,7 +52,13 @@ pub fn ApiKey.from_i16(code: i16) -> ApiKey {
         19 => ApiKey.CreateTopics
         20 => ApiKey.DeleteTopics
         22 => ApiKey.InitProducerId
+        32 => ApiKey.DescribeConfigs
+        33 => ApiKey.AlterConfigs
         36 => ApiKey.SaslAuthenticate
+        37 => ApiKey.CreatePartitions
+        42 => ApiKey.DeleteGroups
+        44 => ApiKey.IncrementalAlterConfigs
+        60 => ApiKey.DescribeCluster
         _ => ApiKey.Unknown { code }
     }
 }
@@ -72,7 +84,13 @@ pub fn ApiKey.code(k: ApiKey) -> i16 {
         .CreateTopics => 19
         .DeleteTopics => 20
         .InitProducerId => 22
+        .DescribeConfigs => 32
+        .AlterConfigs => 33
         .SaslAuthenticate => 36
+        .CreatePartitions => 37
+        .DeleteGroups => 42
+        .IncrementalAlterConfigs => 44
+        .DescribeCluster => 60
         .Unknown { code } => code
     }
 }
@@ -85,8 +103,25 @@ pub fn is_flexible(api_key: ApiKey, api_version: i16) -> bool {
         .Fetch => api_version >= 12
         .ListOffsets => api_version >= 6
         .Metadata => api_version >= 9
+        .OffsetCommit => api_version >= 8
+        .OffsetFetch => api_version >= 6
+        .FindCoordinator => api_version >= 3
+        .JoinGroup => api_version >= 6
+        .Heartbeat => api_version >= 4
+        .LeaveGroup => api_version >= 4
+        .SyncGroup => api_version >= 4
+        .DescribeGroups => api_version >= 5
+        .ListGroups => api_version >= 3
         .ApiVersions => api_version >= 3
         .CreateTopics => api_version >= 5
+        .DeleteTopics => api_version >= 4
+        .InitProducerId => api_version >= 2
+        .DescribeConfigs => api_version >= 4
+        .AlterConfigs => api_version >= 2
+        .CreatePartitions => api_version >= 2
+        .DeleteGroups => api_version >= 2
+        .IncrementalAlterConfigs => api_version >= 1
+        .DescribeCluster => api_version >= 0
         _ => false
     }
 }
@@ -114,8 +149,25 @@ pub fn supported_version_range(api_key: ApiKey) -> Option<(i16, i16)> {
         .Fetch => .Some((4, 13))
         .ListOffsets => .Some((1, 7))
         .Metadata => .Some((0, 12))
+        .OffsetCommit => .Some((2, 9))
+        .OffsetFetch => .Some((1, 9))
+        .FindCoordinator => .Some((0, 4))
+        .JoinGroup => .Some((0, 9))
+        .Heartbeat => .Some((0, 4))
+        .LeaveGroup => .Some((0, 5))
+        .SyncGroup => .Some((0, 5))
+        .DescribeGroups => .Some((0, 5))
+        .ListGroups => .Some((0, 5))
         .ApiVersions => .Some((0, 3))
         .CreateTopics => .Some((2, 7))
+        .DeleteTopics => .Some((1, 6))
+        .InitProducerId => .Some((0, 4))
+        .DescribeConfigs => .Some((0, 4))
+        .AlterConfigs => .Some((0, 2))
+        .CreatePartitions => .Some((0, 3))
+        .DeleteGroups => .Some((0, 2))
+        .IncrementalAlterConfigs => .Some((0, 1))
+        .DescribeCluster => .Some((0, 1))
         _ => .None
     }
 }
@@ -173,18 +225,25 @@ pub enum ErrorCode {
     DuplicateSequenceNumber
     InvalidProducerEpoch
     InvalidTxnState
+    InvalidTxnTimeout
     KafkaStorageError
     SaslAuthenticationFailed
     UnknownProducerId
+    NonEmptyGroup
+    GroupIdNotFound
     FetchSessionIdNotFound
     InvalidFetchSessionEpoch
     FencedLeaderEpoch
     UnknownLeaderEpoch
     UnsupportedCompressionType
     OffsetNotAvailable
+    MemberIdRequired
+    GroupMaxSizeReached
+    FencedInstanceId
     InvalidRecord
     ThrottlingQuotaExceeded
     UnknownTopicId
+    UnsupportedEndpointType
     Unknown { code: i16 }
 }
 
@@ -241,18 +300,25 @@ pub fn ErrorCode.from_i16(code: i16) -> ErrorCode {
         46 => ErrorCode.DuplicateSequenceNumber
         47 => ErrorCode.InvalidProducerEpoch
         48 => ErrorCode.InvalidTxnState
+        50 => ErrorCode.InvalidTxnTimeout
         56 => ErrorCode.KafkaStorageError
         58 => ErrorCode.SaslAuthenticationFailed
         59 => ErrorCode.UnknownProducerId
+        68 => ErrorCode.NonEmptyGroup
+        69 => ErrorCode.GroupIdNotFound
         70 => ErrorCode.FetchSessionIdNotFound
         71 => ErrorCode.InvalidFetchSessionEpoch
         74 => ErrorCode.FencedLeaderEpoch
         75 => ErrorCode.UnknownLeaderEpoch
         76 => ErrorCode.UnsupportedCompressionType
         78 => ErrorCode.OffsetNotAvailable
+        79 => ErrorCode.MemberIdRequired
+        81 => ErrorCode.GroupMaxSizeReached
+        82 => ErrorCode.FencedInstanceId
         87 => ErrorCode.InvalidRecord
         89 => ErrorCode.ThrottlingQuotaExceeded
         100 => ErrorCode.UnknownTopicId
+        118 => ErrorCode.UnsupportedEndpointType
         _ => ErrorCode.Unknown { code }
     }
 }
@@ -310,18 +376,25 @@ pub fn ErrorCode.code(e: ErrorCode) -> i16 {
         .DuplicateSequenceNumber => 46
         .InvalidProducerEpoch => 47
         .InvalidTxnState => 48
+        .InvalidTxnTimeout => 50
         .KafkaStorageError => 56
         .SaslAuthenticationFailed => 58
         .UnknownProducerId => 59
+        .NonEmptyGroup => 68
+        .GroupIdNotFound => 69
         .FetchSessionIdNotFound => 70
         .InvalidFetchSessionEpoch => 71
         .FencedLeaderEpoch => 74
         .UnknownLeaderEpoch => 75
         .UnsupportedCompressionType => 76
         .OffsetNotAvailable => 78
+        .MemberIdRequired => 79
+        .GroupMaxSizeReached => 81
+        .FencedInstanceId => 82
         .InvalidRecord => 87
         .ThrottlingQuotaExceeded => 89
         .UnknownTopicId => 100
+        .UnsupportedEndpointType => 118
         .Unknown { code } => code
     }
 }

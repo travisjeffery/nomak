@@ -252,6 +252,11 @@ pub fn Writer.write_compact_nullable_bytes(mut w: Writer, data: Option<Vec<u8>>)
     }
 }
 
+/// Writes non-nullable bytes in either compact (`flexible = true`) or standard (`flexible = false`) encoding.
+pub fn Writer.write_flex_bytes(mut w: Writer, data: [u8], flexible: bool) fails { Error } {
+    if flexible { w.write_compact_bytes(data)? } else { w.write_bytes(data)? }
+}
+
 /// Writes nullable bytes in either compact (`flexible = true`) or standard (`flexible = false`) encoding.
 pub fn Writer.write_flex_nullable_bytes(mut w: Writer, data: Option<Vec<u8>>, flexible: bool) fails { Error } {
     if flexible { w.write_compact_nullable_bytes(data)? } else { w.write_nullable_bytes(data)? }
@@ -598,6 +603,10 @@ pub fn Cursor.read_compact_nullable_bytes(mut c: Cursor, src: [u8]) -> Option<Ve
     let raw: u32 = c.read_uvarint(src)?
     if raw == 0 { return .None }
     .Some(c.read_raw_bytes(src, (raw - 1).to_u64(), "compact nullable bytes")?)
+}
+
+pub fn Cursor.read_flex_bytes(mut c: Cursor, src: [u8], flexible: bool) -> Vec<u8> fails { Error } {
+    if flexible { c.read_compact_bytes(src)? } else { c.read_bytes(src)? }
 }
 
 pub fn Cursor.read_flex_nullable_bytes(mut c: Cursor, src: [u8], flexible: bool) -> Option<Vec<u8>> fails { Error } {

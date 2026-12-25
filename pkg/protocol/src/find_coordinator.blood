@@ -1,0 +1,179 @@
+namespace nomak.protocol
+
+/// Supported `FindCoordinator` (key 10) version bounds.
+pub const FIND_COORDINATOR_MIN_VERSION: i16 = 0
+pub const FIND_COORDINATOR_MAX_VERSION: i16 = 4
+pub const FIND_COORDINATOR_FLEXIBLE_VERSION: i16 = 3
+
+/// Coordinator key type for `FindCoordinatorRequest`.
+pub const COORDINATOR_TYPE_GROUP: i8 = 0
+pub const COORDINATOR_TYPE_TRANSACTION: i8 = 1
+
+/// Kafka `FindCoordinatorRequest` (API key 10, versions 0–4).
+@derive(Eq)
+pub struct FindCoordinatorRequest {
+    pub key: str = ""
+    pub key_type: i8 = COORDINATOR_TYPE_GROUP
+    pub coordinator_keys: Vec<str> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One resolved coordinator entry in `FindCoordinatorResponse` (v4+).
+@derive(Eq)
+pub struct Coordinator {
+    pub key: str = ""
+    pub node_id: i32 = -1
+    pub host: str = ""
+    pub port: i32 = -1
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `FindCoordinatorResponse` (API key 10, versions 0–4).
+@derive(Eq)
+pub struct FindCoordinatorResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub node_id: i32 = -1
+    pub host: str = ""
+    pub port: i32 = -1
+    pub coordinators: Vec<Coordinator> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_find_coordinator_version(version: i16) fails { Error } {
+    if version < FIND_COORDINATOR_MIN_VERSION || version > FIND_COORDINATOR_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.FindCoordinator.code(),
+            version,
+            min: FIND_COORDINATOR_MIN_VERSION,
+            max: FIND_COORDINATOR_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `FindCoordinatorRequest` for `version` (0–4).
+pub fn FindCoordinatorRequest.encode(req: FindCoordinatorRequest, version: i16, mut w: Writer) fails { Error } {
+    check_find_coordinator_version(version)?
+    let flex: bool = version >= FIND_COORDINATOR_FLEXIBLE_VERSION
+    if version <= 3 {
+        w.write_flex_string(req.key, flex)?
+    }
+    if version >= 1 {
+        w.write_i8(req.key_type)
+    }
+    if version >= 4 {
+        w.write_compact_array_len(req.coordinator_keys.len())?
+        for i in 0..req.coordinator_keys.len() {
+            w.write_compact_string(req.coordinator_keys[i])?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `FindCoordinatorRequest` for `version` (0–4).
+pub fn FindCoordinatorRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> FindCoordinatorRequest fails { Error } {
+    check_find_coordinator_version(version)?
+    let flex: bool = version >= FIND_COORDINATOR_FLEXIBLE_VERSION
+    let key: str = if version <= 3 { cur.read_flex_string(src, flex)? } else { "" }
+    let key_type: i8 = if version >= 1 { cur.read_i8(src)? } else { COORDINATOR_TYPE_GROUP }
+    let coordinator_keys: Vec<str> = if version >= 4 {
+        let count: u64 = cur.read_compact_array_len(src)?
+        let out: Vec<str> = Vec.with_capacity<str>(safe_array_cap(count, 1, cur.remaining(src)))
+        for _ in 0..count {
+            out.push(cur.read_compact_string(src)?)
+        }
+        out
+    } else {
+        []
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    FindCoordinatorRequest { key, key_type, coordinator_keys, tagged_fields }
+}
+
+/// Encodes `FindCoordinatorResponse` for `version` (0–4).
+pub fn FindCoordinatorResponse.encode(resp: FindCoordinatorResponse, version: i16, mut w: Writer) fails { Error } {
+    check_find_coordinator_version(version)?
+    let flex: bool = version >= FIND_COORDINATOR_FLEXIBLE_VERSION
+    if version >= 1 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    if version <= 3 {
+        w.write_i16(resp.error_code)
+        if version >= 1 {
+            w.write_flex_nullable_string(resp.error_message, flex)?
+        }
+        w.write_i32(resp.node_id)
+        w.write_flex_string(resp.host, flex)?
+        w.write_i32(resp.port)
+    } else {
+        w.write_compact_array_len(resp.coordinators.len())?
+        for i in 0..resp.coordinators.len() {
+            w.write_compact_string(resp.coordinators[i].key)?
+            w.write_i32(resp.coordinators[i].node_id)
+            w.write_compact_string(resp.coordinators[i].host)?
+            w.write_i32(resp.coordinators[i].port)
+            w.write_i16(resp.coordinators[i].error_code)
+            w.write_compact_nullable_string(resp.coordinators[i].error_message)?
+            w.write_tagged_fields(resp.coordinators[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `FindCoordinatorResponse` for `version` (0–4).
+pub fn FindCoordinatorResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> FindCoordinatorResponse fails { Error } {
+    check_find_coordinator_version(version)?
+    let flex: bool = version >= FIND_COORDINATOR_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { 0 }
+    if version <= 3 {
+        let error_code: i16 = cur.read_i16(src)?
+        let error_message: Option<str> = if version >= 1 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+        let node_id: i32 = cur.read_i32(src)?
+        let host: str = cur.read_flex_string(src, flex)?
+        let port: i32 = cur.read_i32(src)?
+        let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        return FindCoordinatorResponse {
+            throttle_time_ms,
+            error_code,
+            error_message,
+            node_id,
+            host,
+            port,
+            coordinators: [],
+            tagged_fields,
+        }
+    }
+    let count: u64 = cur.read_compact_array_len(src)?
+    let coordinators: Vec<Coordinator> = Vec.with_capacity<Coordinator>(safe_array_cap(count, 13, cur.remaining(src)))
+    for _ in 0..count {
+        let key: str = cur.read_compact_string(src)?
+        let node_id: i32 = cur.read_i32(src)?
+        let host: str = cur.read_compact_string(src)?
+        let port: i32 = cur.read_i32(src)?
+        let error_code: i16 = cur.read_i16(src)?
+        let error_message: Option<str> = cur.read_compact_nullable_string(src)?
+        let ctags: Vec<TaggedField> = cur.read_tagged_fields(src)?
+        coordinators.push(Coordinator {
+            key,
+            node_id,
+            host,
+            port,
+            error_code,
+            error_message,
+            tagged_fields: ctags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = cur.read_tagged_fields(src)?
+    FindCoordinatorResponse {
+        throttle_time_ms,
+        coordinators,
+        tagged_fields,
+    }
+}

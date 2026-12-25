@@ -1,0 +1,962 @@
+namespace nomak.broker
+
+priv fn make_compressed_test_batch(
+    codec_attr: i16,
+    records_count: i32,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    payload: [u8],
+) -> Vec<u8> fails { nomak.protocol.Error } {
+    nomak.protocol.encode_passthrough_record_batch(
+        0,
+        nomak.protocol.NO_LEADER_EPOCH,
+        codec_attr,
+        records_count - 1,
+        1_700_000_000_000,
+        1_700_000_000_100,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        records_count,
+        payload,
+    )?
+}
+
+test "GroupCoordinator classic state machine, KIP-394, KIP-345 fencing, session timeout eviction, and DeleteGroups" {
+    let gc: GroupCoordinator = GroupCoordinator.new()
+
+    // 1. KIP-394 (v9): empty member_id returns MEMBER_ID_REQUIRED with assigned member_id
+    let j0_req: nomak.protocol.JoinGroupRequest = nomak.protocol.JoinGroupRequest {
+        group_id: "cg-main",
+        session_timeout_ms: 1000,
+        rebalance_timeout_ms: 5000,
+        member_id: "",
+        protocol_type: "consumer",
+        protocols: [
+            nomak.protocol.JoinGroupRequestProtocol { name: "cooperative-sticky", metadata: [1u8, 2u8] },
+            nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [3u8, 4u8] },
+        ],
+    }
+    let (j0_resp, changed0) = gc.handle_join_group(j0_req, "client-a", "127.0.0.1", 9i16, 1000)
+    assert !changed0
+    assert j0_resp.error_code == nomak.protocol.ErrorCode.MemberIdRequired.code()
+    assert !j0_resp.member_id.is_empty()
+    let m1_id: str = j0_resp.member_id.clone()
+    assert gc.group_state("cg-main") == .Some(GroupState.Empty)
+
+    // 2. Member 1 retries JoinGroup with issued member_id -> gen 1, CompletingRebalance, m1 is leader
+    let j1_req: nomak.protocol.JoinGroupRequest = nomak.protocol.JoinGroupRequest {
+        member_id: m1_id.clone(),
+        ..j0_req
+    }
+    let (j1_resp, changed1) = gc.handle_join_group(j1_req, "client-a", "127.0.0.1", 9i16, 1000)
+    assert changed1
+    assert j1_resp.error_code == 0i16
+    assert j1_resp.generation_id == 1
+    assert j1_resp.leader == m1_id
+    assert j1_resp.protocol_name == .Some("cooperative-sticky")
+    assert j1_resp.members.len() == 1
+    assert gc.group_state("cg-main") == .Some(GroupState.CompletingRebalance)
+
+    // 3. Member 1 SyncGroup -> Stable
+    let s1_resp: nomak.protocol.SyncGroupResponse = gc.handle_sync_group(
+        nomak.protocol.SyncGroupRequest {
+            group_id: "cg-main",
+            generation_id: 1,
+            member_id: m1_id.clone(),
+            assignments: [nomak.protocol.SyncGroupRequestAssignment { member_id: m1_id.clone(), assignment: [10u8, 20u8] }],
+        },
+        1100,
+    )
+    assert s1_resp.error_code == 0i16
+    assert s1_resp.assignment == [10u8, 20u8]
+    assert gc.group_state("cg-main") == .Some(GroupState.Stable)
+
+    // 4. Member 2 with incompatible protocol fails with INCONSISTENT_GROUP_PROTOCOL
+    let (bad_proto_resp, _) = gc.handle_join_group(
+        nomak.protocol.JoinGroupRequest {
+            group_id: "cg-main",
+            session_timeout_ms: 1000,
+            member_id: "",
+            protocol_type: "consumer",
+            protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "roundrobin", metadata: [9u8] }],
+        },
+        "client-bad",
+        "127.0.0.1",
+        3i16,
+        1200,
+    )
+    assert bad_proto_resp.error_code == nomak.protocol.ErrorCode.InconsistentGroupProtocol.code()
+
+    // 5. Member 2 (static KIP-345 instance) joins with "range" -> common protocol "range", gen 2
+    let (j2_resp, _) = gc.handle_join_group(
+        nomak.protocol.JoinGroupRequest {
+            group_id: "cg-main",
+            session_timeout_ms: 1000,
+            member_id: "",
+            group_instance_id: .Some("static-2"),
+            protocol_type: "consumer",
+            protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [5u8, 6u8] }],
+        },
+        "client-b",
+        "127.0.0.1",
+        9i16,
+        1200,
+    )
+    assert j2_resp.error_code == 0i16
+    assert j2_resp.generation_id == 2
+    assert j2_resp.leader == m1_id
+    assert j2_resp.members.is_empty() // followers do not receive member list
+    assert j2_resp.protocol_name == .Some("range")
+    let m2_id: str = j2_resp.member_id.clone()
+
+    // 6. Member 1 heartbeat with stale generation 1 fails with ILLEGAL_GENERATION
+    let stale_hb: nomak.protocol.HeartbeatResponse = gc.handle_heartbeat(
+        nomak.protocol.HeartbeatRequest { group_id: "cg-main", generation_id: 1, member_id: m1_id.clone() },
+        1250,
+    )
+    assert stale_hb.error_code == nomak.protocol.ErrorCode.IllegalGeneration.code()
+
+    // 7. KIP-345 static fencing: another consumer joins with same group_instance_id "static-2"
+    let (j2_fence, _) = gc.handle_join_group(
+        nomak.protocol.JoinGroupRequest {
+            group_id: "cg-main",
+            session_timeout_ms: 1000,
+            member_id: "",
+            group_instance_id: .Some("static-2"),
+            protocol_type: "consumer",
+            protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [7u8] }],
+        },
+        "client-b2",
+        "127.0.0.1",
+        9i16,
+        1300,
+    )
+    assert j2_fence.error_code == 0i16
+    assert j2_fence.generation_id == 3
+    let m2_new_id: str = j2_fence.member_id.clone()
+    assert m2_new_id != m2_id
+
+    // Old static member gets FENCED_INSTANCE_ID
+    let fenced_hb: nomak.protocol.HeartbeatResponse = gc.handle_heartbeat(
+        nomak.protocol.HeartbeatRequest {
+            group_id: "cg-main",
+            generation_id: 3,
+            member_id: m2_id.clone(),
+            group_instance_id: .Some("static-2"),
+        },
+        1350,
+    )
+    assert fenced_hb.error_code == nomak.protocol.ErrorCode.FencedInstanceId.code()
+
+    // Leader syncs gen 3 -> Stable
+    let s3_resp: nomak.protocol.SyncGroupResponse = gc.handle_sync_group(
+        nomak.protocol.SyncGroupRequest {
+            group_id: "cg-main",
+            generation_id: 3,
+            member_id: m1_id.clone(),
+            assignments: [
+                nomak.protocol.SyncGroupRequestAssignment { member_id: m1_id.clone(), assignment: [1u8] },
+                nomak.protocol.SyncGroupRequestAssignment { member_id: m2_new_id.clone(), assignment: [2u8] },
+            ],
+        },
+        1400,
+    )
+    assert s3_resp.error_code == 0i16
+    assert gc.group_state("cg-main") == .Some(GroupState.Stable)
+
+    // DeleteGroups rejects non-empty group
+    let (del_busy, _) = gc.handle_delete_groups(
+        nomak.protocol.DeleteGroupsRequest { groups_names: ["cg-main", "does-not-exist"] },
+        2i16,
+    )
+    assert del_busy.results[0].error_code == nomak.protocol.ErrorCode.NonEmptyGroup.code()
+    assert del_busy.results[1].error_code == nomak.protocol.ErrorCode.GroupIdNotFound.code()
+
+    // 8. Session timeout eviction: m1 heartbeats at 2000 (within 1000ms), m2_new last heartbeat was 1300 -> expires at 2350
+    let ok_hb: nomak.protocol.HeartbeatResponse = gc.handle_heartbeat(
+        nomak.protocol.HeartbeatRequest { group_id: "cg-main", generation_id: 3, member_id: m1_id.clone() },
+        2000,
+    )
+    assert ok_hb.error_code == 0i16
+    let evicted1: u64 = gc.expire_members(2350)
+    assert evicted1 == 1
+    assert gc.group_member_count("cg-main") == 1
+    assert gc.group_state("cg-main") == .Some(GroupState.PreparingRebalance)
+
+    // Remaining member heartbeat during PreparingRebalance receives REBALANCE_IN_PROGRESS
+    let reb_hb: nomak.protocol.HeartbeatResponse = gc.handle_heartbeat(
+        nomak.protocol.HeartbeatRequest { group_id: "cg-main", generation_id: 3, member_id: m1_id.clone() },
+        2400,
+    )
+    assert reb_hb.error_code == nomak.protocol.ErrorCode.RebalanceInProgress.code()
+
+    // Last member expires at 3500 -> Empty, leader_id == None
+    let evicted2: u64 = gc.expire_members(3500)
+    assert evicted2 == 1
+    assert gc.group_member_count("cg-main") == 0
+    assert gc.group_state("cg-main") == .Some(GroupState.Empty)
+    assert gc.group_leader("cg-main") is .None
+
+    // DeleteGroups now succeeds on Empty group
+    let (del_ok, del_changed) = gc.handle_delete_groups(
+        nomak.protocol.DeleteGroupsRequest { groups_names: ["cg-main"] },
+        2i16,
+    )
+    assert del_changed
+    assert del_ok.results[0].error_code == 0i16
+    assert gc.group_state("cg-main") is .None
+}
+
+test "Broker persists compressed RecordBatch v2 passthrough, producer IDs, dynamic configs, and committed offsets across restart" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default().with_data_dir("/m5-persist").with_broker_id(1)
+        {
+            let b: Broker = Broker.open(cfg)?
+            defer Broker.close_quiet(move b)
+
+            // InitProducerId monotonic allocation + transactional epoch bump
+            let ip1: nomak.protocol.InitProducerIdResponse = b.handle_init_producer_id(
+                nomak.protocol.InitProducerIdRequest { transactional_id: .None },
+                4i16,
+            )
+            assert ip1.error_code == 0i16 && ip1.producer_id == 1 && ip1.producer_epoch == 0i16
+            let ip2: nomak.protocol.InitProducerIdResponse = b.handle_init_producer_id(
+                nomak.protocol.InitProducerIdRequest { transactional_id: .Some("txn-orders"), transaction_timeout_ms: 30000 },
+                4i16,
+            )
+            assert ip2.error_code == 0i16 && ip2.producer_id == 2 && ip2.producer_epoch == 0i16
+
+            // CreateTopics with initial config + CreatePartitions
+            let ct: nomak.protocol.CreateTopicsResponse = b.handle_create_topics(
+                nomak.protocol.CreateTopicsRequest {
+                    topics: [nomak.protocol.CreatableTopic {
+                        name: "events",
+                        num_partitions: 1,
+                        replication_factor: 1i16,
+                        configs: [nomak.protocol.CreatableTopicConfig { name: "retention.ms", value: .Some("3600000") }],
+                    }],
+                },
+                7i16,
+            )
+            assert ct.topics[0].error_code == 0i16
+            let cp: nomak.protocol.CreatePartitionsResponse = b.handle_create_partitions(
+                nomak.protocol.CreatePartitionsRequest {
+                    topics: [nomak.protocol.CreatePartitionsTopic { name: "events", count: 3 }],
+                },
+                3i16,
+            )
+            assert cp.results[0].error_code == 0i16
+            assert b.partition_count("events") == .Some(3)
+
+            // Produce compressed RecordBatch v2 frames (gzip, snappy, lz4, zstd) with zero decompression
+            let gzip_raw: Vec<u8> = make_compressed_test_batch(1i16, 2, 1, 0i16, 0, [0x1fu8, 0x8bu8, 0x08u8, 0x01u8])?
+            let zstd_raw: Vec<u8> = make_compressed_test_batch(4i16, 3, 1, 0i16, 2, [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x99u8])?
+            let pr1: nomak.protocol.ProduceResponse = b.handle_produce(
+                nomak.protocol.ProduceRequest {
+                    acks: -1i16,
+                    topic_data: [nomak.protocol.TopicProduceData {
+                        name: "events",
+                        partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(gzip_raw) }],
+                    }],
+                },
+                9i16,
+            )
+            assert pr1.responses[0].partition_responses[0].error_code == 0i16
+            assert pr1.responses[0].partition_responses[0].base_offset == 0
+
+            let pr2: nomak.protocol.ProduceResponse = b.handle_produce(
+                nomak.protocol.ProduceRequest {
+                    acks: -1i16,
+                    topic_data: [nomak.protocol.TopicProduceData {
+                        name: "events",
+                        partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(zstd_raw) }],
+                    }],
+                },
+                9i16,
+            )
+            assert pr2.responses[0].partition_responses[0].error_code == 0i16
+            assert pr2.responses[0].partition_responses[0].base_offset == 2
+
+            // Commit offsets
+            let oc: nomak.protocol.OffsetCommitResponse = b.handle_offset_commit(
+                nomak.protocol.OffsetCommitRequest {
+                    group_id: "cg-events",
+                    generation_id_or_member_epoch: -1,
+                    topics: [nomak.protocol.OffsetCommitRequestTopic {
+                        name: "events",
+                        partitions: [nomak.protocol.OffsetCommitRequestPartition {
+                            partition_index: 0,
+                            committed_offset: 5,
+                            committed_leader_epoch: 1,
+                            committed_metadata: .Some("done-5"),
+                        }],
+                    }],
+                },
+                9i16,
+            )
+            assert oc.topics[0].partitions[0].error_code == 0i16
+        }
+
+        // Reopen broker from MemFs: verify compressed batches, offsets, configs, partitions, and producer IDs survived!
+        {
+            let b2: Broker = Broker.open(cfg)?
+            defer Broker.close_quiet(move b2)
+
+            assert b2.partition_count("events") == .Some(3)
+            assert b2.partition_offsets("events", 0) == .Some((0, 5))
+
+            // Producer ID continues monotonically at 3, and txn-orders bumps epoch to 1
+            let ip3: nomak.protocol.InitProducerIdResponse = b2.handle_init_producer_id(
+                nomak.protocol.InitProducerIdRequest { transactional_id: .None },
+                4i16,
+            )
+            assert ip3.producer_id == 3 && ip3.producer_epoch == 0i16
+            let ip_txn: nomak.protocol.InitProducerIdResponse = b2.handle_init_producer_id(
+                nomak.protocol.InitProducerIdRequest { transactional_id: .Some("txn-orders"), transaction_timeout_ms: 30000 },
+                4i16,
+            )
+            assert ip_txn.producer_id == 2 && ip_txn.producer_epoch == 1i16
+
+            // Fetch returns both compressed batches with patched base_offsets (0 and 2) and intact CRC-32C
+            let fr: nomak.protocol.FetchResponse = b2.handle_fetch(
+                nomak.protocol.FetchRequest {
+                    topics: [nomak.protocol.FetchTopic {
+                        topic: "events",
+                        partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+                    }],
+                },
+                12i16,
+            )
+            let .Some(fetched_raw) = fr.responses[0].partitions[0].records else { assert false; return }
+            let decoded: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(fetched_raw.view_of())?
+            assert decoded.len() == 2
+            assert decoded[0].base_offset == 0 && decoded[0].attributes == 1i16 && decoded[0].records_count == 2
+            assert decoded[0].compressed_records == .Some([0x1fu8, 0x8bu8, 0x08u8, 0x01u8])
+            assert decoded[1].base_offset == 2 && decoded[1].attributes == 4i16 && decoded[1].records_count == 3
+            assert decoded[1].compressed_records == .Some([0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x99u8])
+
+            // OffsetFetch v9 (null topics -> all committed offsets) returns offset 5
+            let ofr: nomak.protocol.OffsetFetchResponse = b2.handle_offset_fetch(
+                nomak.protocol.OffsetFetchRequest {
+                    groups: [nomak.protocol.OffsetFetchRequestGroup { group_id: "cg-events", topics: .None }],
+                },
+                9i16,
+            )
+            assert ofr.groups.len() == 1
+            assert ofr.groups[0].error_code == 0i16
+            assert ofr.groups[0].topics.len() == 1
+            assert ofr.groups[0].topics[0].partitions[0].committed_offset == 5
+            assert ofr.groups[0].topics[0].partitions[0].committed_leader_epoch == 1
+            assert ofr.groups[0].topics[0].partitions[0].metadata == .Some("done-5")
+
+            // DescribeConfigs reflects persisted retention.ms override
+            let dcr: nomak.protocol.DescribeConfigsResponse = b2.handle_describe_configs(
+                nomak.protocol.DescribeConfigsRequest {
+                    resources: [nomak.protocol.DescribeConfigsResource {
+                        resource_type: nomak.protocol.CONFIG_RESOURCE_TOPIC,
+                        resource_name: "events",
+                        configuration_keys: .Some(["retention.ms"]),
+                    }],
+                },
+                4i16,
+            )
+            assert dcr.results[0].error_code == 0i16
+            assert dcr.results[0].configs.len() == 1
+            assert dcr.results[0].configs[0].value == .Some("3600000")
+            assert dcr.results[0].configs[0].config_source == nomak.protocol.CONFIG_SOURCE_DYNAMIC_TOPIC
+        }
+    }
+}
+
+priv fn run_m5_consumer_group_session1(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    // 1. FindCoordinator v4 (batched)
+    let (_, fc_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.FindCoordinator,
+        4i16,
+        1,
+        nomak.protocol.RequestBody.FindCoordinator(nomak.protocol.FindCoordinatorRequest {
+            key_type: nomak.protocol.COORDINATOR_TYPE_GROUP,
+            coordinator_keys: ["orders-cg"],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.FindCoordinator(fc) = fc_body else { return false }
+    assert fc.coordinators.len() == 1
+    assert fc.coordinators[0].error_code == 0i16
+    assert fc.coordinators[0].node_id == 1
+    assert fc.coordinators[0].port == port.to_i32()
+
+    // 2. JoinGroup v9 (KIP-394 step 1: empty member_id -> MEMBER_ID_REQUIRED)
+    let join_protos: Vec<nomak.protocol.JoinGroupRequestProtocol> = [
+        nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [0x00u8, 0x01u8] },
+    ]
+    let (_, j0_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.JoinGroup,
+        9i16,
+        2,
+        nomak.protocol.RequestBody.JoinGroup(nomak.protocol.JoinGroupRequest {
+            group_id: "orders-cg",
+            session_timeout_ms: 10000,
+            rebalance_timeout_ms: 30000,
+            member_id: "",
+            protocol_type: "consumer",
+            protocols: join_protos.clone(),
+        }),
+    )?
+    let nomak.protocol.ResponseBody.JoinGroup(j0) = j0_body else { return false }
+    assert j0.error_code == nomak.protocol.ErrorCode.MemberIdRequired.code()
+    let mid: str = j0.member_id.clone()
+    assert !mid.is_empty()
+
+    // 3. JoinGroup v9 (KIP-394 step 2: retry with issued member_id -> gen 1, leader)
+    let (_, j1_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.JoinGroup,
+        9i16,
+        3,
+        nomak.protocol.RequestBody.JoinGroup(nomak.protocol.JoinGroupRequest {
+            group_id: "orders-cg",
+            session_timeout_ms: 10000,
+            rebalance_timeout_ms: 30000,
+            member_id: mid.clone(),
+            protocol_type: "consumer",
+            protocols: join_protos,
+        }),
+    )?
+    let nomak.protocol.ResponseBody.JoinGroup(j1) = j1_body else { return false }
+    assert j1.error_code == 0i16
+    assert j1.generation_id == 1
+    assert j1.leader == mid
+    assert j1.members.len() == 1
+
+    // 4. SyncGroup v5 (leader assigns partitions -> Stable)
+    let assign_bytes: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+    let (_, sg_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.SyncGroup,
+        5i16,
+        4,
+        nomak.protocol.RequestBody.SyncGroup(nomak.protocol.SyncGroupRequest {
+            group_id: "orders-cg",
+            generation_id: 1,
+            member_id: mid.clone(),
+            protocol_type: .Some("consumer"),
+            protocol_name: .Some("range"),
+            assignments: [nomak.protocol.SyncGroupRequestAssignment { member_id: mid.clone(), assignment: assign_bytes.clone() }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.SyncGroup(sg) = sg_body else { return false }
+    assert sg.error_code == 0i16
+    assert sg.assignment == assign_bytes
+
+    // 5. DescribeGroups v5 & ListGroups v5 confirm Stable group with 1 member
+    let (_, dg_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.DescribeGroups,
+        5i16,
+        5,
+        nomak.protocol.RequestBody.DescribeGroups(nomak.protocol.DescribeGroupsRequest { groups: ["orders-cg"] }),
+    )?
+    let nomak.protocol.ResponseBody.DescribeGroups(dg) = dg_body else { return false }
+    assert dg.groups.len() == 1
+    assert dg.groups[0].group_state == "Stable"
+    assert dg.groups[0].members.len() == 1
+    assert dg.groups[0].members[0].member_assignment == assign_bytes
+
+    let (_, lg_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.ListGroups,
+        5i16,
+        6,
+        nomak.protocol.RequestBody.ListGroups(nomak.protocol.ListGroupsRequest {
+            states_filter: ["Stable"],
+            types_filter: ["classic"],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.ListGroups(lg) = lg_body else { return false }
+    assert lg.error_code == 0i16
+    assert lg.groups.len() == 1
+    assert lg.groups[0].group_id == "orders-cg"
+
+    // 6. Heartbeat v4
+    let (_, hb_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Heartbeat,
+        4i16,
+        7,
+        nomak.protocol.RequestBody.Heartbeat(nomak.protocol.HeartbeatRequest {
+            group_id: "orders-cg",
+            generation_id: 1,
+            member_id: mid.clone(),
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Heartbeat(hb) = hb_body else { return false }
+    assert hb.error_code == 0i16
+
+    // 7. OffsetCommit v9
+    let (_, oc_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.OffsetCommit,
+        9i16,
+        8,
+        nomak.protocol.RequestBody.OffsetCommit(nomak.protocol.OffsetCommitRequest {
+            group_id: "orders-cg",
+            generation_id_or_member_epoch: 1,
+            member_id: mid.clone(),
+            topics: [nomak.protocol.OffsetCommitRequestTopic {
+                name: "orders",
+                partitions: [
+                    nomak.protocol.OffsetCommitRequestPartition {
+                        partition_index: 0,
+                        committed_offset: 42,
+                        committed_leader_epoch: 0,
+                        committed_metadata: .Some("tcp-commit"),
+                    },
+                ],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.OffsetCommit(oc) = oc_body else { return false }
+    assert oc.topics[0].partitions[0].error_code == 0i16
+
+    // 8. OffsetFetch v9
+    let (_, of_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.OffsetFetch,
+        9i16,
+        9,
+        nomak.protocol.RequestBody.OffsetFetch(nomak.protocol.OffsetFetchRequest {
+            groups: [nomak.protocol.OffsetFetchRequestGroup {
+                group_id: "orders-cg",
+                member_id: .Some(mid.clone()),
+                member_epoch: 1,
+                topics: .Some([nomak.protocol.OffsetFetchRequestTopic { name: "orders", partition_indexes: [0, 1] }]),
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.OffsetFetch(ofr) = of_body else { return false }
+    assert ofr.groups[0].topics[0].partitions[0].committed_offset == 42
+    assert ofr.groups[0].topics[0].partitions[1].committed_offset == -1
+
+    // 9. LeaveGroup v5 -> Empty
+    let (_, lv_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.LeaveGroup,
+        5i16,
+        10,
+        nomak.protocol.RequestBody.LeaveGroup(nomak.protocol.LeaveGroupRequest {
+            group_id: "orders-cg",
+            members: [nomak.protocol.LeaveGroupMemberIdentity { member_id: mid, reason: .Some("done") }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.LeaveGroup(lv) = lv_body else { return false }
+    assert lv.error_code == 0i16
+    assert lv.members[0].error_code == 0i16
+    true
+}
+
+priv fn run_m5_consumer_group_session2(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    // After restart, OffsetFetch v7 still returns committed offset 42!
+    let (_, of_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.OffsetFetch,
+        7i16,
+        11,
+        nomak.protocol.RequestBody.OffsetFetch(nomak.protocol.OffsetFetchRequest {
+            group_id: "orders-cg",
+            topics: .None,
+        }),
+    )?
+    let nomak.protocol.ResponseBody.OffsetFetch(ofr) = of_body else { return false }
+    assert ofr.error_code == 0i16
+    assert ofr.topics.len() == 1
+    assert ofr.topics[0].name == "orders"
+    assert ofr.topics[0].partitions[0].committed_offset == 42
+    assert ofr.topics[0].partitions[0].metadata == .Some("tcp-commit")
+
+    // DeleteGroups v2 removes the empty group and its committed offsets
+    let (_, dg_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.DeleteGroups,
+        2i16,
+        12,
+        nomak.protocol.RequestBody.DeleteGroups(nomak.protocol.DeleteGroupsRequest { groups_names: ["orders-cg"] }),
+    )?
+    let nomak.protocol.ResponseBody.DeleteGroups(dg) = dg_body else { return false }
+    assert dg.results[0].error_code == 0i16
+
+    // Subsequent OffsetFetch returns no committed topics
+    let (_, of2_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.OffsetFetch,
+        7i16,
+        13,
+        nomak.protocol.RequestBody.OffsetFetch(nomak.protocol.OffsetFetchRequest {
+            group_id: "orders-cg",
+            topics: .None,
+        }),
+    )?
+    let nomak.protocol.ResponseBody.OffsetFetch(ofr2) = of2_body else { return false }
+    assert ofr2.topics.is_empty()
+    true
+}
+
+priv fn run_m5_idempotent_compressed_and_admin_client(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    // 1. DescribeCluster v1
+    let (_, dc_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.DescribeCluster,
+        1i16,
+        1,
+        nomak.protocol.RequestBody.DescribeCluster(nomak.protocol.DescribeClusterRequest {
+            include_cluster_authorized_operations: false,
+            endpoint_type: nomak.protocol.ENDPOINT_TYPE_BROKER,
+        }),
+    )?
+    let nomak.protocol.ResponseBody.DescribeCluster(dc) = dc_body else { return false }
+    assert dc.error_code == 0i16
+    assert dc.cluster_id == "nomak-m5-tcp"
+    assert dc.controller_id == 1
+    assert dc.brokers.len() == 1 && dc.brokers[0].port == port.to_i32()
+
+    // 2. InitProducerId v4: monotonic PID allocation + KIP-360 epoch bump
+    let (_, ip1_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.InitProducerId,
+        4i16,
+        2,
+        nomak.protocol.RequestBody.InitProducerId(nomak.protocol.InitProducerIdRequest { transactional_id: .None }),
+    )?
+    let nomak.protocol.ResponseBody.InitProducerId(ip1) = ip1_body else { return false }
+    assert ip1.error_code == 0i16 && ip1.producer_id == 1 && ip1.producer_epoch == 0i16
+
+    let (_, ip2_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.InitProducerId,
+        4i16,
+        3,
+        nomak.protocol.RequestBody.InitProducerId(nomak.protocol.InitProducerIdRequest { transactional_id: .None }),
+    )?
+    let nomak.protocol.ResponseBody.InitProducerId(ip2) = ip2_body else { return false }
+    assert ip2.error_code == 0i16 && ip2.producer_id == 2 && ip2.producer_epoch == 0i16
+
+    let (_, ip_bump_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.InitProducerId,
+        4i16,
+        4,
+        nomak.protocol.RequestBody.InitProducerId(nomak.protocol.InitProducerIdRequest {
+            transactional_id: .None,
+            producer_id: 1,
+            producer_epoch: 0i16,
+        }),
+    )?
+    let nomak.protocol.ResponseBody.InitProducerId(ip_bump) = ip_bump_body else { return false }
+    assert ip_bump.error_code == 0i16 && ip_bump.producer_id == 1 && ip_bump.producer_epoch == 1i16
+
+    // 3. CreateTopics v7 + CreatePartitions v3
+    let (_, ct_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.CreateTopics,
+        7i16,
+        5,
+        nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+            topics: [
+                nomak.protocol.CreatableTopic { name: "telemetry", num_partitions: 2, replication_factor: 1i16 },
+                nomak.protocol.CreatableTopic { name: "scratch", num_partitions: 1, replication_factor: 1i16 },
+            ],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.CreateTopics(ct) = ct_body else { return false }
+    assert ct.topics[0].error_code == 0i16 && ct.topics[1].error_code == 0i16
+    let telemetry_id: nomak.protocol.Uuid = ct.topics[0].topic_id
+    let scratch_id: nomak.protocol.Uuid = ct.topics[1].topic_id
+
+    let (_, cp_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.CreatePartitions,
+        3i16,
+        6,
+        nomak.protocol.RequestBody.CreatePartitions(nomak.protocol.CreatePartitionsRequest {
+            topics: [nomak.protocol.CreatePartitionsTopic { name: "telemetry", count: 4 }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.CreatePartitions(cp) = cp_body else { return false }
+    assert cp.results[0].error_code == 0i16
+
+    // 4. AlterConfigs v2 + IncrementalAlterConfigs v1 + DescribeConfigs v4
+    let (_, ac_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.AlterConfigs,
+        2i16,
+        7,
+        nomak.protocol.RequestBody.AlterConfigs(nomak.protocol.AlterConfigsRequest {
+            resources: [nomak.protocol.AlterConfigsResource {
+                resource_type: nomak.protocol.CONFIG_RESOURCE_TOPIC,
+                resource_name: "telemetry",
+                configs: [
+                    nomak.protocol.AlterableConfig { name: "retention.ms", value: .Some("86400000") },
+                    nomak.protocol.AlterableConfig { name: "cleanup.policy", value: .Some("delete") },
+                ],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.AlterConfigs(ac) = ac_body else { return false }
+    assert ac.responses[0].error_code == 0i16
+
+    let (_, iac_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.IncrementalAlterConfigs,
+        1i16,
+        8,
+        nomak.protocol.RequestBody.IncrementalAlterConfigs(nomak.protocol.IncrementalAlterConfigsRequest {
+            resources: [nomak.protocol.IncrementalAlterConfigsResource {
+                resource_type: nomak.protocol.CONFIG_RESOURCE_TOPIC,
+                resource_name: "telemetry",
+                configs: [
+                    nomak.protocol.IncrementalAlterableConfig {
+                        name: "cleanup.policy",
+                        config_operation: nomak.protocol.ALTER_CONFIG_OP_APPEND,
+                        value: .Some("compact"),
+                    },
+                    nomak.protocol.IncrementalAlterableConfig {
+                        name: "retention.ms",
+                        config_operation: nomak.protocol.ALTER_CONFIG_OP_SET,
+                        value: .Some("43200000"),
+                    },
+                ],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.IncrementalAlterConfigs(iac) = iac_body else { return false }
+    assert iac.responses[0].error_code == 0i16
+
+    let (_, dcfg_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.DescribeConfigs,
+        4i16,
+        9,
+        nomak.protocol.RequestBody.DescribeConfigs(nomak.protocol.DescribeConfigsRequest {
+            resources: [nomak.protocol.DescribeConfigsResource {
+                resource_type: nomak.protocol.CONFIG_RESOURCE_TOPIC,
+                resource_name: "telemetry",
+                configuration_keys: .Some(["cleanup.policy", "retention.ms"]),
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.DescribeConfigs(dcfg) = dcfg_body else { return false }
+    assert dcfg.results[0].error_code == 0i16
+    assert dcfg.results[0].configs.len() == 2
+    assert dcfg.results[0].configs[0].name == "cleanup.policy"
+    assert dcfg.results[0].configs[0].value == .Some("delete,compact")
+    assert dcfg.results[0].configs[1].name == "retention.ms"
+    assert dcfg.results[0].configs[1].value == .Some("43200000")
+
+    // 5. Produce v9 compressed RecordBatch v2 frames (gzip, snappy, lz4, zstd) with producer_id=1
+    let codec_batches: Vec<(i16, Vec<u8>)> = [
+        (1i16, [0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0x11u8]),
+        (2i16, [0x82u8, 0x53u8, 0x4eu8, 0x41u8, 0x22u8]),
+        (3i16, [0x04u8, 0x22u8, 0x4du8, 0x18u8, 0x33u8]),
+        (4i16, [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x44u8]),
+    ]
+    for i in 0..codec_batches.len() {
+        let (attr, payload) = codec_batches[i]
+        let raw: Vec<u8> = make_compressed_test_batch(attr, 2, ip1.producer_id, ip1.producer_epoch, (i * 2).to_i32(), payload.view_of())?
+        let (_, pr_body) = tcp_rpc(
+            fd,
+            nomak.protocol.ApiKey.Produce,
+            9i16,
+            20 + i.to_i32(),
+            nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                acks: -1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "telemetry",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 3, records: .Some(raw) }],
+                }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.Produce(pr) = pr_body else { return false }
+        assert pr.responses[0].partition_responses[0].error_code == 0i16
+        assert pr.responses[0].partition_responses[0].base_offset == (i * 2).to_i64()
+    }
+
+    // Corrupt CRC compressed batch is rejected with CORRUPT_MESSAGE
+    let bad_lz4: Vec<u8> = make_compressed_test_batch(3i16, 1, 1, 0i16, 8, [0x04u8, 0x22u8, 0x4du8, 0x18u8])?
+    let last_idx: u64 = bad_lz4.len() - 1
+    bad_lz4[last_idx] = bad_lz4[last_idx] ^ 0x01u8
+    let (_, bad_pr_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Produce,
+        9i16,
+        29,
+        nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+            acks: 1i16,
+            topic_data: [nomak.protocol.TopicProduceData {
+                name: "telemetry",
+                partition_data: [nomak.protocol.PartitionProduceData { index: 3, records: .Some(bad_lz4) }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Produce(bad_pr) = bad_pr_body else { return false }
+    assert bad_pr.responses[0].partition_responses[0].error_code == nomak.protocol.ErrorCode.CorruptMessage.code()
+
+    // 6. Fetch v13 by topic_id UUID verifies all 4 compressed batches came back verbatim with patched offsets 0,2,4,6
+    let (_, fr_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Fetch,
+        13i16,
+        30,
+        nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+            topics: [nomak.protocol.FetchTopic {
+                topic_id: telemetry_id,
+                partitions: [nomak.protocol.FetchPartition { partition: 3, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Fetch(fr) = fr_body else { return false }
+    let fp: nomak.protocol.FetchPartitionResponse = fr.responses[0].partitions[0]
+    assert fp.error_code == 0i16 && fp.high_watermark == 8
+    let .Some(fetched_bytes) = fp.records else { return false }
+    let fetched_batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(fetched_bytes.view_of())?
+    assert fetched_batches.len() == 4
+    for i in 0..4u64 {
+        let (attr, payload) = codec_batches[i]
+        assert fetched_batches[i].base_offset == (i * 2).to_i64()
+        assert fetched_batches[i].attributes == attr
+        assert fetched_batches[i].producer_id == 1
+        assert fetched_batches[i].records_count == 2
+        assert fetched_batches[i].compressed_records == .Some(payload.clone())
+    }
+
+    // 7. DeleteTopics v6 (one by name, one by UUID) + Metadata confirms removal
+    let (_, dt_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.DeleteTopics,
+        6i16,
+        31,
+        nomak.protocol.RequestBody.DeleteTopics(nomak.protocol.DeleteTopicsRequest {
+            topics: [
+                nomak.protocol.DeleteTopicState { name: .Some("telemetry"), topic_id: nomak.protocol.Uuid.zero() },
+                nomak.protocol.DeleteTopicState { name: .None, topic_id: scratch_id },
+            ],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.DeleteTopics(dt) = dt_body else { return false }
+    assert dt.responses.len() == 2
+    assert dt.responses[0].error_code == 0i16 && dt.responses[0].topic_id == telemetry_id
+    assert dt.responses[1].error_code == 0i16 && dt.responses[1].name == .Some("scratch")
+
+    let (_, md_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Metadata,
+        12i16,
+        32,
+        nomak.protocol.RequestBody.Metadata(nomak.protocol.MetadataRequest { topics: .None }),
+    )?
+    let nomak.protocol.ResponseBody.Metadata(md) = md_body else { return false }
+    assert md.topics.is_empty()
+    true
+}
+
+test "loopback TCP end-to-end consumer group lifecycle and offset persistence across real-disk restart" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-m5-cg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_broker_id(1)
+            .with_data_dir(tmp.path().clone())
+
+        // Session 1: FindCoordinator -> JoinGroup -> SyncGroup -> Describe/List -> Heartbeat -> OffsetCommit -> OffsetFetch -> LeaveGroup
+        let (s1, h1): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move h1)
+        let p1: u16 = h1.port()
+        let ok1: bool = scope {
+            let client = fork {
+                defer h1.shutdown()
+                try {
+                    run_m5_consumer_group_session1(p1)?
+                } catch {
+                    std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+                    e => fail wrap_protocol(e)
+                }
+            }
+            let srv_res: Result<(), Error> = try { Server.run(move s1)?; .Ok(()) } catch { e => .Err(e) }
+            let joined = std.tasks.Task.join(move client)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok1
+
+        // Session 2: restart against same disk directory -> verify persisted offsets -> DeleteGroups
+        let (s2, h2): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move h2)
+        let p2: u16 = h2.port()
+        let ok2: bool = scope {
+            let client = fork {
+                defer h2.shutdown()
+                try {
+                    run_m5_consumer_group_session2(p2)?
+                } catch {
+                    std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+                    e => fail wrap_protocol(e)
+                }
+            }
+            let srv_res: Result<(), Error> = try { Server.run(move s2)?; .Ok(()) } catch { e => .Err(e) }
+            let joined = std.tasks.Task.join(move client)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok2
+    }
+}
+
+test "loopback TCP end-to-end InitProducerId, compressed RecordBatch v2 passthrough, and Admin APIs" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_broker_id(1)
+            .with_cluster_id("nomak-m5-tcp")
+            .with_data_dir("/m5-tcp-admin")
+
+        let (server, handle): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move handle)
+        let port: u16 = handle.port()
+
+        let ok: bool = scope {
+            let client = fork {
+                defer handle.shutdown()
+                try {
+                    run_m5_idempotent_compressed_and_admin_client(port)?
+                } catch {
+                    std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+                    e => fail wrap_protocol(e)
+                }
+            }
+            let srv_res: Result<(), Error> = try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) }
+            let joined = std.tasks.Task.join(move client)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok
+    }
+}

@@ -1,0 +1,160 @@
+namespace nomak.protocol
+
+/// Supported `LeaveGroup` (key 13) version bounds.
+pub const LEAVE_GROUP_MIN_VERSION: i16 = 0
+pub const LEAVE_GROUP_MAX_VERSION: i16 = 5
+pub const LEAVE_GROUP_FLEXIBLE_VERSION: i16 = 4
+
+/// One member identity leaving a group in `LeaveGroupRequest` (v3+).
+@derive(Eq)
+pub struct LeaveGroupMemberIdentity {
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub reason: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `LeaveGroupRequest` (API key 13, versions 0–5).
+@derive(Eq)
+pub struct LeaveGroupRequest {
+    pub group_id: str
+    pub member_id: str = ""
+    pub members: Vec<LeaveGroupMemberIdentity> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-member leave outcome in `LeaveGroupResponse` (v3+).
+@derive(Eq)
+pub struct LeaveGroupMemberResponse {
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub error_code: i16 = 0
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `LeaveGroupResponse` (API key 13, versions 0–5).
+@derive(Eq)
+pub struct LeaveGroupResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub members: Vec<LeaveGroupMemberResponse> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_leave_group_version(version: i16) fails { Error } {
+    if version < LEAVE_GROUP_MIN_VERSION || version > LEAVE_GROUP_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.LeaveGroup.code(),
+            version,
+            min: LEAVE_GROUP_MIN_VERSION,
+            max: LEAVE_GROUP_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `LeaveGroupRequest` for `version` (0–5).
+pub fn LeaveGroupRequest.encode(req: LeaveGroupRequest, version: i16, mut w: Writer) fails { Error } {
+    check_leave_group_version(version)?
+    let flex: bool = version >= LEAVE_GROUP_FLEXIBLE_VERSION
+    w.write_flex_string(req.group_id, flex)?
+    if version <= 2 {
+        w.write_string(req.member_id)?
+    } else {
+        w.write_flex_array_len(req.members.len(), flex)?
+        for i in 0..req.members.len() {
+            w.write_flex_string(req.members[i].member_id, flex)?
+            w.write_flex_nullable_string(req.members[i].group_instance_id, flex)?
+            if version >= 5 {
+                w.write_compact_nullable_string(req.members[i].reason)?
+            }
+            if flex {
+                w.write_tagged_fields(req.members[i].tagged_fields)?
+            }
+        }
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `LeaveGroupRequest` for `version` (0–5).
+pub fn LeaveGroupRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> LeaveGroupRequest fails { Error } {
+    check_leave_group_version(version)?
+    let flex: bool = version >= LEAVE_GROUP_FLEXIBLE_VERSION
+    let group_id: str = cur.read_flex_string(src, flex)?
+    let member_id: str = if version <= 2 { cur.read_string(src)? } else { "" }
+    let members: Vec<LeaveGroupMemberIdentity> = if version >= 3 {
+        let count: u64 = cur.read_flex_array_len(src, flex)?
+        let out: Vec<LeaveGroupMemberIdentity> = Vec.with_capacity<LeaveGroupMemberIdentity>(safe_array_cap(count, 2, cur.remaining(src)))
+        for _ in 0..count {
+            let mid: str = cur.read_flex_string(src, flex)?
+            let gid: Option<str> = cur.read_flex_nullable_string(src, flex)?
+            let reason: Option<str> = if version >= 5 { cur.read_compact_nullable_string(src)? } else { .None }
+            let mtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            out.push(LeaveGroupMemberIdentity {
+                member_id: mid,
+                group_instance_id: gid,
+                reason,
+                tagged_fields: mtags,
+            })
+        }
+        out
+    } else {
+        []
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    LeaveGroupRequest { group_id, member_id, members, tagged_fields }
+}
+
+/// Encodes `LeaveGroupResponse` for `version` (0–5).
+pub fn LeaveGroupResponse.encode(resp: LeaveGroupResponse, version: i16, mut w: Writer) fails { Error } {
+    check_leave_group_version(version)?
+    let flex: bool = version >= LEAVE_GROUP_FLEXIBLE_VERSION
+    if version >= 1 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_i16(resp.error_code)
+    if version >= 3 {
+        w.write_flex_array_len(resp.members.len(), flex)?
+        for i in 0..resp.members.len() {
+            w.write_flex_string(resp.members[i].member_id, flex)?
+            w.write_flex_nullable_string(resp.members[i].group_instance_id, flex)?
+            w.write_i16(resp.members[i].error_code)
+            if flex {
+                w.write_tagged_fields(resp.members[i].tagged_fields)?
+            }
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `LeaveGroupResponse` for `version` (0–5).
+pub fn LeaveGroupResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> LeaveGroupResponse fails { Error } {
+    check_leave_group_version(version)?
+    let flex: bool = version >= LEAVE_GROUP_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { 0 }
+    let error_code: i16 = cur.read_i16(src)?
+    let members: Vec<LeaveGroupMemberResponse> = if version >= 3 {
+        let count: u64 = cur.read_flex_array_len(src, flex)?
+        let out: Vec<LeaveGroupMemberResponse> = Vec.with_capacity<LeaveGroupMemberResponse>(safe_array_cap(count, 4, cur.remaining(src)))
+        for _ in 0..count {
+            let mid: str = cur.read_flex_string(src, flex)?
+            let gid: Option<str> = cur.read_flex_nullable_string(src, flex)?
+            let ec: i16 = cur.read_i16(src)?
+            let mtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            out.push(LeaveGroupMemberResponse {
+                member_id: mid,
+                group_instance_id: gid,
+                error_code: ec,
+                tagged_fields: mtags,
+            })
+        }
+        out
+    } else {
+        []
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    LeaveGroupResponse { throttle_time_ms, error_code, members, tagged_fields }
+}

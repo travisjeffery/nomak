@@ -1,0 +1,165 @@
+namespace nomak.protocol
+
+/// Supported `CreatePartitions` (key 37) version bounds.
+pub const CREATE_PARTITIONS_MIN_VERSION: i16 = 0
+pub const CREATE_PARTITIONS_MAX_VERSION: i16 = 3
+pub const CREATE_PARTITIONS_FLEXIBLE_VERSION: i16 = 2
+
+/// Manual broker replica assignment for one newly added partition.
+@derive(Eq)
+pub struct CreatePartitionsAssignment {
+    pub broker_ids: Vec<i32> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One topic partition expansion specification in `CreatePartitionsRequest`.
+@derive(Eq)
+pub struct CreatePartitionsTopic {
+    pub name: str
+    pub count: i32
+    pub assignments: Option<Vec<CreatePartitionsAssignment>> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `CreatePartitionsRequest` (API key 37, versions 0–3).
+@derive(Eq)
+pub struct CreatePartitionsRequest {
+    pub topics: Vec<CreatePartitionsTopic> = []
+    pub timeout_ms: i32 = 30000
+    pub validate_only: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-topic outcome in `CreatePartitionsResponse`.
+@derive(Eq)
+pub struct CreatePartitionsTopicResult {
+    pub name: str
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `CreatePartitionsResponse` (API key 37, versions 0–3).
+@derive(Eq)
+pub struct CreatePartitionsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub results: Vec<CreatePartitionsTopicResult> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_create_partitions_version(version: i16) fails { Error } {
+    if version < CREATE_PARTITIONS_MIN_VERSION || version > CREATE_PARTITIONS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.CreatePartitions.code(),
+            version,
+            min: CREATE_PARTITIONS_MIN_VERSION,
+            max: CREATE_PARTITIONS_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `CreatePartitionsRequest` for `version` (0–3).
+pub fn CreatePartitionsRequest.encode(req: CreatePartitionsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_create_partitions_version(version)?
+    let flex: bool = version >= CREATE_PARTITIONS_FLEXIBLE_VERSION
+    w.write_flex_array_len(req.topics.len(), flex)?
+    for i in 0..req.topics.len() {
+        let t: CreatePartitionsTopic = req.topics[i]
+        w.write_flex_string(t.name, flex)?
+        w.write_i32(t.count)
+        match t.assignments {
+            .None => w.write_flex_nullable_array_len(.None, flex)?
+            .Some(asgns) => {
+                w.write_flex_nullable_array_len(.Some(asgns.len()), flex)?
+                for j in 0..asgns.len() {
+                    w.write_flex_array_len(asgns[j].broker_ids.len(), flex)?
+                    for k in 0..asgns[j].broker_ids.len() {
+                        w.write_i32(asgns[j].broker_ids[k])
+                    }
+                    if flex {
+                        w.write_tagged_fields(asgns[j].tagged_fields)?
+                    }
+                }
+            }
+        }
+        if flex {
+            w.write_tagged_fields(t.tagged_fields)?
+        }
+    }
+    w.write_i32(req.timeout_ms)
+    w.write_bool(req.validate_only)
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `CreatePartitionsRequest` for `version` (0–3).
+pub fn CreatePartitionsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> CreatePartitionsRequest fails { Error } {
+    check_create_partitions_version(version)?
+    let flex: bool = version >= CREATE_PARTITIONS_FLEXIBLE_VERSION
+    let tcount: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<CreatePartitionsTopic> = Vec.with_capacity<CreatePartitionsTopic>(safe_array_cap(tcount, 6, cur.remaining(src)))
+    for _ in 0..tcount {
+        let name: str = cur.read_flex_string(src, flex)?
+        let count: i32 = cur.read_i32(src)?
+        let assignments: Option<Vec<CreatePartitionsAssignment>> = match cur.read_flex_nullable_array_len(src, flex)? {
+            .None => .None
+            .Some(acount) => {
+                let out: Vec<CreatePartitionsAssignment> = Vec.with_capacity<CreatePartitionsAssignment>(safe_array_cap(acount, 1, cur.remaining(src)))
+                for _ in 0..acount {
+                    let bcount: u64 = cur.read_flex_array_len(src, flex)?
+                    let broker_ids: Vec<i32> = Vec.with_capacity<i32>(safe_array_cap(bcount, 4, cur.remaining(src)))
+                    for _ in 0..bcount {
+                        broker_ids.push(cur.read_i32(src)?)
+                    }
+                    let atags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+                    out.push(CreatePartitionsAssignment { broker_ids, tagged_fields: atags })
+                }
+                .Some(out)
+            }
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(CreatePartitionsTopic { name, count, assignments, tagged_fields: ttags })
+    }
+    let timeout_ms: i32 = cur.read_i32(src)?
+    let validate_only: bool = cur.read_bool(src)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    CreatePartitionsRequest { topics, timeout_ms, validate_only, tagged_fields }
+}
+
+/// Encodes `CreatePartitionsResponse` for `version` (0–3).
+pub fn CreatePartitionsResponse.encode(resp: CreatePartitionsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_create_partitions_version(version)?
+    let flex: bool = version >= CREATE_PARTITIONS_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    w.write_flex_array_len(resp.results.len(), flex)?
+    for i in 0..resp.results.len() {
+        w.write_flex_string(resp.results[i].name, flex)?
+        w.write_i16(resp.results[i].error_code)
+        w.write_flex_nullable_string(resp.results[i].error_message, flex)?
+        if flex {
+            w.write_tagged_fields(resp.results[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `CreatePartitionsResponse` for `version` (0–3).
+pub fn CreatePartitionsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> CreatePartitionsResponse fails { Error } {
+    check_create_partitions_version(version)?
+    let flex: bool = version >= CREATE_PARTITIONS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let rcount: u64 = cur.read_flex_array_len(src, flex)?
+    let results: Vec<CreatePartitionsTopicResult> = Vec.with_capacity<CreatePartitionsTopicResult>(safe_array_cap(rcount, 4, cur.remaining(src)))
+    for _ in 0..rcount {
+        let name: str = cur.read_flex_string(src, flex)?
+        let error_code: i16 = cur.read_i16(src)?
+        let error_message: Option<str> = cur.read_flex_nullable_string(src, flex)?
+        let rtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        results.push(CreatePartitionsTopicResult { name, error_code, error_message, tagged_fields: rtags })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    CreatePartitionsResponse { throttle_time_ms, results, tagged_fields }
+}

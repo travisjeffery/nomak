@@ -1401,7 +1401,7 @@ priv fn encode_cluster_reply(
 }
 
 priv fn dispatch_clustered_payload(
-    broker: Broker,
+    mut broker: Broker,
     mut raft_node: nomak.raft.Node,
     cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
     member_ids: Vec<i32>,
@@ -1409,6 +1409,7 @@ priv fn dispatch_clustered_payload(
     payload: [u8],
     max_frame_size: u64,
     deadline_ns: u64,
+    now_ms: i64,
 ) -> ClusterFrameDispatch needs { std.sys.Fs } {
     let decoded_res: Result<nomak.protocol.DecodedRequest, nomak.protocol.Error> = try {
         .Ok(nomak.protocol.decode_request_payload(payload)?)
@@ -1449,6 +1450,7 @@ priv fn dispatch_clustered_payload(
 
     let cid: i32 = req.header.correlation_id
     let ver: i16 = req.header.request_api_version
+    let client_id: str = req.header.client_id ?? ""
 
     match req.body {
         .ApiVersions(r) => {
@@ -1845,18 +1847,227 @@ priv fn dispatch_clustered_payload(
             }
             return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.ListOffsets(broker.handle_list_offsets(r, ver)), max_frame_size)
         }
+        .FindCoordinator(r) => {
+            return encode_cluster_reply(
+                cid,
+                ver,
+                nomak.protocol.ResponseBody.FindCoordinator(broker.handle_find_coordinator_clustered(
+                    r,
+                    ver,
+                    cluster_brokers,
+                    raft_node.leader_id(),
+                )),
+                max_frame_size,
+            )
+        }
+        .DescribeCluster(r) => {
+            return encode_cluster_reply(
+                cid,
+                ver,
+                nomak.protocol.ResponseBody.DescribeCluster(broker.handle_describe_cluster_clustered(
+                    r,
+                    ver,
+                    cluster_brokers,
+                    raft_node.leader_id(),
+                )),
+                max_frame_size,
+            )
+        }
+        .DescribeConfigs(r) => {
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DescribeConfigs(broker.handle_describe_configs(r, ver)), max_frame_size)
+        }
+        .DeleteTopics(r) => {
+            if !raft_node.is_leader() {
+                let resps: Vec<nomak.protocol.DeletableTopicResult> = []
+                if ver >= 6 {
+                    for i in 0..r.topics.len() {
+                        resps.push(nomak.protocol.DeletableTopicResult {
+                            name: r.topics[i].name.clone(),
+                            topic_id: r.topics[i].topic_id,
+                            error_code: nomak.protocol.ErrorCode.NotController.code(),
+                            error_message: .Some("not controller"),
+                        })
+                    }
+                } else {
+                    for i in 0..r.topic_names.len() {
+                        resps.push(nomak.protocol.DeletableTopicResult {
+                            name: .Some(r.topic_names[i].clone()),
+                            topic_id: nomak.protocol.Uuid.zero(),
+                            error_code: nomak.protocol.ErrorCode.NotController.code(),
+                            error_message: .Some("not controller"),
+                        })
+                    }
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DeleteTopics(nomak.protocol.DeleteTopicsResponse { throttle_time_ms: 0, responses: resps }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DeleteTopics(broker.handle_delete_topics(r, ver)), max_frame_size)
+        }
+        .CreatePartitions(r) => {
+            if !raft_node.is_leader() {
+                let resps: Vec<nomak.protocol.CreatePartitionsTopicResult> = Vec.with_capacity<nomak.protocol.CreatePartitionsTopicResult>(r.topics.len())
+                for i in 0..r.topics.len() {
+                    resps.push(nomak.protocol.CreatePartitionsTopicResult {
+                        name: r.topics[i].name.clone(),
+                        error_code: nomak.protocol.ErrorCode.NotController.code(),
+                        error_message: .Some("not controller"),
+                    })
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.CreatePartitions(nomak.protocol.CreatePartitionsResponse { throttle_time_ms: 0, results: resps }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.CreatePartitions(broker.handle_create_partitions(r, ver)), max_frame_size)
+        }
+        .AlterConfigs(r) => {
+            if !raft_node.is_leader() {
+                let resps: Vec<nomak.protocol.AlterConfigsResourceResponse> = Vec.with_capacity<nomak.protocol.AlterConfigsResourceResponse>(r.resources.len())
+                for i in 0..r.resources.len() {
+                    resps.push(nomak.protocol.AlterConfigsResourceResponse {
+                        error_code: nomak.protocol.ErrorCode.NotController.code(),
+                        error_message: .Some("not controller"),
+                        resource_type: r.resources[i].resource_type,
+                        resource_name: r.resources[i].resource_name.clone(),
+                    })
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.AlterConfigs(nomak.protocol.AlterConfigsResponse { throttle_time_ms: 0, responses: resps }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.AlterConfigs(broker.handle_alter_configs(r, ver)), max_frame_size)
+        }
+        .IncrementalAlterConfigs(r) => {
+            if !raft_node.is_leader() {
+                let resps: Vec<nomak.protocol.AlterConfigsResourceResponse> = Vec.with_capacity<nomak.protocol.AlterConfigsResourceResponse>(r.resources.len())
+                for i in 0..r.resources.len() {
+                    resps.push(nomak.protocol.AlterConfigsResourceResponse {
+                        error_code: nomak.protocol.ErrorCode.NotController.code(),
+                        error_message: .Some("not controller"),
+                        resource_type: r.resources[i].resource_type,
+                        resource_name: r.resources[i].resource_name.clone(),
+                    })
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.IncrementalAlterConfigs(nomak.protocol.IncrementalAlterConfigsResponse { throttle_time_ms: 0, responses: resps }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.IncrementalAlterConfigs(broker.handle_incremental_alter_configs(r, ver)), max_frame_size)
+        }
+        .InitProducerId(r) => {
+            if !raft_node.is_leader() {
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.InitProducerId(nomak.protocol.InitProducerIdResponse {
+                    error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.InitProducerId(broker.handle_init_producer_id(r, ver)), max_frame_size)
+        }
+        .JoinGroup(r) => {
+            if !raft_node.is_leader() {
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.JoinGroup(nomak.protocol.JoinGroupResponse {
+                    error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.JoinGroup(broker.handle_join_group(r, client_id, "127.0.0.1", ver, now_ms)), max_frame_size)
+        }
+        .SyncGroup(r) => {
+            if !raft_node.is_leader() {
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.SyncGroup(nomak.protocol.SyncGroupResponse {
+                    error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.SyncGroup(broker.handle_sync_group(r, now_ms)), max_frame_size)
+        }
+        .Heartbeat(r) => {
+            if !raft_node.is_leader() {
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.Heartbeat(nomak.protocol.HeartbeatResponse {
+                    error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.Heartbeat(broker.handle_heartbeat(r, now_ms)), max_frame_size)
+        }
+        .LeaveGroup(r) => {
+            if !raft_node.is_leader() {
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.LeaveGroup(nomak.protocol.LeaveGroupResponse {
+                    error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.LeaveGroup(broker.handle_leave_group(r, ver)), max_frame_size)
+        }
+        .OffsetCommit(r) => {
+            if !raft_node.is_leader() {
+                let topics: Vec<nomak.protocol.OffsetCommitResponseTopic> = Vec.with_capacity<nomak.protocol.OffsetCommitResponseTopic>(r.topics.len())
+                for i in 0..r.topics.len() {
+                    let parts: Vec<nomak.protocol.OffsetCommitResponsePartition> = Vec.with_capacity<nomak.protocol.OffsetCommitResponsePartition>(r.topics[i].partitions.len())
+                    for j in 0..r.topics[i].partitions.len() {
+                        parts.push(nomak.protocol.OffsetCommitResponsePartition {
+                            partition_index: r.topics[i].partitions[j].partition_index,
+                            error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                        })
+                    }
+                    topics.push(nomak.protocol.OffsetCommitResponseTopic { name: r.topics[i].name.clone(), partitions: parts })
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.OffsetCommit(nomak.protocol.OffsetCommitResponse { throttle_time_ms: 0, topics }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.OffsetCommit(broker.handle_offset_commit(r, ver)), max_frame_size)
+        }
+        .OffsetFetch(r) => {
+            if !raft_node.is_leader() {
+                if ver >= 8 {
+                    let groups: Vec<nomak.protocol.OffsetFetchResponseGroup> = Vec.with_capacity<nomak.protocol.OffsetFetchResponseGroup>(r.groups.len())
+                    for i in 0..r.groups.len() {
+                        groups.push(nomak.protocol.OffsetFetchResponseGroup {
+                            group_id: r.groups[i].group_id.clone(),
+                            error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                        })
+                    }
+                    return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.OffsetFetch(nomak.protocol.OffsetFetchResponse { groups }), max_frame_size)
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.OffsetFetch(nomak.protocol.OffsetFetchResponse {
+                    error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.OffsetFetch(broker.handle_offset_fetch(r, ver)), max_frame_size)
+        }
+        .DescribeGroups(r) => {
+            if !raft_node.is_leader() {
+                let groups: Vec<nomak.protocol.DescribedGroup> = Vec.with_capacity<nomak.protocol.DescribedGroup>(r.groups.len())
+                for i in 0..r.groups.len() {
+                    groups.push(nomak.protocol.DescribedGroup {
+                        error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                        group_id: r.groups[i].clone(),
+                    })
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DescribeGroups(nomak.protocol.DescribeGroupsResponse { groups }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DescribeGroups(broker.handle_describe_groups(r, ver)), max_frame_size)
+        }
+        .ListGroups(r) => {
+            if !raft_node.is_leader() {
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.ListGroups(nomak.protocol.ListGroupsResponse {
+                    error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.ListGroups(broker.handle_list_groups(r, ver)), max_frame_size)
+        }
+        .DeleteGroups(r) => {
+            if !raft_node.is_leader() {
+                let results: Vec<nomak.protocol.DeletableGroupResult> = Vec.with_capacity<nomak.protocol.DeletableGroupResult>(r.groups_names.len())
+                for i in 0..r.groups_names.len() {
+                    results.push(nomak.protocol.DeletableGroupResult {
+                        group_id: r.groups_names[i].clone(),
+                        error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                    })
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DeleteGroups(nomak.protocol.DeleteGroupsResponse { results }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DeleteGroups(broker.handle_delete_groups(r, ver)), max_frame_size)
+        }
     }
 }
 
 priv fn drain_clustered_client_frames(
     mut conn: Conn,
-    broker: Broker,
+    mut broker: Broker,
     mut raft_node: nomak.raft.Node,
     mut pending: Vec<PendingClientOp>,
     cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
     member_ids: Vec<i32>,
     max_frame_size: u64,
     deadline_ns: u64,
+    now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> bool needs { std.sys.Fs } {
     let proposed_any: bool = false
@@ -1870,7 +2081,7 @@ priv fn drain_clustered_client_frames(
             .Ok(.Incomplete { .. }) => break
             .Ok(.Complete { payload_start, payload_end, next_pos }) => {
                 let disp: ClusterFrameDispatch = dispatch_clustered_payload(
-                    broker,
+                    mut broker,
                     mut raft_node,
                     cluster_brokers,
                     member_ids,
@@ -1878,6 +2089,7 @@ priv fn drain_clustered_client_frames(
                     conn.rx.view_range(payload_start, payload_end),
                     max_frame_size,
                     deadline_ns,
+                    now_ms,
                 )
                 conn.rx.consume(next_pos)
                 match disp {
@@ -1911,7 +2123,7 @@ priv fn drain_clustered_client_frames(
 priv fn service_clustered_client_event(
     mut conn: Conn,
     ev: std.sys.PollEvent,
-    broker: Broker,
+    mut broker: Broker,
     mut raft_node: nomak.raft.Node,
     mut poller: std.sys.Poller,
     mut pending: Vec<PendingClientOp>,
@@ -1919,6 +2131,7 @@ priv fn service_clustered_client_event(
     member_ids: Vec<i32>,
     max_frame_size: u64,
     deadline_ns: u64,
+    now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let proposed_any: bool = false
@@ -1942,13 +2155,14 @@ priv fn service_clustered_client_event(
                 .Ok(_) => {
                     if drain_clustered_client_frames(
                         mut conn,
-                        broker,
+                        mut broker,
                         mut raft_node,
                         mut pending,
                         cluster_brokers,
                         member_ids,
                         max_frame_size,
                         deadline_ns,
+                        now_ms,
                         total_requests,
                     ) {
                         proposed_any = true
@@ -2118,6 +2332,8 @@ pub fn ClusterServer.run_until(
         }
 
         let now_ns: u64 = std.sys.Clock.now()
+        let now_ms: i64 = (now_ns / 1_000_000u64).to_i64()
+        let _ = broker.expire_group_members(now_ms)
         let need_raft_flush: bool = false
         let any_client_closed: bool = false
         let any_raft_in_closed: bool = false
@@ -2143,7 +2359,7 @@ pub fn ClusterServer.run_until(
                 if service_clustered_client_event(
                     mut client_conns[cidx],
                     ev,
-                    broker,
+                    mut broker,
                     mut raft_node,
                     mut poller,
                     mut pending,
@@ -2151,6 +2367,7 @@ pub fn ClusterServer.run_until(
                     member_ids,
                     max_frame_size,
                     now_ns + req_timeout_ns,
+                    now_ms,
                     total_requests,
                 ) {
                     need_raft_flush = true
@@ -2208,13 +2425,14 @@ pub fn ClusterServer.run_until(
                         if find_conn_index(client_conns, unblocked[u]) is .Some(cidx) {
                             if drain_clustered_client_frames(
                                 mut client_conns[cidx],
-                                broker,
+                                mut broker,
                                 mut raft_node,
                                 mut pending,
                                 cluster_brokers,
                                 member_ids,
                                 max_frame_size,
                                 tick_now + req_timeout_ns,
+                                (tick_now / 1_000_000u64).to_i64(),
                                 total_requests,
                             ) {
                                 re_proposed = true

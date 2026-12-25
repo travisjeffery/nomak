@@ -1,0 +1,350 @@
+namespace nomak.protocol
+
+/// Supported `OffsetFetch` (key 9) version bounds.
+pub const OFFSET_FETCH_MIN_VERSION: i16 = 1
+pub const OFFSET_FETCH_MAX_VERSION: i16 = 9
+pub const OFFSET_FETCH_FLEXIBLE_VERSION: i16 = 6
+
+/// Topic and partition list selector in `OffsetFetchRequest`.
+@derive(Eq)
+pub struct OffsetFetchRequestTopic {
+    pub name: str
+    pub partition_indexes: Vec<i32> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One group query in `OffsetFetchRequest` (v8+).
+@derive(Eq)
+pub struct OffsetFetchRequestGroup {
+    pub group_id: str
+    pub member_id: Option<str> = .None
+    pub member_epoch: i32 = -1
+    pub topics: Option<Vec<OffsetFetchRequestTopic>> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `OffsetFetchRequest` (API key 9, versions 1–9).
+@derive(Eq)
+pub struct OffsetFetchRequest {
+    pub group_id: str = ""
+    pub topics: Option<Vec<OffsetFetchRequestTopic>> = .None
+    pub groups: Vec<OffsetFetchRequestGroup> = []
+    pub require_stable: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One partition offset entry in `OffsetFetchResponse`.
+@derive(Eq)
+pub struct OffsetFetchResponsePartition {
+    pub partition_index: i32
+    pub committed_offset: i64 = -1
+    pub committed_leader_epoch: i32 = -1
+    pub metadata: Option<str> = .None
+    pub error_code: i16 = 0
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One topic entry in `OffsetFetchResponse`.
+@derive(Eq)
+pub struct OffsetFetchResponseTopic {
+    pub name: str
+    pub partitions: Vec<OffsetFetchResponsePartition> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One group result in `OffsetFetchResponse` (v8+).
+@derive(Eq)
+pub struct OffsetFetchResponseGroup {
+    pub group_id: str
+    pub topics: Vec<OffsetFetchResponseTopic> = []
+    pub error_code: i16 = 0
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `OffsetFetchResponse` (API key 9, versions 1–9).
+@derive(Eq)
+pub struct OffsetFetchResponse {
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<OffsetFetchResponseTopic> = []
+    pub error_code: i16 = 0
+    pub groups: Vec<OffsetFetchResponseGroup> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_offset_fetch_version(version: i16) fails { Error } {
+    if version < OFFSET_FETCH_MIN_VERSION || version > OFFSET_FETCH_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.OffsetFetch.code(),
+            version,
+            min: OFFSET_FETCH_MIN_VERSION,
+            max: OFFSET_FETCH_MAX_VERSION,
+        }
+    }
+}
+
+priv fn encode_offset_fetch_req_topics(
+    topics: Option<Vec<OffsetFetchRequestTopic>>,
+    version: i16,
+    flex: bool,
+    mut w: Writer,
+) fails { Error } {
+    if version == 1 {
+        match topics {
+            .None => w.write_array_len(0)?
+            .Some(ts) => {
+                w.write_array_len(ts.len())?
+                for i in 0..ts.len() {
+                    w.write_string(ts[i].name)?
+                    w.write_array_len(ts[i].partition_indexes.len())?
+                    for j in 0..ts[i].partition_indexes.len() {
+                        w.write_i32(ts[i].partition_indexes[j])
+                    }
+                }
+            }
+        }
+        return
+    }
+    match topics {
+        .None => w.write_flex_nullable_array_len(.None, flex)?
+        .Some(ts) => {
+            w.write_flex_nullable_array_len(.Some(ts.len()), flex)?
+            for i in 0..ts.len() {
+                w.write_flex_string(ts[i].name, flex)?
+                w.write_flex_array_len(ts[i].partition_indexes.len(), flex)?
+                for j in 0..ts[i].partition_indexes.len() {
+                    w.write_i32(ts[i].partition_indexes[j])
+                }
+                if flex {
+                    w.write_tagged_fields(ts[i].tagged_fields)?
+                }
+            }
+        }
+    }
+}
+
+priv fn decode_offset_fetch_req_topics(
+    src: [u8],
+    mut cur: Cursor,
+    version: i16,
+    flex: bool,
+) -> Option<Vec<OffsetFetchRequestTopic>> fails { Error } {
+    let maybe_count: Option<u64> = if version == 1 {
+        .Some(cur.read_array_len(src)?)
+    } else {
+        cur.read_flex_nullable_array_len(src, flex)?
+    }
+    let .Some(tcount) = maybe_count else {
+        return .None
+    }
+    let out: Vec<OffsetFetchRequestTopic> = Vec.with_capacity<OffsetFetchRequestTopic>(safe_array_cap(tcount, 3, cur.remaining(src)))
+    for _ in 0..tcount {
+        let name: str = cur.read_flex_string(src, flex)?
+        let pcount: u64 = cur.read_flex_array_len(src, flex)?
+        let pids: Vec<i32> = Vec.with_capacity<i32>(safe_array_cap(pcount, 4, cur.remaining(src)))
+        for _ in 0..pcount {
+            pids.push(cur.read_i32(src)?)
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        out.push(OffsetFetchRequestTopic { name, partition_indexes: pids, tagged_fields: ttags })
+    }
+    .Some(out)
+}
+
+/// Encodes `OffsetFetchRequest` for `version` (1–9).
+pub fn OffsetFetchRequest.encode(req: OffsetFetchRequest, version: i16, mut w: Writer) fails { Error } {
+    check_offset_fetch_version(version)?
+    let flex: bool = version >= OFFSET_FETCH_FLEXIBLE_VERSION
+    if version <= 7 {
+        w.write_flex_string(req.group_id, flex)?
+        encode_offset_fetch_req_topics(req.topics, version, flex, mut w)?
+    } else {
+        w.write_compact_array_len(req.groups.len())?
+        for i in 0..req.groups.len() {
+            w.write_compact_string(req.groups[i].group_id)?
+            if version >= 9 {
+                w.write_compact_nullable_string(req.groups[i].member_id)?
+                w.write_i32(req.groups[i].member_epoch)
+            }
+            encode_offset_fetch_req_topics(req.groups[i].topics, version, true, mut w)?
+            w.write_tagged_fields(req.groups[i].tagged_fields)?
+        }
+    }
+    if version >= 7 {
+        w.write_bool(req.require_stable)
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `OffsetFetchRequest` for `version` (1–9).
+pub fn OffsetFetchRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> OffsetFetchRequest fails { Error } {
+    check_offset_fetch_version(version)?
+    let flex: bool = version >= OFFSET_FETCH_FLEXIBLE_VERSION
+    let group_id: str = if version <= 7 { cur.read_flex_string(src, flex)? } else { "" }
+    let topics: Option<Vec<OffsetFetchRequestTopic>> = if version <= 7 {
+        decode_offset_fetch_req_topics(src, mut cur, version, flex)?
+    } else {
+        .None
+    }
+    let groups: Vec<OffsetFetchRequestGroup> = if version >= 8 {
+        let gcount: u64 = cur.read_compact_array_len(src)?
+        let out: Vec<OffsetFetchRequestGroup> = Vec.with_capacity<OffsetFetchRequestGroup>(safe_array_cap(gcount, 3, cur.remaining(src)))
+        for _ in 0..gcount {
+            let gid: str = cur.read_compact_string(src)?
+            let member_id: Option<str> = if version >= 9 { cur.read_compact_nullable_string(src)? } else { .None }
+            let member_epoch: i32 = if version >= 9 { cur.read_i32(src)? } else { -1 }
+            let gtopics: Option<Vec<OffsetFetchRequestTopic>> = decode_offset_fetch_req_topics(src, mut cur, version, true)?
+            let gtags: Vec<TaggedField> = cur.read_tagged_fields(src)?
+            out.push(OffsetFetchRequestGroup {
+                group_id: gid,
+                member_id,
+                member_epoch,
+                topics: gtopics,
+                tagged_fields: gtags,
+            })
+        }
+        out
+    } else {
+        []
+    }
+    let require_stable: bool = if version >= 7 { cur.read_bool(src)? } else { false }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    OffsetFetchRequest {
+        group_id,
+        topics,
+        groups,
+        require_stable,
+        tagged_fields,
+    }
+}
+
+priv fn encode_offset_fetch_resp_topics(
+    topics: Vec<OffsetFetchResponseTopic>,
+    version: i16,
+    flex: bool,
+    mut w: Writer,
+) fails { Error } {
+    w.write_flex_array_len(topics.len(), flex)?
+    for i in 0..topics.len() {
+        w.write_flex_string(topics[i].name, flex)?
+        w.write_flex_array_len(topics[i].partitions.len(), flex)?
+        for j in 0..topics[i].partitions.len() {
+            let p: OffsetFetchResponsePartition = topics[i].partitions[j]
+            w.write_i32(p.partition_index)
+            w.write_i64(p.committed_offset)
+            if version >= 5 {
+                w.write_i32(p.committed_leader_epoch)
+            }
+            w.write_flex_nullable_string(p.metadata, flex)?
+            w.write_i16(p.error_code)
+            if flex {
+                w.write_tagged_fields(p.tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(topics[i].tagged_fields)?
+        }
+    }
+}
+
+priv fn decode_offset_fetch_resp_topics(
+    src: [u8],
+    mut cur: Cursor,
+    version: i16,
+    flex: bool,
+) -> Vec<OffsetFetchResponseTopic> fails { Error } {
+    let tcount: u64 = cur.read_flex_array_len(src, flex)?
+    let out: Vec<OffsetFetchResponseTopic> = Vec.with_capacity<OffsetFetchResponseTopic>(safe_array_cap(tcount, 3, cur.remaining(src)))
+    for _ in 0..tcount {
+        let name: str = cur.read_flex_string(src, flex)?
+        let pcount: u64 = cur.read_flex_array_len(src, flex)?
+        let parts: Vec<OffsetFetchResponsePartition> = Vec.with_capacity<OffsetFetchResponsePartition>(safe_array_cap(pcount, 15, cur.remaining(src)))
+        for _ in 0..pcount {
+            let partition_index: i32 = cur.read_i32(src)?
+            let committed_offset: i64 = cur.read_i64(src)?
+            let committed_leader_epoch: i32 = if version >= 5 { cur.read_i32(src)? } else { -1 }
+            let metadata: Option<str> = cur.read_flex_nullable_string(src, flex)?
+            let error_code: i16 = cur.read_i16(src)?
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            parts.push(OffsetFetchResponsePartition {
+                partition_index,
+                committed_offset,
+                committed_leader_epoch,
+                metadata,
+                error_code,
+                tagged_fields: ptags,
+            })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        out.push(OffsetFetchResponseTopic { name, partitions: parts, tagged_fields: ttags })
+    }
+    out
+}
+
+/// Encodes `OffsetFetchResponse` for `version` (1–9).
+pub fn OffsetFetchResponse.encode(resp: OffsetFetchResponse, version: i16, mut w: Writer) fails { Error } {
+    check_offset_fetch_version(version)?
+    let flex: bool = version >= OFFSET_FETCH_FLEXIBLE_VERSION
+    if version >= 3 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    if version <= 7 {
+        encode_offset_fetch_resp_topics(resp.topics, version, flex, mut w)?
+        if version >= 2 {
+            w.write_i16(resp.error_code)
+        }
+    } else {
+        w.write_compact_array_len(resp.groups.len())?
+        for i in 0..resp.groups.len() {
+            w.write_compact_string(resp.groups[i].group_id)?
+            encode_offset_fetch_resp_topics(resp.groups[i].topics, version, true, mut w)?
+            w.write_i16(resp.groups[i].error_code)
+            w.write_tagged_fields(resp.groups[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `OffsetFetchResponse` for `version` (1–9).
+pub fn OffsetFetchResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> OffsetFetchResponse fails { Error } {
+    check_offset_fetch_version(version)?
+    let flex: bool = version >= OFFSET_FETCH_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 3 { cur.read_i32(src)? } else { 0 }
+    if version <= 7 {
+        let topics: Vec<OffsetFetchResponseTopic> = decode_offset_fetch_resp_topics(src, mut cur, version, flex)?
+        let error_code: i16 = if version >= 2 { cur.read_i16(src)? } else { 0 }
+        let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        return OffsetFetchResponse {
+            throttle_time_ms,
+            topics,
+            error_code,
+            groups: [],
+            tagged_fields,
+        }
+    }
+    let gcount: u64 = cur.read_compact_array_len(src)?
+    let groups: Vec<OffsetFetchResponseGroup> = Vec.with_capacity<OffsetFetchResponseGroup>(safe_array_cap(gcount, 5, cur.remaining(src)))
+    for _ in 0..gcount {
+        let gid: str = cur.read_compact_string(src)?
+        let gtopics: Vec<OffsetFetchResponseTopic> = decode_offset_fetch_resp_topics(src, mut cur, version, true)?
+        let error_code: i16 = cur.read_i16(src)?
+        let gtags: Vec<TaggedField> = cur.read_tagged_fields(src)?
+        groups.push(OffsetFetchResponseGroup {
+            group_id: gid,
+            topics: gtopics,
+            error_code,
+            tagged_fields: gtags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = cur.read_tagged_fields(src)?
+    OffsetFetchResponse {
+        throttle_time_ms,
+        topics: [],
+        error_code: 0,
+        groups,
+        tagged_fields,
+    }
+}
