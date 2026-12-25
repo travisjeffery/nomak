@@ -1483,6 +1483,7 @@ priv fn default_topic_configs(b: Broker) -> Vec<(str, str)> {
 priv fn default_broker_configs(b: Broker) -> Vec<(str, str)> {
     [
         ("auto.create.topics.enable", if b.config.auto_create_topics { "true" } else { "false" }),
+        ("broker.id", "${b.config.broker_id}"),
         ("group.max.session.timeout.ms", "$DEFAULT_MAX_SESSION_TIMEOUT_MS"),
         ("group.min.session.timeout.ms", "$DEFAULT_MIN_SESSION_TIMEOUT_MS"),
         ("log.segment.bytes", "${b.config.storage.segment_max_bytes}"),
@@ -2237,6 +2238,19 @@ pub fn Broker.handle_delete_groups(
     resp
 }
 
+/// Handles `OffsetDeleteRequest` (v0) and persists deleted offset removal.
+pub fn Broker.handle_offset_delete(
+    mut b: Broker,
+    req: nomak.protocol.OffsetDeleteRequest,
+    version: i16,
+) -> nomak.protocol.OffsetDeleteResponse needs { std.sys.Fs } {
+    let (resp, changed) = b.group_coordinator.handle_offset_delete(req, version)
+    if changed {
+        b.persist_metadata_quiet()
+    }
+    resp
+}
+
 /// Dispatches a decoded Kafka request against this [[Broker]] at timestamp `now_ms`.
 pub fn Broker.dispatch_request_at(
     mut b: Broker,
@@ -2346,6 +2360,11 @@ pub fn Broker.dispatch_request_at(
             correlation_id: cid,
             api_version: ver,
             body: nomak.protocol.ResponseBody.DeleteGroups(b.handle_delete_groups(r, ver)),
+        }
+        .OffsetDelete(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.OffsetDelete(b.handle_offset_delete(r, ver)),
         }
         .Produce(r) => {
             let acks: i16 = r.acks

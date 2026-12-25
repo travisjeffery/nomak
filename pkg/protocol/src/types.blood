@@ -27,6 +27,7 @@ pub enum ApiKey {
     CreatePartitions
     DeleteGroups
     IncrementalAlterConfigs
+    OffsetDelete
     DescribeCluster
     Unknown { code: i16 }
 }
@@ -58,6 +59,7 @@ pub fn ApiKey.from_i16(code: i16) -> ApiKey {
         37 => ApiKey.CreatePartitions
         42 => ApiKey.DeleteGroups
         44 => ApiKey.IncrementalAlterConfigs
+        47 => ApiKey.OffsetDelete
         60 => ApiKey.DescribeCluster
         _ => ApiKey.Unknown { code }
     }
@@ -90,6 +92,7 @@ pub fn ApiKey.code(k: ApiKey) -> i16 {
         .CreatePartitions => 37
         .DeleteGroups => 42
         .IncrementalAlterConfigs => 44
+        .OffsetDelete => 47
         .DescribeCluster => 60
         .Unknown { code } => code
     }
@@ -167,6 +170,7 @@ pub fn supported_version_range(api_key: ApiKey) -> Option<(i16, i16)> {
         .CreatePartitions => .Some((0, 3))
         .DeleteGroups => .Some((0, 2))
         .IncrementalAlterConfigs => .Some((0, 1))
+        .OffsetDelete => .Some((0, 0))
         .DescribeCluster => .Some((0, 1))
         _ => .None
     }

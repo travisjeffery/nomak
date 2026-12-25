@@ -2055,6 +2055,16 @@ priv fn dispatch_clustered_payload(
             }
             return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DeleteGroups(broker.handle_delete_groups(r, ver)), max_frame_size)
         }
+        .OffsetDelete(r) => {
+            if !raft_node.is_leader() {
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.OffsetDelete(nomak.protocol.OffsetDeleteResponse {
+                    error_code: nomak.protocol.ErrorCode.NotCoordinator.code(),
+                    throttle_time_ms: 0,
+                    topics: [],
+                }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.OffsetDelete(broker.handle_offset_delete(r, ver)), max_frame_size)
+        }
     }
 }
 

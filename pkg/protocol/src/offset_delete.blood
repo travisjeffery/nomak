@@ -1,0 +1,130 @@
+namespace nomak.protocol
+
+/// Supported `OffsetDelete` (key 47) version bounds.
+pub const OFFSET_DELETE_MIN_VERSION: i16 = 0
+pub const OFFSET_DELETE_MAX_VERSION: i16 = 0
+
+/// Partition selector inside `OffsetDeleteRequestTopic`.
+@derive(Copy, Eq)
+pub struct OffsetDeleteRequestPartition {
+    pub partition_index: i32
+}
+
+/// Topic selector inside `OffsetDeleteRequest`.
+@derive(Eq)
+pub struct OffsetDeleteRequestTopic {
+    pub name: str
+    pub partitions: Vec<OffsetDeleteRequestPartition> = []
+}
+
+/// Kafka `OffsetDeleteRequest` (API key 47, version 0).
+@derive(Eq)
+pub struct OffsetDeleteRequest {
+    pub group_id: str
+    pub topics: Vec<OffsetDeleteRequestTopic> = []
+}
+
+/// Per-partition outcome inside `OffsetDeleteResponseTopic`.
+@derive(Copy, Eq)
+pub struct OffsetDeleteResponsePartition {
+    pub partition_index: i32
+    pub error_code: i16 = 0
+}
+
+/// Per-topic outcome inside `OffsetDeleteResponse`.
+@derive(Eq)
+pub struct OffsetDeleteResponseTopic {
+    pub name: str
+    pub partitions: Vec<OffsetDeleteResponsePartition> = []
+}
+
+/// Kafka `OffsetDeleteResponse` (API key 47, version 0).
+@derive(Eq)
+pub struct OffsetDeleteResponse {
+    pub error_code: i16 = 0
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<OffsetDeleteResponseTopic> = []
+}
+
+priv fn check_offset_delete_version(version: i16) fails { Error } {
+    if version < OFFSET_DELETE_MIN_VERSION || version > OFFSET_DELETE_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.OffsetDelete.code(),
+            version,
+            min: OFFSET_DELETE_MIN_VERSION,
+            max: OFFSET_DELETE_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `OffsetDeleteRequest` for `version` (0).
+pub fn OffsetDeleteRequest.encode(req: OffsetDeleteRequest, version: i16, mut w: Writer) fails { Error } {
+    check_offset_delete_version(version)?
+    w.write_string(req.group_id)?
+    w.write_array_len(req.topics.len())?
+    for i in 0..req.topics.len() {
+        let t: OffsetDeleteRequestTopic = req.topics[i]
+        w.write_string(t.name)?
+        w.write_array_len(t.partitions.len())?
+        for j in 0..t.partitions.len() {
+            w.write_i32(t.partitions[j].partition_index)
+        }
+    }
+}
+
+/// Decodes `OffsetDeleteRequest` for `version` (0).
+pub fn OffsetDeleteRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> OffsetDeleteRequest fails { Error } {
+    check_offset_delete_version(version)?
+    let group_id: str = cur.read_string(src)?
+    let tcount: u64 = cur.read_array_len(src)?
+    let topics: Vec<OffsetDeleteRequestTopic> = Vec.with_capacity<OffsetDeleteRequestTopic>(safe_array_cap(tcount, 6, cur.remaining(src)))
+    for _ in 0..tcount {
+        let name: str = cur.read_string(src)?
+        let pcount: u64 = cur.read_array_len(src)?
+        let partitions: Vec<OffsetDeleteRequestPartition> = Vec.with_capacity<OffsetDeleteRequestPartition>(safe_array_cap(pcount, 4, cur.remaining(src)))
+        for _ in 0..pcount {
+            let partition_index: i32 = cur.read_i32(src)?
+            partitions.push(OffsetDeleteRequestPartition { partition_index })
+        }
+        topics.push(OffsetDeleteRequestTopic { name, partitions })
+    }
+    OffsetDeleteRequest { group_id, topics }
+}
+
+/// Encodes `OffsetDeleteResponse` for `version` (0).
+pub fn OffsetDeleteResponse.encode(resp: OffsetDeleteResponse, version: i16, mut w: Writer) fails { Error } {
+    check_offset_delete_version(version)?
+    w.write_i16(resp.error_code)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_array_len(resp.topics.len())?
+    for i in 0..resp.topics.len() {
+        let t: OffsetDeleteResponseTopic = resp.topics[i]
+        w.write_string(t.name)?
+        w.write_array_len(t.partitions.len())?
+        for j in 0..t.partitions.len() {
+            w.write_i32(t.partitions[j].partition_index)
+            w.write_i16(t.partitions[j].error_code)
+        }
+    }
+}
+
+/// Decodes `OffsetDeleteResponse` for `version` (0).
+pub fn OffsetDeleteResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> OffsetDeleteResponse fails { Error } {
+    check_offset_delete_version(version)?
+    let error_code: i16 = cur.read_i16(src)?
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let tcount: u64 = cur.read_array_len(src)?
+    let topics: Vec<OffsetDeleteResponseTopic> = Vec.with_capacity<OffsetDeleteResponseTopic>(safe_array_cap(tcount, 6, cur.remaining(src)))
+    for _ in 0..tcount {
+        let name: str = cur.read_string(src)?
+        let pcount: u64 = cur.read_array_len(src)?
+        let partitions: Vec<OffsetDeleteResponsePartition> = Vec.with_capacity<OffsetDeleteResponsePartition>(safe_array_cap(pcount, 6, cur.remaining(src)))
+        for _ in 0..pcount {
+            let partition_index: i32 = cur.read_i32(src)?
+            let p_err: i16 = cur.read_i16(src)?
+            partitions.push(OffsetDeleteResponsePartition { partition_index, error_code: p_err })
+        }
+        topics.push(OffsetDeleteResponseTopic { name, partitions })
+    }
+    OffsetDeleteResponse { error_code, throttle_time_ms, topics }
+}

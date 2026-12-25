@@ -1,0 +1,49 @@
+name: nomak-compat-cli
+
+services:
+  nomak:
+    image: docker.io/library/debian:bookworm-slim
+    pull_policy: if_not_present
+    command:
+      - /usr/local/bin/nomak
+      - serve
+      - --listen
+      - 0.0.0.0:9092
+      - --advertised-host
+      - nomak
+      - --advertised-port
+      - "9092"
+      - --broker-id
+      - "1"
+      - --cluster-id
+      - nomak-compat-cluster
+      - --data-dir
+      - /var/lib/nomak
+      - --no-auto-create-topics
+    volumes:
+      - ${NOMAK_BIN:-../../nomak}:/usr/local/bin/nomak:ro
+      - nomak-data:/var/lib/nomak
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9092 && exec 3>&-"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  kafka-tools:
+    image: docker.io/apache/kafka:4.0.2@sha256:836cafdad9f4825880d7cf1d5a21202915ae2527bd0ef1c3600c526ed7814d1f
+    pull_policy: if_not_present
+    depends_on:
+      nomak:
+        condition: service_healthy
+    tmpfs:
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+      - /var/lib/kafka/data
+    entrypoint: ["sh", "-c", "sleep infinity"]
+
+volumes:
+  nomak-data:
+
+networks:
+  default:
+    internal: true
