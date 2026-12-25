@@ -1,0 +1,159 @@
+namespace nomak.raft
+
+/// Default minimum election timeout in Raft ticks.
+pub const DEFAULT_ELECTION_TIMEOUT_MIN_TICKS: u64 = 10
+
+/// Default maximum election timeout in Raft ticks (exclusive upper bound = max + 1).
+pub const DEFAULT_ELECTION_TIMEOUT_MAX_TICKS: u64 = 20
+
+/// Default leader heartbeat interval in Raft ticks.
+pub const DEFAULT_HEARTBEAT_INTERVAL_TICKS: u64 = 3
+
+/// Default Raft tick interval in milliseconds for wall-clock event loops.
+pub const DEFAULT_TICK_INTERVAL_MS: u64 = 50
+
+/// Default maximum number of log entries sent in a single `AppendEntries` RPC.
+pub const DEFAULT_MAX_ENTRIES_PER_APPEND: u64 = 64
+
+/// Default maximum binary Raft RPC frame size in bytes (16 MiB).
+pub const DEFAULT_MAX_RPC_FRAME_BYTES: u64 = 16_777_216
+
+/// Cluster peer descriptor identifying a broker's Raft peer endpoint and advertised Kafka endpoint.
+@derive(Eq, std.Json)
+pub struct PeerInfo {
+    pub node_id: i32
+    pub raft_addr: str
+    pub client_host: str = "127.0.0.1"
+    pub client_port: i32 = 9092
+}
+
+/// Configuration for a [[Node]] instance.
+@derive(Eq)
+pub struct Config {
+    pub node_id: i32 = 0
+    pub peers: Vec<PeerInfo> = []
+    pub election_timeout_min_ticks: u64 = DEFAULT_ELECTION_TIMEOUT_MIN_TICKS
+    pub election_timeout_max_ticks: u64 = DEFAULT_ELECTION_TIMEOUT_MAX_TICKS
+    pub heartbeat_interval_ticks: u64 = DEFAULT_HEARTBEAT_INTERVAL_TICKS
+    pub tick_interval_ms: u64 = DEFAULT_TICK_INTERVAL_MS
+    pub max_entries_per_append: u64 = DEFAULT_MAX_ENTRIES_PER_APPEND
+    pub max_rpc_frame_bytes: u64 = DEFAULT_MAX_RPC_FRAME_BYTES
+    /// When true, a newly elected leader appends an empty NoOp entry in its term to immediately
+    /// commit entries from previous terms (Raft paper Section 8).
+    pub append_noop_on_election: bool = true
+    /// Seed mixed with `node_id` for deterministic randomized election timeouts.
+    pub election_seed: u64 = 0x52414654_4e4f4d41u64
+    pub storage: nomak.storage.Config = nomak.storage.Config.default()
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn Config.with_node_id(c: Config, node_id: i32) -> Config {
+    Config { node_id, ..c.clone() }
+}
+
+pub fn Config.with_peers(c: Config, peers: Vec<PeerInfo>) -> Config {
+    Config { peers: peers.clone(), ..c.clone() }
+}
+
+pub fn Config.with_election_timeout_ticks(c: Config, min_ticks: u64, max_ticks: u64) -> Config {
+    Config {
+        election_timeout_min_ticks: min_ticks,
+        election_timeout_max_ticks: max_ticks,
+        ..c.clone()
+    }
+}
+
+pub fn Config.with_heartbeat_interval_ticks(c: Config, heartbeat_interval_ticks: u64) -> Config {
+    Config { heartbeat_interval_ticks, ..c.clone() }
+}
+
+pub fn Config.with_tick_interval_ms(c: Config, tick_interval_ms: u64) -> Config {
+    Config { tick_interval_ms, ..c.clone() }
+}
+
+pub fn Config.with_max_entries_per_append(c: Config, max_entries_per_append: u64) -> Config {
+    Config { max_entries_per_append, ..c.clone() }
+}
+
+pub fn Config.with_append_noop_on_election(c: Config, append_noop_on_election: bool) -> Config {
+    Config { append_noop_on_election, ..c.clone() }
+}
+
+pub fn Config.with_election_seed(c: Config, election_seed: u64) -> Config {
+    Config { election_seed, ..c.clone() }
+}
+
+pub fn Config.with_storage(c: Config, storage: nomak.storage.Config) -> Config {
+    Config { storage, ..c.clone() }
+}
+
+/// Validates Raft cluster membership, timeouts, and nested storage config.
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.node_id < 0 {
+        fail Error.InvalidConfig { reason: "node_id must be non-negative" }
+    }
+    if c.heartbeat_interval_ticks == 0 {
+        fail Error.InvalidConfig { reason: "heartbeat_interval_ticks must be > 0" }
+    }
+    if c.election_timeout_min_ticks <= c.heartbeat_interval_ticks {
+        fail Error.InvalidConfig { reason: "election_timeout_min_ticks must exceed heartbeat_interval_ticks" }
+    }
+    if c.election_timeout_max_ticks < c.election_timeout_min_ticks {
+        fail Error.InvalidConfig { reason: "election_timeout_max_ticks must be >= election_timeout_min_ticks" }
+    }
+    if c.tick_interval_ms == 0 {
+        fail Error.InvalidConfig { reason: "tick_interval_ms must be > 0" }
+    }
+    if c.max_entries_per_append == 0 {
+        fail Error.InvalidConfig { reason: "max_entries_per_append must be > 0" }
+    }
+    if c.max_rpc_frame_bytes < 64 {
+        fail Error.InvalidConfig { reason: "max_rpc_frame_bytes must be >= 64" }
+    }
+    if !c.peers.is_empty() {
+        let seen: Set<i32> = Set.new()
+        let has_self: bool = false
+        for i in 0..c.peers.len() {
+            let p: PeerInfo = c.peers[i]
+            if p.node_id < 0 {
+                fail Error.InvalidConfig { reason: "peer node_id must be non-negative" }
+            }
+            if seen.contains(p.node_id) {
+                fail Error.InvalidConfig { reason: "duplicate peer node_id ${p.node_id}" }
+            }
+            let _ = seen.insert(p.node_id)
+            if p.node_id == c.node_id {
+                has_self = true
+            }
+        }
+        if !has_self {
+            fail Error.InvalidConfig { reason: "peers list must include self node_id ${c.node_id}" }
+        }
+    }
+    try {
+        c.storage.validate()?
+    } catch {
+        e => fail wrap_storage(e)
+    }
+}
+
+/// Returns the sorted list of all cluster member IDs (always containing `c.node_id`).
+pub fn Config.member_ids(c: Config) -> Vec<i32> {
+    if c.peers.is_empty() {
+        return [c.node_id]
+    }
+    let ids: Vec<i32> = Vec.with_capacity<i32>(c.peers.len())
+    for i in 0..c.peers.len() {
+        ids.push(c.peers[i].node_id)
+    }
+    ids.sort()
+    ids
+}
+
+/// Returns the majority quorum size for this cluster (`member_count / 2 + 1`).
+pub fn quorum_size(member_count: u64) -> u64 {
+    member_count / 2 + 1
+}

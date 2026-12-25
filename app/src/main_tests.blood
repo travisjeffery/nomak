@@ -9,7 +9,7 @@ test "cli demo runs cleanly and reports recovered records" {
 }
 
 test "cli dispatch append, info, read, range, and truncate work end-to-end" {
-    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
         assert dispatch(["append", "/cli", "hello"])? == 0
         assert dispatch(["append", "/cli", "world"])? == 0
         assert dispatch(["info", "/cli"])? == 0
@@ -78,13 +78,80 @@ priv layer ImmediateTermSignal: std.sys.Signals needs { std.sys.Signals } {
 }
 
 test "cli serve starts on loopback ephemeral port and exits cleanly on SIGTERM" {
-    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
         provide { ImmediateTermSignal } {
             let rc: u8 = dispatch([
                 "serve",
                 "--listen", "127.0.0.1:0",
                 "--data-dir", "/serve-smoke",
                 "--broker-id", "2",
+            ])?
+            assert rc == 0
+        }
+    }
+}
+
+test "parse_serve_config parses multi-broker Raft cluster flags and validates peer specs" {
+    let cfg: nomak.broker.Config = parse_serve_config([
+        "--listen", "127.0.0.1:9091",
+        "--broker-id", "1",
+        "--cluster-id", "raft-dev",
+        "--data-dir", "/tmp/nomak-node-1",
+        "--raft-listen", "127.0.0.1:19091",
+        "--peers", "1=127.0.0.1:19091@127.0.0.1:9091,2=127.0.0.1:19092@127.0.0.1:9092,3=127.0.0.1:19093@127.0.0.1:9093",
+        "--raft-tick-ms", "25",
+        "--raft-election-min-ticks", "8",
+        "--raft-election-max-ticks", "16",
+        "--raft-heartbeat-ticks", "2",
+        "--raft-request-timeout-ms", "3000",
+    ])?
+    assert cfg.is_clustered()
+    assert cfg.peers.len() == 3
+    assert cfg.peers[0].node_id == 1
+    assert cfg.peers[0].raft_addr == "127.0.0.1:19091"
+    assert cfg.peers[0].client_port == 9091
+    assert cfg.peers[2].node_id == 3
+    assert cfg.peers[2].client_port == 9093
+    assert cfg.raft_tick_interval_ms == 25
+    assert cfg.raft_election_min_ticks == 8
+    assert cfg.raft_election_max_ticks == 16
+    assert cfg.raft_heartbeat_ticks == 2
+    assert cfg.raft_request_timeout_ms == 3000
+
+    // Missing --raft-listen when --peers is given fails validation.
+    let missing_raft: Result<nomak.broker.Config, nomak.broker.Error> = try {
+        .Ok(parse_serve_config([
+            "--broker-id", "1",
+            "--peers", "1=127.0.0.1:19091@127.0.0.1:9091",
+        ])?)
+    } catch {
+        e => .Err(e)
+    }
+    assert missing_raft is .Err(_)
+
+    // Malformed peer entry fails validation.
+    let bad_peers: Result<nomak.broker.Config, nomak.broker.Error> = try {
+        .Ok(parse_serve_config([
+            "--broker-id", "1",
+            "--raft-listen", "127.0.0.1:19091",
+            "--peers", "not-a-peer",
+        ])?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bad_peers is .Err(_)
+}
+
+test "cli serve starts clustered broker on ephemeral ports and exits cleanly on SIGTERM" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
+        provide { ImmediateTermSignal } {
+            let rc: u8 = dispatch([
+                "serve",
+                "--listen", "127.0.0.1:0",
+                "--raft-listen", "127.0.0.1:0",
+                "--broker-id", "1",
+                "--peers", "1=127.0.0.1:19091@127.0.0.1:9091",
+                "--data-dir", "/serve-cluster-smoke",
             ])?
             assert rc == 0
         }

@@ -1,0 +1,234 @@
+namespace nomak.raft
+
+priv fn make_cluster_peers(count: i32) -> Vec<PeerInfo> {
+    let peers: Vec<PeerInfo> = []
+    for i in 0..count {
+        let port: i32 = 19000 + i
+        peers.push(PeerInfo {
+            node_id: i,
+            raft_addr: "127.0.0.1:$port",
+            client_host: "127.0.0.1",
+            client_port: 9092 + i,
+        })
+    }
+    peers
+}
+
+priv fn make_test_nodes(count: i32, append_noop: bool) -> Vec<Node> fails { Error } {
+    let peers: Vec<PeerInfo> = make_cluster_peers(count)
+    let nodes: Vec<Node> = []
+    for i in 0..count {
+        let cfg: Config = Config.default()
+            .with_node_id(i)
+            .with_peers(peers)
+            .with_election_timeout_ticks(6, 12)
+            .with_heartbeat_interval_ticks(2)
+            .with_append_noop_on_election(append_noop)
+        nodes.push(Node.new(cfg)?)
+    }
+    nodes
+}
+
+priv fn deliver_all_in_mem(mut nodes: Vec<Node>, blocked_node: Option<i32>) -> Vec<Vec<LogEntry>> {
+    let applied: Vec<Vec<LogEntry>> = []
+    for _ in 0..nodes.len() {
+        applied.push([])
+    }
+    let queue: Vec<Message> = []
+    for i in 0..nodes.len() {
+        let r: Ready = nodes[i].take_ready()
+        for m in r.messages {
+            queue.push(m.clone())
+        }
+        for c in r.committed_entries {
+            applied[i].push(c.clone())
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let msg: Message = queue[head]
+        head += 1
+        let drop: bool = match blocked_node {
+            .Some(b) => msg.from == b || msg.to == b
+            .None => false
+        }
+        if drop {
+            continue
+        }
+        let target: u64 = msg.to.to_u64()
+        if target < nodes.len() {
+            nodes[target].step(msg)
+            let r: Ready = nodes[target].take_ready()
+            for m in r.messages {
+                queue.push(m.clone())
+            }
+            for c in r.committed_entries {
+                applied[target].push(c.clone())
+            }
+        }
+    }
+    applied
+}
+
+test "single-node raft cluster elects self and commits proposals immediately" {
+    let cfg: Config = Config.default()
+        .with_node_id(1)
+        .with_append_noop_on_election(false)
+    let node: Node = Node.new(cfg)?
+    assert node.role() == Role.Follower
+    let prop_err: Result<(u64, u64), Error> = try {
+        .Ok(node.propose(std.bytes.of_str("nope"))?)
+    } catch {
+        e => .Err(e)
+    }
+    assert prop_err is .Err(Error.NotLeader { leader_id: .None })
+
+    node.start_election()
+    assert node.is_leader()
+    assert node.current_term() == 1
+    assert node.leader_id() == .Some(1)
+
+    let (idx, term) = node.propose(std.bytes.of_str("hello-raft"))?
+    assert idx == 1
+    assert term == 1
+    assert node.commit_index() == 1
+
+    let ready: Ready = node.take_ready()
+    assert ready.hard_state_changed
+    assert ready.new_entries.len() == 1
+    assert ready.committed_entries.len() == 1
+    assert ready.committed_entries[0].data == std.bytes.of_str("hello-raft")
+    assert ready.messages.is_empty()
+}
+
+test "3-node raft cluster elects one leader, replicates entries, handles failover, and catches up rejoined node" {
+    let nodes: Vec<Node> = make_test_nodes(3, true)?
+
+    // Node 0 triggers election and wins term 1
+    nodes[0].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+
+    assert nodes[0].is_leader()
+    assert nodes[0].current_term() == 1
+    assert nodes[1].role() == Role.Follower && nodes[1].leader_id() == .Some(0)
+    assert nodes[2].role() == Role.Follower && nodes[2].leader_id() == .Some(0)
+    // Election NoOp entry (index 1) is committed on all 3 nodes
+    assert nodes[0].commit_index() == 1
+    assert nodes[1].commit_index() == 1
+    assert nodes[2].commit_index() == 1
+
+    // Propose two commands on leader 0
+    let (i1, t1) = nodes[0].propose(std.bytes.of_str("create-topic:events"))?
+    let (i2, t2) = nodes[0].propose(std.bytes.of_str("produce:events:0"))?
+    assert i1 == 2 && t1 == 1
+    assert i2 == 3 && t2 == 1
+    let _ = deliver_all_in_mem(mut nodes, .None)
+
+    for i in 0..3u64 {
+        assert nodes[i].commit_index() == 3
+        assert nodes[i].last_log_index() == 3
+    }
+
+    // Partition node 0 away; node 1 wins election in term 2 with node 2's vote
+    nodes[1].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .Some(0))
+    assert nodes[1].is_leader()
+    assert nodes[1].current_term() == 2
+    assert nodes[2].leader_id() == .Some(1)
+    assert nodes[1].commit_index() == 4 // includes term-2 election NoOp
+
+    // Old leader 0 proposes while partitioned -> must NOT commit (only 1/3 replicas!)
+    let (stale_idx, stale_term) = nodes[0].propose(std.bytes.of_str("stale-uncommitted"))?
+    assert stale_idx == 4 && stale_term == 1
+    let _ = deliver_all_in_mem(mut nodes, .Some(0))
+    assert nodes[0].commit_index() == 3
+
+    // New leader 1 proposes on majority {1, 2} -> commits at index 5!
+    let (i5, t5) = nodes[1].propose(std.bytes.of_str("produce:events:1"))?
+    assert i5 == 5 && t5 == 2
+    let _ = deliver_all_in_mem(mut nodes, .Some(0))
+    assert nodes[1].commit_index() == 5
+    assert nodes[2].commit_index() == 5
+
+    // Heal partition: leader 1 heartbeats; node 0 steps down, truncates stale index 4, and catches up!
+    for _ in 0..3u64 {
+        nodes[1].tick()
+    }
+    let _ = deliver_all_in_mem(mut nodes, .None)
+
+    assert nodes[0].role() == Role.Follower
+    assert nodes[0].current_term() == 2
+    assert nodes[0].leader_id() == .Some(1)
+    assert nodes[0].commit_index() == 5
+    assert nodes[0].entries() == nodes[1].entries()
+    assert nodes[2].entries() == nodes[1].entries()
+}
+
+test "raft figure 8 safety: leader never directly commits previous-term entry by quorum count" {
+    let nodes: Vec<Node> = make_test_nodes(3, false)?
+
+    // Term 1: node 0 becomes leader and appends entry 1 (term 1), replicated ONLY to node 0 (node 1 & 2 blocked)
+    nodes[0].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+    assert nodes[0].is_leader() && nodes[0].current_term() == 1
+
+    // Partition node 2 and node 1 before proposing on node 0
+    let _ = nodes[0].propose(std.bytes.of_str("t1-entry"))?
+    // Drain messages without delivering so only node 0 has index 1 (term 1)
+    let _ = nodes[0].take_ready()
+    assert nodes[0].last_log_index() == 1 && nodes[0].commit_index() == 0
+
+    // Advance node 1 and node 2 to term 2 (node 1 wins term 2 without index 1), then node 0 starts term 3
+    nodes[1].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .Some(0))
+    assert nodes[1].is_leader() && nodes[1].current_term() == 2
+
+    // Node 0 starts term 3 and wins vote from node 2 (its log (1,1) is more up-to-date than node 2's (0,0)!)
+    nodes[0].start_election() // term 2
+    let _ = nodes[0].take_ready()
+    nodes[0].start_election() // term 3
+    let _ = deliver_all_in_mem(mut nodes, .Some(1))
+    assert nodes[0].is_leader() && nodes[0].current_term() == 3
+
+    // Node 0 replicated entry 1 (term 1) to node 2 (now on 2/3 nodes: {0, 2}),
+    // BUT because entry 1 has term 1 != current_term 3, commit_index MUST stay 0!
+    assert nodes[2].last_log_index() == 1
+    assert nodes[2].term_at(1) == 1
+    assert nodes[0].commit_index() == 0
+
+    // Once node 0 appends and replicates a term-3 entry (index 2), BOTH index 1 and 2 commit!
+    let _ = nodes[0].propose(std.bytes.of_str("t3-entry"))?
+    let _ = deliver_all_in_mem(mut nodes, .Some(1))
+    assert nodes[0].commit_index() == 2
+    assert nodes[2].commit_index() == 2
+}
+
+test "stale reordered AppendEntries heartbeat never truncates matching follower suffix" {
+    let nodes: Vec<Node> = make_test_nodes(3, false)?
+    nodes[0].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+
+    let _ = nodes[0].propose(std.bytes.of_str("a"))?
+    let _ = nodes[0].propose(std.bytes.of_str("b"))?
+    let _ = deliver_all_in_mem(mut nodes, .None)
+    assert nodes[1].last_log_index() == 2
+
+    // Deliver an outdated/reordered AppendEntries containing only entry 1
+    nodes[1].step(Message {
+        from: 0,
+        to: 1,
+        payload: MessagePayload.AppendEntriesReq {
+            req: AppendEntriesRequest {
+                term: 1,
+                leader_id: 0,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: [LogEntry { index: 1, term: 1, data: std.bytes.of_str("a") }],
+                leader_commit: 1,
+            },
+        },
+    })
+    // Follower MUST keep entry 2 intact!
+    assert nodes[1].last_log_index() == 2
+    assert nodes[1].entry_at(2) == .Some(LogEntry { index: 2, term: 1, data: std.bytes.of_str("b") })
+}

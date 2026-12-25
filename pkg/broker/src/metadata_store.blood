@@ -23,6 +23,7 @@ pub struct PersistedMetadata {
     pub version: u32 = METADATA_FORMAT_VERSION
     pub broker_id: i32 = DEFAULT_BROKER_ID
     pub cluster_id: str = DEFAULT_CLUSTER_ID
+    pub last_applied_raft_index: u64 = 0
     pub topics: Vec<PersistedTopic> = []
 }
 

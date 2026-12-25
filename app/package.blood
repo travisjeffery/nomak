@@ -4,10 +4,11 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "nomak.main"
-    caps: [.Env, .Fs, .Net, .Process, .Stdio]
-    test_caps: [.Env, .Fs, .Net, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
     deps: [
         Dep { name: "nomak.storage", caps: [.Fs] }
-        Dep { name: "nomak.broker", caps: [.Fs, .Net] }
+        Dep { name: "nomak.raft", caps: [.Fs] }
+        Dep { name: "nomak.broker", caps: [.Clock, .Fs, .Net] }
     ]
 }

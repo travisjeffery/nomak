@@ -6,6 +6,7 @@ pub enum Error {
     InvalidConfig { reason: str }
     Storage { error: nomak.storage.Error }
     Protocol { error: nomak.protocol.Error }
+    Raft { error: nomak.raft.Error }
     CorruptMetadata { path: str, reason: str }
     Io { kind: std.sys.IoKind, path: str }
 }
@@ -21,6 +22,9 @@ impl std.Show for Error {
             }
             .Protocol { error } => {
                 out.push("protocol error: $error")
+            }
+            .Raft { error } => {
+                out.push("raft error: $error")
             }
             .CorruptMetadata { path, reason } => {
                 out.push("corrupt broker metadata ($path): $reason")
@@ -42,4 +46,8 @@ priv fn wrap_storage(e: nomak.storage.Error) -> Error {
 
 priv fn wrap_protocol(e: nomak.protocol.Error) -> Error {
     Error.Protocol { error: e.clone() }
+}
+
+priv fn wrap_raft(e: nomak.raft.Error) -> Error {
+    Error.Raft { error: e.clone() }
 }

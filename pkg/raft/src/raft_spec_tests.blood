@@ -1,0 +1,1418 @@
+namespace nomak.raft
+
+/// Compact model representation of a Raft log entry for `verify.spec` exhaustive BFS.
+@derive(Copy, Eq, Hash)
+priv struct ModelEntry {
+    term: u64
+    cmd: u8
+}
+
+/// Abstract per-node Raft state checked by `verify.spec`.
+@derive(Eq, Hash)
+priv struct ModelNode {
+    role: Role
+    term: u64
+    voted_for: Option<u8>
+    votes: u8
+    log: Vec<ModelEntry>
+    commit_index: u64
+}
+
+/// Compact in-flight RPC message in the bounded Raft network model.
+@derive(Copy, Eq, Hash)
+priv enum ModelMsgKind {
+    ReqVote { term: u64, last_idx: u64, last_term: u64 }
+    VoteResp { term: u64, granted: bool }
+    AppendReq { term: u64, prev_idx: u64, prev_term: u64, has_entry: bool, entry_term: u64, entry_cmd: u8, leader_commit: u64 }
+    AppendResp { term: u64, success: bool, match_index: u64 }
+}
+
+@derive(Eq, Hash)
+priv struct ModelMsg {
+    from: u8
+    to: u8
+    kind: ModelMsgKind
+}
+
+/// Global 3-node Raft cluster model state, including ghost history proving Election Safety
+/// and Leader Completeness across all terms ever elected.
+@derive(Eq, Hash)
+priv struct RaftClusterState {
+    n0: ModelNode
+    n1: ModelNode
+    n2: ModelNode
+    /// Ghost record of the unique leader ever elected in term 1, 2, 3 (None if none yet).
+    leader_t1: Option<u8>
+    leader_t2: Option<u8>
+    /// Ghost flag tripped if two distinct leaders are ever elected in the same term.
+    election_safety_broken: bool
+    /// Ghost committed log prefix: index `i` (0-based) holds the committed entry at Raft index `i + 1`.
+    committed: Vec<ModelEntry>
+    /// Ghost flag tripped if a leader is elected without all previously committed entries.
+    leader_completeness_broken: bool
+    /// Bounded deduplicated in-flight network messages.
+    net: Vec<ModelMsg>
+}
+
+/// Bounded Raft cluster actions explored exhaustively by `Spec.explore` and replayed on real `Node`s by `Spec.conform`.
+@derive(Copy, Eq, Hash)
+priv enum RaftAction {
+    StartElection { node: u8 }
+    Propose { node: u8, cmd: u8 }
+    Deliver { idx: u8 }
+    Drop { idx: u8 }
+}
+
+@derive(Copy)
+priv struct RaftSafetyModel {
+    max_term: u64
+    max_log_len: u64
+    max_net: u64
+}
+
+/// Intentionally broken mutant that allows a node to vote for a second candidate in the same term.
+@derive(Copy)
+priv struct BrokenDoubleVoteModel {
+    max_term: u64
+    max_log_len: u64
+    max_net: u64
+}
+
+/// Intentionally broken mutant that skips the Raft Section 5.4.1 up-to-date log check in RequestVote.
+@derive(Copy)
+priv struct BrokenStaleLeaderModel {
+    max_term: u64
+    max_log_len: u64
+    max_net: u64
+}
+
+priv fn empty_model_node() -> ModelNode {
+    ModelNode {
+        role: Role.Follower,
+        term: 0,
+        voted_for: .None,
+        votes: 0u8,
+        log: [],
+        commit_index: 0,
+    }
+}
+
+priv fn initial_cluster_state() -> RaftClusterState {
+    RaftClusterState {
+        n0: empty_model_node(),
+        n1: empty_model_node(),
+        n2: empty_model_node(),
+        leader_t1: .None,
+        leader_t2: .None,
+        election_safety_broken: false,
+        committed: [],
+        leader_completeness_broken: false,
+        net: [],
+    }
+}
+
+priv fn get_node(s: RaftClusterState, id: u8) -> ModelNode {
+    if id == 0u8 { s.n0.clone() } else if id == 1u8 { s.n1.clone() } else { s.n2.clone() }
+}
+
+priv fn set_node(s: RaftClusterState, id: u8, node: ModelNode) -> RaftClusterState {
+    if id == 0u8 {
+        RaftClusterState { n0: node.clone(), ..s.clone() }
+    } else if id == 1u8 {
+        RaftClusterState { n1: node.clone(), ..s.clone() }
+    } else {
+        RaftClusterState { n2: node.clone(), ..s.clone() }
+    }
+}
+
+priv fn node_term_at(n: ModelNode, idx: u64) -> u64 {
+    if idx == 0 || idx > n.log.len() { 0 } else { n.log[idx - 1].term }
+}
+
+priv fn vote_bit(id: u8) -> u8 {
+    if id == 0u8 { 1u8 } else if id == 1u8 { 2u8 } else { 4u8 }
+}
+
+priv fn popcount3(mask: u8) -> u64 {
+    let c: u64 = 0
+    if (mask & 1u8) != 0u8 { c += 1 }
+    if (mask & 2u8) != 0u8 { c += 1 }
+    if (mask & 4u8) != 0u8 { c += 1 }
+    c
+}
+
+priv fn msg_order_key(m: ModelMsg) -> u64 {
+    let kind_tag: u64 = match m.kind {
+        .ReqVote { term, last_idx, last_term } => 0u64 * 1000000 + term * 1000 + last_term * 10 + last_idx
+        .VoteResp { term, granted } => 1u64 * 1000000 + term * 1000 + (if granted { 1u64 } else { 0u64 })
+        .AppendReq { term, prev_idx, has_entry, entry_cmd, leader_commit, .. } => {
+            2u64 * 1000000 + term * 1000 + prev_idx * 100 + (if has_entry { 10u64 } else { 0u64 }) + entry_cmd.to_u64() * 2 + leader_commit
+        }
+        .AppendResp { term, success, match_index } => {
+            3u64 * 1000000 + term * 1000 + (if success { 100u64 } else { 0u64 }) + match_index
+        }
+    }
+    (m.from.to_u64() * 16 + m.to.to_u64()) * 10_000_000 + kind_tag
+}
+
+priv fn push_unique_msg(mut net: Vec<ModelMsg>, msg: ModelMsg, max_net: u64) {
+    if net.len() >= max_net {
+        return
+    }
+    let key: u64 = msg_order_key(msg)
+    for i in 0..net.len() {
+        if net[i] == msg {
+            return
+        }
+    }
+    // Insert in canonical sorted order so equivalent message multisets collapse to one BFS state.
+    let out: Vec<ModelMsg> = Vec.with_capacity<ModelMsg>(net.len() + 1)
+    let inserted: bool = false
+    for i in 0..net.len() {
+        if !inserted && key < msg_order_key(net[i]) {
+            out.push(msg.clone())
+            inserted = true
+        }
+        out.push(net[i].clone())
+    }
+    if !inserted {
+        out.push(msg.clone())
+    }
+    net = out
+}
+
+priv fn remove_msg_at(net: Vec<ModelMsg>, idx: u64) -> Vec<ModelMsg> {
+    let out: Vec<ModelMsg> = Vec.with_capacity<ModelMsg>(net.len() - 1)
+    for i in 0..net.len() {
+        if i != idx {
+            out.push(net[i].clone())
+        }
+    }
+    out
+}
+
+priv fn record_leader_elected(s: RaftClusterState, node_id: u8, term: u64, log: Vec<ModelEntry>) -> RaftClusterState {
+    let broken_es: bool = s.election_safety_broken
+    let lt1: Option<u8> = s.leader_t1
+    let lt2: Option<u8> = s.leader_t2
+    if term == 1 {
+        if lt1 is .Some(prev) && prev != node_id {
+            broken_es = true
+        }
+        lt1 = .Some(node_id)
+    } else if term == 2 {
+        if lt2 is .Some(prev) && prev != node_id {
+            broken_es = true
+        }
+        lt2 = .Some(node_id)
+    }
+
+    // Leader Completeness (Raft Fig. 3): if a log entry is committed in term T <= leader.term,
+    // that entry MUST be present in this leader's log at the same index.
+    let broken_lc: bool = s.leader_completeness_broken
+    for i in 0..s.committed.len() {
+        if s.committed[i].term <= term {
+            if i >= log.len() || log[i] != s.committed[i] {
+                broken_lc = true
+            }
+        }
+    }
+
+    RaftClusterState {
+        leader_t1: lt1,
+        leader_t2: lt2,
+        election_safety_broken: broken_es,
+        leader_completeness_broken: broken_lc,
+        ..s.clone()
+    }
+}
+
+priv fn extend_committed(s: RaftClusterState, leader_log: Vec<ModelEntry>, new_commit: u64) -> RaftClusterState {
+    let committed: Vec<ModelEntry> = s.committed.clone()
+    let broken_lc: bool = s.leader_completeness_broken
+    for idx in 1..=new_commit {
+        let e: ModelEntry = leader_log[idx - 1]
+        if idx <= committed.len() {
+            if committed[idx - 1] != e {
+                broken_lc = true
+            }
+        } else {
+            committed.push(e)
+        }
+    }
+    RaftClusterState { committed, leader_completeness_broken: broken_lc, ..s.clone() }
+}
+
+priv fn raft_action_name(a: RaftAction) -> str {
+    match a {
+        .StartElection { node } => "elect(n$node)"
+        .Propose { node, cmd } => "propose(n$node,c$cmd)"
+        .Deliver { idx } => "deliver($idx)"
+        .Drop { idx } => "drop($idx)"
+    }
+}
+
+priv fn raft_model_actions(
+    max_term: u64,
+    max_log_len: u64,
+    max_net: u64,
+    s: RaftClusterState,
+    mut out: Vec<RaftAction>,
+) {
+    // Allow elections on nodes below max_term when network has room.
+    // Symmetry reduction: at initial state (all terms 0), only nodes 0 and 1 need to start elections.
+    if s.net.len() + 2 <= max_net {
+        let all_zero: bool = s.n0.term == 0 && s.n1.term == 0 && s.n2.term == 0
+        for id in 0..3u8 {
+            if all_zero && id == 2u8 { continue }
+            let n: ModelNode = get_node(s, id)
+            if n.term < max_term && !(n.role is .Leader) {
+                out.push(RaftAction.StartElection { node: id })
+            }
+        }
+    }
+    // Allow leader proposals below max_log_len when network has room.
+    if s.net.len() + 2 <= max_net {
+        for id in 0..3u8 {
+            let n: ModelNode = get_node(s, id)
+            if n.role is .Leader && n.log.len() < max_log_len {
+                out.push(RaftAction.Propose { node: id, cmd: (id + 1u8) })
+            }
+        }
+    }
+    // Deliver any in-flight message (or drop when >1 message is queued, modeling loss/partition).
+    for i in 0..s.net.len() {
+        out.push(RaftAction.Deliver { idx: i.to_u8() })
+        if s.net.len() > 1 {
+            out.push(RaftAction.Drop { idx: i.to_u8() })
+        }
+    }
+}
+
+priv fn raft_model_step_impl(
+    max_term: u64,
+    max_log_len: u64,
+    max_net: u64,
+    allow_double_vote: bool,
+    skip_log_check: bool,
+    s: RaftClusterState,
+    a: RaftAction,
+) -> Option<RaftClusterState> {
+    match a {
+        .StartElection { node } => {
+            let cur: ModelNode = get_node(s, node)
+            if cur.term >= max_term || cur.role is .Leader || s.net.len() + 2 > max_net {
+                return .None
+            }
+            let new_term: u64 = cur.term + 1
+            let updated: ModelNode = ModelNode {
+                role: Role.Candidate,
+                term: new_term,
+                voted_for: .Some(node),
+                votes: vote_bit(node),
+                log: cur.log.clone(),
+                commit_index: cur.commit_index,
+            }
+            let net: Vec<ModelMsg> = s.net.clone()
+            let last_idx: u64 = updated.log.len()
+            let last_term: u64 = node_term_at(updated, last_idx)
+            for pid in 0..3u8 {
+                if pid != node {
+                    push_unique_msg(
+                        mut net,
+                        ModelMsg {
+                            from: node,
+                            to: pid,
+                            kind: ModelMsgKind.ReqVote { term: new_term, last_idx, last_term },
+                        },
+                        max_net,
+                    )
+                }
+            }
+            let s1: RaftClusterState = set_node(s, node, updated)
+            .Some(RaftClusterState { net, ..s1 })
+        }
+        .Propose { node, cmd } => {
+            let cur: ModelNode = get_node(s, node)
+            if !(cur.role is .Leader) || cur.log.len() >= max_log_len || s.net.len() + 2 > max_net {
+                return .None
+            }
+            let prev_idx: u64 = cur.log.len()
+            let prev_term: u64 = node_term_at(cur, prev_idx)
+            let new_log: Vec<ModelEntry> = cur.log.clone()
+            new_log.push(ModelEntry { term: cur.term, cmd })
+            let updated: ModelNode = ModelNode { log: new_log, ..cur }
+            let net: Vec<ModelMsg> = s.net.clone()
+            for pid in 0..3u8 {
+                if pid != node {
+                    push_unique_msg(
+                        mut net,
+                        ModelMsg {
+                            from: node,
+                            to: pid,
+                            kind: ModelMsgKind.AppendReq {
+                                term: updated.term,
+                                prev_idx,
+                                prev_term,
+                                has_entry: true,
+                                entry_term: updated.term,
+                                entry_cmd: cmd,
+                                leader_commit: updated.commit_index,
+                            },
+                        },
+                        max_net,
+                    )
+                }
+            }
+            let s1: RaftClusterState = set_node(s, node, updated)
+            .Some(RaftClusterState { net, ..s1 })
+        }
+        .Drop { idx } => {
+            let i: u64 = idx.to_u64()
+            if i >= s.net.len() {
+                return .None
+            }
+            .Some(RaftClusterState { net: remove_msg_at(s.net, i), ..s.clone() })
+        }
+        .Deliver { idx } => {
+            let i: u64 = idx.to_u64()
+            if i >= s.net.len() {
+                return .None
+            }
+            let msg: ModelMsg = s.net[i].clone()
+            let net: Vec<ModelMsg> = remove_msg_at(s.net, i)
+            let dst: ModelNode = get_node(s, msg.to)
+            let next_state: RaftClusterState = RaftClusterState { net, ..s.clone() }
+
+            match msg.kind {
+                .ReqVote { term, last_idx, last_term } => {
+                    let cur: ModelNode = dst.clone()
+                    if term > cur.term {
+                        cur = ModelNode {
+                            role: Role.Follower,
+                            term,
+                            voted_for: .None,
+                            votes: 0u8,
+                            log: cur.log,
+                            commit_index: cur.commit_index,
+                        }
+                    }
+                    let grant: bool = false
+                    if term == cur.term {
+                        let vote_ok: bool = if allow_double_vote {
+                            true
+                        } else {
+                            match cur.voted_for {
+                                .None => true
+                                .Some(v) => v == msg.from
+                            }
+                        }
+                        let log_ok: bool = if skip_log_check {
+                            true
+                        } else {
+                            is_log_up_to_date(last_term, last_idx, node_term_at(cur, cur.log.len()), cur.log.len())
+                        }
+                        if vote_ok && log_ok {
+                            cur = ModelNode { voted_for: .Some(msg.from), ..cur }
+                            grant = true
+                        }
+                    }
+                    let out_net: Vec<ModelMsg> = next_state.net.clone()
+                    push_unique_msg(
+                        mut out_net,
+                        ModelMsg {
+                            from: msg.to,
+                            to: msg.from,
+                            kind: ModelMsgKind.VoteResp { term: cur.term, granted: grant },
+                        },
+                        max_net,
+                    )
+                    let s1: RaftClusterState = set_node(next_state, msg.to, cur)
+                    .Some(RaftClusterState { net: out_net, ..s1 })
+                }
+                .VoteResp { term, granted } => {
+                    let cur: ModelNode = dst.clone()
+                    if term > cur.term {
+                        cur = ModelNode {
+                            role: Role.Follower,
+                            term,
+                            voted_for: .None,
+                            votes: 0u8,
+                            log: cur.log,
+                            commit_index: cur.commit_index,
+                        }
+                        return .Some(set_node(next_state, msg.to, cur))
+                    }
+                    if !(cur.role is .Candidate) || term != cur.term || !granted {
+                        return .Some(next_state)
+                    }
+                    let new_votes: u8 = cur.votes | vote_bit(msg.from)
+                    if popcount3(new_votes) >= 2 {
+                        let leader: ModelNode = ModelNode {
+                            role: Role.Leader,
+                            votes: 0u8,
+                            ..cur
+                        }
+                        let s1: RaftClusterState = set_node(next_state, msg.to, leader)
+                        let s2: RaftClusterState = record_leader_elected(s1, msg.to, leader.term, leader.log)
+                        let out_net: Vec<ModelMsg> = s2.net.clone()
+                        let prev_idx: u64 = leader.log.len()
+                        let prev_term: u64 = node_term_at(leader, prev_idx)
+                        for pid in 0..3u8 {
+                            if pid != msg.to {
+                                push_unique_msg(
+                                    mut out_net,
+                                    ModelMsg {
+                                        from: msg.to,
+                                        to: pid,
+                                        kind: ModelMsgKind.AppendReq {
+                                            term: leader.term,
+                                            prev_idx,
+                                            prev_term,
+                                            has_entry: false,
+                                            entry_term: 0,
+                                            entry_cmd: 0u8,
+                                            leader_commit: leader.commit_index,
+                                        },
+                                    },
+                                    max_net,
+                                )
+                            }
+                        }
+                        .Some(RaftClusterState { net: out_net, ..s2 })
+                    } else {
+                        let cand: ModelNode = ModelNode { votes: new_votes, ..cur }
+                        .Some(set_node(next_state, msg.to, cand))
+                    }
+                }
+                .AppendReq { term, prev_idx, prev_term, has_entry, entry_term, entry_cmd, leader_commit } => {
+                    let cur: ModelNode = dst.clone()
+                    if term < cur.term {
+                        let out_net: Vec<ModelMsg> = next_state.net.clone()
+                        push_unique_msg(
+                            mut out_net,
+                            ModelMsg {
+                                from: msg.to,
+                                to: msg.from,
+                                kind: ModelMsgKind.AppendResp { term: cur.term, success: false, match_index: 0 },
+                            },
+                            max_net,
+                        )
+                        return .Some(RaftClusterState { net: out_net, ..next_state })
+                    }
+                    if term > cur.term {
+                        cur = ModelNode {
+                            role: Role.Follower,
+                            term,
+                            voted_for: .None,
+                            votes: 0u8,
+                            log: cur.log,
+                            commit_index: cur.commit_index,
+                        }
+                    } else if !(cur.role is .Follower) {
+                        cur = ModelNode { role: Role.Follower, votes: 0u8, ..cur }
+                    }
+                    let match_ok: bool = if prev_idx == 0 {
+                        true
+                    } else if prev_idx <= cur.log.len() && node_term_at(cur, prev_idx) == prev_term {
+                        true
+                    } else {
+                        false
+                    }
+                    if !match_ok {
+                        let out_net: Vec<ModelMsg> = next_state.net.clone()
+                        push_unique_msg(
+                            mut out_net,
+                            ModelMsg {
+                                from: msg.to,
+                                to: msg.from,
+                                kind: ModelMsgKind.AppendResp { term: cur.term, success: false, match_index: 0 },
+                            },
+                            max_net,
+                        )
+                        let s1: RaftClusterState = set_node(next_state, msg.to, cur)
+                        return .Some(RaftClusterState { net: out_net, ..s1 })
+                    }
+                    let new_log: Vec<ModelEntry> = cur.log.clone()
+                    let matched_idx: u64 = prev_idx
+                    if has_entry {
+                        let e_idx: u64 = prev_idx + 1
+                        let incoming: ModelEntry = ModelEntry { term: entry_term, cmd: entry_cmd }
+                        if e_idx <= new_log.len() {
+                            if new_log[e_idx - 1].term != entry_term {
+                                let trunc: Vec<ModelEntry> = []
+                                for k in 0..(e_idx - 1) {
+                                    trunc.push(new_log[k])
+                                }
+                                trunc.push(incoming)
+                                new_log = trunc
+                            }
+                        } else {
+                            new_log.push(incoming)
+                        }
+                        matched_idx = e_idx
+                    }
+                    let new_commit: u64 = cur.commit_index
+                    if leader_commit > new_commit {
+                        let bounded: u64 = if leader_commit < matched_idx { leader_commit } else { matched_idx }
+                        if bounded > new_commit {
+                            new_commit = bounded
+                        }
+                    }
+                    let updated: ModelNode = ModelNode { log: new_log, commit_index: new_commit, ..cur }
+                    let out_net: Vec<ModelMsg> = next_state.net.clone()
+                    push_unique_msg(
+                        mut out_net,
+                        ModelMsg {
+                            from: msg.to,
+                            to: msg.from,
+                            kind: ModelMsgKind.AppendResp { term: updated.term, success: true, match_index: matched_idx },
+                        },
+                        max_net,
+                    )
+                    let s1: RaftClusterState = set_node(next_state, msg.to, updated)
+                    .Some(RaftClusterState { net: out_net, ..s1 })
+                }
+                .AppendResp { term, success, match_index } => {
+                    let cur: ModelNode = dst.clone()
+                    if term > cur.term {
+                        cur = ModelNode {
+                            role: Role.Follower,
+                            term,
+                            voted_for: .None,
+                            votes: 0u8,
+                            log: cur.log,
+                            commit_index: cur.commit_index,
+                        }
+                        return .Some(set_node(next_state, msg.to, cur))
+                    }
+                    if !(cur.role is .Leader) || term != cur.term || !success {
+                        return .Some(next_state)
+                    }
+                    // In a 3-node cluster, leader + 1 matching follower = majority (2/3)!
+                    // Advance commit_index only for entries from the leader's current term.
+                    let can_commit: u64 = if match_index <= cur.log.len() { match_index } else { cur.log.len() }
+                    if can_commit > cur.commit_index && node_term_at(cur, can_commit) == cur.term {
+                        let updated: ModelNode = ModelNode { commit_index: can_commit, ..cur }
+                        let s1: RaftClusterState = set_node(next_state, msg.to, updated)
+                        let s2: RaftClusterState = extend_committed(s1, updated.log, can_commit)
+                        return .Some(s2)
+                    }
+                    .Some(next_state)
+                }
+            }
+        }
+    }
+}
+
+/// Checks Raft's core safety invariants on every reachable state:
+/// 1. Election Safety: at most one leader can be elected in any given term.
+/// 2. Log Matching: if two logs share an entry with the same index and term, their entire prefixes match.
+/// 3. Leader Completeness: every committed entry is present in every leader of every higher/equal term.
+/// 4. State Machine Safety: every node's committed prefix agrees identically with the committed log.
+priv fn check_raft_safety(s: RaftClusterState, mut broken: Vec<verify.FailureId>) {
+    if s.election_safety_broken {
+        broken.push(verify.FailureId.invariant("raft", verify.FailureKind.Custom("election-safety")))
+    }
+
+    // Active leaders in the same term must be unique.
+    let nodes: Vec<ModelNode> = [s.n0.clone(), s.n1.clone(), s.n2.clone()]
+    for i in 0..3u64 {
+        for j in (i + 1)..3u64 {
+            if nodes[i].role is .Leader && nodes[j].role is .Leader && nodes[i].term == nodes[j].term {
+                broken.push(verify.FailureId.invariant("raft", verify.FailureKind.Custom("election-safety")))
+            }
+        }
+    }
+
+    // Log Matching across all pairs of nodes.
+    for i in 0..3u64 {
+        for j in (i + 1)..3u64 {
+            let min_len: u64 = if nodes[i].log.len() < nodes[j].log.len() {
+                nodes[i].log.len()
+            } else {
+                nodes[j].log.len()
+            }
+            let matching_up_to: u64 = 0
+            for k in 0..min_len {
+                if nodes[i].log[k].term == nodes[j].log[k].term {
+                    matching_up_to = k + 1
+                }
+            }
+            for k in 0..matching_up_to {
+                if nodes[i].log[k] != nodes[j].log[k] {
+                    broken.push(verify.FailureId.invariant("raft", verify.FailureKind.Custom("log-matching")))
+                }
+            }
+        }
+    }
+
+    // Leader Completeness.
+    if s.leader_completeness_broken {
+        broken.push(verify.FailureId.invariant("raft", verify.FailureKind.Custom("leader-completeness")))
+    }
+
+    // State Machine Safety: every node's committed prefix matches `s.committed`.
+    for i in 0..3u64 {
+        let ci: u64 = nodes[i].commit_index
+        if ci > nodes[i].log.len() || ci > s.committed.len() {
+            broken.push(verify.FailureId.invariant("raft", verify.FailureKind.Custom("state-machine-safety")))
+        } else {
+            for k in 0..ci {
+                if nodes[i].log[k] != s.committed[k] {
+                    broken.push(verify.FailureId.invariant("raft", verify.FailureKind.Custom("state-machine-safety")))
+                }
+            }
+        }
+    }
+}
+
+impl verify.Named<RaftAction> for RaftSafetyModel {
+    fn action_name(_m: Self, a: RaftAction) -> str { raft_action_name(a) }
+}
+
+impl verify.Model<RaftClusterState, RaftAction> for RaftSafetyModel {
+    fn init(_m: Self, mut out: Vec<RaftClusterState>) { out.push(initial_cluster_state()) }
+    fn actions(m: Self, s: RaftClusterState, mut out: Vec<RaftAction>) {
+        raft_model_actions(m.max_term, m.max_log_len, m.max_net, s, mut out)
+    }
+    fn step(m: Self, s: RaftClusterState, a: RaftAction) -> Option<RaftClusterState> {
+        raft_model_step_impl(m.max_term, m.max_log_len, m.max_net, false, false, s, a)
+    }
+    fn check(_m: Self, s: RaftClusterState, mut broken: Vec<verify.FailureId>) {
+        check_raft_safety(s, mut broken)
+    }
+}
+
+impl verify.Named<RaftAction> for BrokenDoubleVoteModel {
+    fn action_name(_m: Self, a: RaftAction) -> str { raft_action_name(a) }
+}
+
+impl verify.Model<RaftClusterState, RaftAction> for BrokenDoubleVoteModel {
+    fn init(_m: Self, mut out: Vec<RaftClusterState>) { out.push(initial_cluster_state()) }
+    fn actions(m: Self, s: RaftClusterState, mut out: Vec<RaftAction>) {
+        raft_model_actions(m.max_term, m.max_log_len, m.max_net, s, mut out)
+    }
+    fn step(m: Self, s: RaftClusterState, a: RaftAction) -> Option<RaftClusterState> {
+        raft_model_step_impl(m.max_term, m.max_log_len, m.max_net, true, false, s, a)
+    }
+    fn check(_m: Self, s: RaftClusterState, mut broken: Vec<verify.FailureId>) {
+        check_raft_safety(s, mut broken)
+    }
+}
+
+impl verify.Named<RaftAction> for BrokenStaleLeaderModel {
+    fn action_name(_m: Self, a: RaftAction) -> str { raft_action_name(a) }
+}
+
+impl verify.Model<RaftClusterState, RaftAction> for BrokenStaleLeaderModel {
+    fn init(_m: Self, mut out: Vec<RaftClusterState>) { out.push(initial_cluster_state()) }
+    fn actions(m: Self, s: RaftClusterState, mut out: Vec<RaftAction>) {
+        raft_model_actions(m.max_term, m.max_log_len, m.max_net, s, mut out)
+    }
+    fn step(m: Self, s: RaftClusterState, a: RaftAction) -> Option<RaftClusterState> {
+        raft_model_step_impl(m.max_term, m.max_log_len, m.max_net, false, true, s, a)
+    }
+    fn check(_m: Self, s: RaftClusterState, mut broken: Vec<verify.FailureId>) {
+        check_raft_safety(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT: drives 3 real `Node` instances and projects their live
+// state back to a simpler conformance model (`RaftConformModel`) verifying
+// exact behavioral agreement on elections, log replication, and commit safety!
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct ConformNodeView {
+    role: Role
+    term: u64
+    voted_for: Option<i32>
+    log_len: u64
+    last_term: u64
+    commit_index: u64
+}
+
+@derive(Eq, Hash)
+priv struct ConformState {
+    n0: ConformNodeView
+    n1: ConformNodeView
+    n2: ConformNodeView
+    committed_cmds: Vec<u8>
+}
+
+/// High-level synchronous cluster actions for `Spec.conform` comparing real `Node`s against model.
+@derive(Copy, Eq, Hash)
+priv enum ConformAction {
+    Elect { node: u8 }
+    Propose { cmd: u8 }
+    PartitionLeaderAndElect { new_leader: u8 }
+    Heal
+}
+
+@derive(Copy)
+priv struct RaftConformModel {
+    max_cmds: u64
+}
+
+priv fn project_real_node(n: Node) -> ConformNodeView {
+    ConformNodeView {
+        role: n.role(),
+        term: n.current_term(),
+        voted_for: n.voted_for(),
+        log_len: n.last_log_index(),
+        last_term: n.last_log_term(),
+        commit_index: n.commit_index(),
+    }
+}
+
+priv fn initial_conform_state() -> ConformState {
+    let f: ConformNodeView = ConformNodeView {
+        role: Role.Follower,
+        term: 0,
+        voted_for: .None,
+        log_len: 0,
+        last_term: 0,
+        commit_index: 0,
+    }
+    ConformState { n0: f, n1: f, n2: f, committed_cmds: [] }
+}
+
+priv fn current_leader_of(s: ConformState) -> Option<u8> {
+    if s.n0.role is .Leader { .Some(0u8) }
+    else if s.n1.role is .Leader { .Some(1u8) }
+    else if s.n2.role is .Leader { .Some(2u8) }
+    else { .None }
+}
+
+priv fn active_term_of(s: ConformState) -> u64 {
+    let t: u64 = s.n0.term
+    if s.n1.term > t { t = s.n1.term }
+    if s.n2.term > t { t = s.n2.term }
+    t
+}
+
+priv fn is_partitioned(s: ConformState) -> bool {
+    s.n0.term != s.n1.term || s.n1.term != s.n2.term
+}
+
+impl verify.Named<ConformAction> for RaftConformModel {
+    fn action_name(_m: Self, a: ConformAction) -> str {
+        match a {
+            .Elect { node } => "elect($node)"
+            .Propose { cmd } => "propose($cmd)"
+            .PartitionLeaderAndElect { new_leader } => "failover($new_leader)"
+            .Heal => "heal"
+        }
+    }
+}
+
+priv fn conform_elected_view(id: u8, leader: u8) -> ConformNodeView {
+    ConformNodeView {
+        role: if id == leader { Role.Leader } else { Role.Follower },
+        term: 1,
+        voted_for: .Some(leader.to_i32()),
+        log_len: 0,
+        last_term: 0,
+        commit_index: 0,
+    }
+}
+
+priv fn conform_propose_view(v: ConformNodeView, term: u64, new_len: u64) -> ConformNodeView {
+    if v.term == term {
+        ConformNodeView { log_len: new_len, last_term: term, commit_index: new_len, ..v }
+    } else {
+        v
+    }
+}
+
+priv fn conform_failover_view(id: u8, old_leader: u8, new_leader: u8, v: ConformNodeView) -> ConformNodeView {
+    if id == old_leader {
+        v
+    } else {
+        ConformNodeView {
+            role: if id == new_leader { Role.Leader } else { Role.Follower },
+            term: 2,
+            voted_for: .Some(new_leader.to_i32()),
+            ..v
+        }
+    }
+}
+
+priv fn conform_heal_view(v: ConformNodeView, term: u64, target_len: u64, target_last_term: u64) -> ConformNodeView {
+    if v.term < term {
+        ConformNodeView {
+            role: Role.Follower,
+            term,
+            voted_for: .None,
+            log_len: target_len,
+            last_term: target_last_term,
+            commit_index: target_len,
+        }
+    } else {
+        v
+    }
+}
+
+impl verify.Model<ConformState, ConformAction> for RaftConformModel {
+    fn init(_m: Self, mut out: Vec<ConformState>) {
+        out.push(initial_conform_state())
+    }
+
+    fn actions(m: Self, s: ConformState, mut out: Vec<ConformAction>) {
+        let term: u64 = active_term_of(s)
+        if term == 0 {
+            out.push(ConformAction.Elect { node: 0u8 })
+            out.push(ConformAction.Elect { node: 1u8 })
+            return
+        }
+        if is_partitioned(s) {
+            out.push(ConformAction.Heal)
+            if s.committed_cmds.len() < m.max_cmds {
+                out.push(ConformAction.Propose { cmd: (s.committed_cmds.len() + 1).to_u8() })
+            }
+            return
+        }
+        if s.committed_cmds.len() < m.max_cmds {
+            out.push(ConformAction.Propose { cmd: (s.committed_cmds.len() + 1).to_u8() })
+        }
+        if term < 2 {
+            if current_leader_of(s) is .Some(lid) {
+                let next_l: u8 = (lid + 1u8) % 3u8
+                out.push(ConformAction.PartitionLeaderAndElect { new_leader: next_l })
+            }
+        }
+    }
+
+    fn step(m: Self, s: ConformState, a: ConformAction) -> Option<ConformState> {
+        let term: u64 = active_term_of(s)
+        match a {
+            .Elect { node } => {
+                if term != 0 { return .None }
+                .Some(ConformState {
+                    n0: conform_elected_view(0u8, node),
+                    n1: conform_elected_view(1u8, node),
+                    n2: conform_elected_view(2u8, node),
+                    committed_cmds: [],
+                })
+            }
+            .Propose { cmd } => {
+                if term == 0 || s.committed_cmds.len() >= m.max_cmds { return .None }
+                let cmds: Vec<u8> = s.committed_cmds.clone()
+                cmds.push(cmd)
+                let new_len: u64 = cmds.len()
+                .Some(ConformState {
+                    n0: conform_propose_view(s.n0, term, new_len),
+                    n1: conform_propose_view(s.n1, term, new_len),
+                    n2: conform_propose_view(s.n2, term, new_len),
+                    committed_cmds: cmds,
+                })
+            }
+            .PartitionLeaderAndElect { new_leader } => {
+                if term != 1 || is_partitioned(s) { return .None }
+                let .Some(old_leader) = current_leader_of(s) else { return .None }
+                if new_leader == old_leader { return .None }
+                .Some(ConformState {
+                    n0: conform_failover_view(0u8, old_leader, new_leader, s.n0),
+                    n1: conform_failover_view(1u8, old_leader, new_leader, s.n1),
+                    n2: conform_failover_view(2u8, old_leader, new_leader, s.n2),
+                    committed_cmds: s.committed_cmds.clone(),
+                })
+            }
+            .Heal => {
+                if !is_partitioned(s) { return .None }
+                let target_len: u64 = s.committed_cmds.len()
+                let target_last_term: u64 = if s.n0.term == term {
+                    s.n0.last_term
+                } else if s.n1.term == term {
+                    s.n1.last_term
+                } else {
+                    s.n2.last_term
+                }
+                .Some(ConformState {
+                    n0: conform_heal_view(s.n0, term, target_len, target_last_term),
+                    n1: conform_heal_view(s.n1, term, target_len, target_last_term),
+                    n2: conform_heal_view(s.n2, term, target_len, target_last_term),
+                    committed_cmds: s.committed_cmds.clone(),
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ConformState, mut broken: Vec<verify.FailureId>) {
+        // At most one leader per term!
+        let views: Vec<ConformNodeView> = [s.n0, s.n1, s.n2]
+        for i in 0..3u64 {
+            for j in (i + 1)..3u64 {
+                if views[i].role is .Leader && views[j].role is .Leader && views[i].term == views[j].term {
+                    broken.push(verify.FailureId.invariant("raft_conform", verify.FailureKind.Custom("election-safety")))
+                }
+            }
+        }
+        // Highest-term leader always has every committed command.
+        let top_term: u64 = active_term_of(s)
+        for i in 0..3u64 {
+            if views[i].role is .Leader && views[i].term == top_term && views[i].log_len < s.committed_cmds.len() {
+                broken.push(verify.FailureId.invariant("raft_conform", verify.FailureKind.Custom("leader-completeness")))
+            }
+        }
+    }
+}
+
+priv struct RealRaftClusterSut {
+    nodes: Vec<Node>
+    blocked: Option<i32>
+}
+
+priv fn make_conform_nodes() -> Vec<Node> {
+    match (try make_test_nodes(3, false)) {
+        .Ok(ns) => ns
+        .Err(_) => []
+    }
+}
+
+impl verify.Sut<ConformState, ConformAction> for RealRaftClusterSut {
+    fn reset(mut sut: Self) {
+        sut.nodes = make_conform_nodes()
+        sut.blocked = .None
+    }
+
+    fn apply(mut sut: Self, a: ConformAction) fails { verify.Refused } {
+        match a {
+            .Elect { node } => {
+                sut.nodes[node.to_u64()].start_election()
+                let _ = deliver_all_in_mem(mut sut.nodes, sut.blocked)
+            }
+            .Propose { cmd } => {
+                // Find highest-term leader
+                let leader_idx: Option<u64> = .None
+                let best_term: u64 = 0
+                for i in 0..3u64 {
+                    if sut.nodes[i].is_leader() && sut.nodes[i].current_term() >= best_term {
+                        best_term = sut.nodes[i].current_term()
+                        leader_idx = .Some(i)
+                    }
+                }
+                let .Some(li) = leader_idx else { fail verify.Refused {} }
+                let prop_res: Result<(u64, u64), Error> = try {
+                    .Ok(sut.nodes[li].propose([cmd])?)
+                } catch {
+                    e => .Err(e)
+                }
+                if prop_res is .Err(_) { fail verify.Refused {} }
+                let _ = deliver_all_in_mem(mut sut.nodes, sut.blocked)
+            }
+            .PartitionLeaderAndElect { new_leader } => {
+                let old_l: Option<i32> = .None
+                for i in 0..3u64 {
+                    if sut.nodes[i].is_leader() {
+                        old_l = .Some(i.to_i32())
+                    }
+                }
+                sut.blocked = old_l
+                sut.nodes[new_leader.to_u64()].start_election()
+                let _ = deliver_all_in_mem(mut sut.nodes, sut.blocked)
+            }
+            .Heal => {
+                sut.blocked = .None
+                // Trigger leader heartbeat so healed node steps down and catches up
+                let best_term: u64 = 0
+                let leader_idx: u64 = 0
+                for i in 0..3u64 {
+                    if sut.nodes[i].is_leader() && sut.nodes[i].current_term() >= best_term {
+                        best_term = sut.nodes[i].current_term()
+                        leader_idx = i
+                    }
+                }
+                for _ in 0..3u64 {
+                    sut.nodes[leader_idx].tick()
+                }
+                let _ = deliver_all_in_mem(mut sut.nodes, .None)
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ConformState {
+        let best_term: u64 = 0
+        let leader_idx: u64 = 0
+        let has_leader: bool = false
+        for i in 0..3u64 {
+            if sut.nodes[i].is_leader() && sut.nodes[i].current_term() >= best_term {
+                best_term = sut.nodes[i].current_term()
+                leader_idx = i
+                has_leader = true
+            }
+        }
+        let cmds: Vec<u8> = []
+        if has_leader {
+            let ci: u64 = sut.nodes[leader_idx].commit_index()
+            for idx in 1..=ci {
+                if sut.nodes[leader_idx].entry_at(idx) is .Some(e) && !e.data.is_empty() {
+                    cmds.push(e.data[0])
+                }
+            }
+        }
+        ConformState {
+            n0: project_real_node(sut.nodes[0]),
+            n1: project_real_node(sut.nodes[1]),
+            n2: project_real_node(sut.nodes[2]),
+            committed_cmds: cmds,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Liveness specification: eventual leader election (`<> HasLeader`) under weak fairness
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv enum ElectionLiveState {
+    Idle
+    Candidate { votes: u8 }
+    LeaderElected
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ElectionLiveAction {
+    Timeout
+    GrantVote
+    IdleTick
+}
+
+@derive(Copy, Eq)
+priv enum ElectionPred {
+    HasLeader
+}
+
+@derive(Copy, Eq)
+priv enum ElectionLaw {
+    Progress
+}
+
+@derive(Copy)
+priv struct ElectionLivenessModel {}
+
+impl verify.Named<ElectionLiveAction> for ElectionLivenessModel {
+    fn action_name(_m: Self, a: ElectionLiveAction) -> str {
+        match a {
+            .Timeout => "timeout"
+            .GrantVote => "grant_vote"
+            .IdleTick => "idle"
+        }
+    }
+}
+
+impl verify.Model<ElectionLiveState, ElectionLiveAction> for ElectionLivenessModel {
+    fn init(_m: Self, mut out: Vec<ElectionLiveState>) {
+        out.push(ElectionLiveState.Idle)
+    }
+    fn actions(_m: Self, s: ElectionLiveState, mut out: Vec<ElectionLiveAction>) {
+        match s {
+            .Idle => {
+                out.push(ElectionLiveAction.Timeout)
+                out.push(ElectionLiveAction.IdleTick)
+            }
+            .Candidate { .. } => {
+                out.push(ElectionLiveAction.GrantVote)
+                out.push(ElectionLiveAction.IdleTick)
+            }
+            .LeaderElected => {
+                out.push(ElectionLiveAction.IdleTick)
+            }
+        }
+    }
+    fn step(_m: Self, s: ElectionLiveState, a: ElectionLiveAction) -> Option<ElectionLiveState> {
+        match (s, a) {
+            (.Idle, .Timeout) => .Some(ElectionLiveState.Candidate { votes: 1u8 })
+            (.Candidate { votes }, .GrantVote) => {
+                if votes + 1u8 >= 2u8 {
+                    .Some(ElectionLiveState.LeaderElected)
+                } else {
+                    .Some(ElectionLiveState.Candidate { votes: votes + 1u8 })
+                }
+            }
+            (_, .IdleTick) => .Some(s)
+            _ => .None
+        }
+    }
+    fn check(_m: Self, _s: ElectionLiveState, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Temporal<ElectionLiveState, ElectionLiveAction, ElectionPred, ElectionLaw> for ElectionLivenessModel {
+    fn holds(_m: Self, p: ElectionPred, s: ElectionLiveState) -> bool {
+        match p {
+            .HasLeader => s is .LeaderElected
+        }
+    }
+    fn law(_m: Self, a: ElectionLiveAction) -> Option<ElectionLaw> {
+        match a {
+            .Timeout | .GrantVote => .Some(ElectionLaw.Progress)
+            .IdleTick => .None
+        }
+    }
+    fn law_bit(_m: Self, _law: ElectionLaw) -> u8 { 0u8 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<ElectionPred>>, mut fair: Vec<verify.Fairness<ElectionLaw>>) {
+        props.push(verify.Property.Eventually { pred: ElectionPred.HasLeader })
+        fair.push(verify.Fairness.Weak { law: ElectionLaw.Progress })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Randomized property test over real Node + Store with partitions,
+// packet drops/duplication/reordering, proposals, and disk restarts!
+// ---------------------------------------------------------------------------
+
+priv fn check_real_cluster_invariants(
+    nodes: Vec<Node>,
+    mut leader_by_term: Map<u64, i32>,
+    mut committed_log: Vec<LogEntry>,
+) -> bool {
+    // 1. Election Safety (across all history)
+    for i in 0..nodes.len() {
+        if nodes[i].is_leader() {
+            let term: u64 = nodes[i].current_term()
+            let nid: i32 = nodes[i].id()
+            match leader_by_term.lookup(term) {
+                .Some(prev) => {
+                    if prev != nid { return false }
+                }
+                .None => {
+                    leader_by_term.insert(term, nid)
+                }
+            }
+            // Leader Completeness: leader must contain every entry committed in terms <= leader's term
+            for k in 0..committed_log.len() {
+                if committed_log[k].term <= term && nodes[i].entry_at(k + 1) != .Some(committed_log[k].clone()) {
+                    return false
+                }
+            }
+        }
+    }
+
+    // 2. Log Matching across all pairs of nodes
+    for i in 0..nodes.len() {
+        for j in (i + 1)..nodes.len() {
+            let min_len: u64 = if nodes[i].last_log_index() < nodes[j].last_log_index() {
+                nodes[i].last_log_index()
+            } else {
+                nodes[j].last_log_index()
+            }
+            let match_upto: u64 = 0
+            for idx in 1..=min_len {
+                if nodes[i].term_at(idx) == nodes[j].term_at(idx) {
+                    match_upto = idx
+                }
+            }
+            for idx in 1..=match_upto {
+                if nodes[i].entry_at(idx) != nodes[j].entry_at(idx) {
+                    return false
+                }
+            }
+        }
+    }
+
+    // 3. State Machine Safety: every node's committed prefix agrees with committed_log
+    for i in 0..nodes.len() {
+        let ci: u64 = nodes[i].commit_index()
+        if ci > nodes[i].last_log_index() {
+            return false
+        }
+        for idx in 1..=ci {
+            let .Some(e) = nodes[i].entry_at(idx) else { return false }
+            if idx <= committed_log.len() {
+                if committed_log[idx - 1] != e {
+                    return false
+                }
+            } else {
+                committed_log.push(e)
+            }
+        }
+    }
+    true
+}
+
+priv fn close_stores_quiet(move stores: Vec<Store>) needs { std.sys.Fs } {
+    for st in move stores {
+        Store.close_quiet(move st)
+    }
+}
+
+priv fn run_raft_property_trial(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error } {
+    let peers: Vec<PeerInfo> = make_cluster_peers(3)
+    let scfg: nomak.storage.Config = nomak.storage.Config.default().with_segment_max_bytes(256)
+    let nodes: Vec<Node> = []
+    let stores: Vec<Store> = Vec.new_linear<Store>()
+    defer close_stores_quiet(move stores)
+
+    for i in 0..3i32 {
+        let dir: str = "/raft-prop/n$i"
+        let st: Store = Store.open(dir, scfg)?
+        stores.push_linear(move st)
+        let sidx: u64 = stores.len() - 1
+        let cfg: Config = Config.default()
+            .with_node_id(i)
+            .with_peers(peers)
+            .with_election_timeout_ticks(3, 6)
+            .with_heartbeat_interval_ticks(1)
+            .with_election_seed(t.draw<u64>())
+        nodes.push(Node.restore(cfg, stores[sidx].hard_state(), stores[sidx].load_entries()?)?)
+    }
+
+    let in_flight: Vec<Message> = []
+    let partitioned: Option<i32> = .None
+    let leader_by_term: Map<u64, i32> = Map.new()
+    let committed_log: Vec<LogEntry> = []
+    let next_cmd: u64 = 1
+
+    let steps: u64 = t.uint_span(20, 60)
+    for _ in 0..steps {
+        let op: u64 = t.pick(10)
+        if op < 3 {
+            // Tick a random node
+            let idx: u64 = t.pick(3)
+            nodes[idx].tick()
+            let r: Ready = nodes[idx].take_ready()
+            stores[idx].persist_ready(r, false)?
+            for m in r.messages {
+                if in_flight.len() < 48 {
+                    in_flight.push(m.clone())
+                }
+            }
+        } else if op < 7 && !in_flight.is_empty() {
+            // Deliver (possibly out-of-order, occasionally duplicated) or drop an in-flight RPC
+            let mi: u64 = t.pick(in_flight.len())
+            let msg: Message = in_flight[mi].clone()
+            let dup: bool = t.pick(8) == 0
+            if !dup {
+                let last: u64 = in_flight.len() - 1
+                let tail: Message = in_flight[last].clone()
+                in_flight[mi] = tail
+                let _ = try in_flight.pop()
+            }
+            let drop: bool = match partitioned {
+                .Some(p) => msg.from == p || msg.to == p
+                .None => t.pick(10) == 0
+            }
+            if !drop {
+                let target: u64 = msg.to.to_u64()
+                nodes[target].step(msg)
+                let r: Ready = nodes[target].take_ready()
+                stores[target].persist_ready(r, false)?
+                for m in r.messages {
+                    if in_flight.len() < 48 {
+                        in_flight.push(m.clone())
+                    }
+                }
+            }
+        } else if op == 7 {
+            // Propose on any current leader
+            for i in 0..3u64 {
+                if nodes[i].is_leader() {
+                    let payload: Vec<u8> = std.bytes.of_str("cmd-$next_cmd")
+                    next_cmd += 1
+                    let _ = nodes[i].propose(payload)?
+                    let r: Ready = nodes[i].take_ready()
+                    stores[i].persist_ready(r, false)?
+                    for m in r.messages {
+                        if in_flight.len() < 48 {
+                            in_flight.push(m.clone())
+                        }
+                    }
+                    break
+                }
+            }
+        } else if op == 8 {
+            // Toggle network partition on one node or heal
+            if partitioned is .Some(_) {
+                partitioned = .None
+            } else {
+                partitioned = .Some(t.pick(3).to_i32())
+            }
+        } else {
+            // Crash & restart a node from its persisted Store!
+            let idx: u64 = t.pick(3)
+            let dir: str = "/raft-prop/n$idx"
+            // Persist any pending ready before clean reopen (simulating crash after disk flush)
+            let pre: Ready = nodes[idx].take_ready()
+            stores[idx].persist_ready(pre, true)?
+            let fresh_store: Store = Store.open(dir, scfg)?
+            let old_store: Store = std.mem.replace(mut stores[idx], move fresh_store)
+            Store.close_quiet(move old_store)
+
+            let cfg: Config = Config.default()
+                .with_node_id(idx.to_i32())
+                .with_peers(peers)
+                .with_election_timeout_ticks(3, 6)
+                .with_heartbeat_interval_ticks(1)
+                .with_election_seed(t.draw<u64>())
+            nodes[idx] = Node.restore(cfg, stores[idx].hard_state(), stores[idx].load_entries()?)?
+        }
+
+        if !check_real_cluster_invariants(nodes, mut leader_by_term, mut committed_log) {
+            return false
+        }
+    }
+    true
+}
+
+test "verify.spec explore proves Raft election safety, log matching, and leader completeness and catches mutants" {
+    let sp = verify.spec<RaftSafetyModel, RaftClusterState, RaftAction>(
+        RaftSafetyModel { max_term: 2, max_log_len: 1, max_net: 3 },
+    )
+    let explored = sp.try_explore(.{ name: "raft_safety", deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() > 100
+
+    let double_vote_mutant = verify.spec<BrokenDoubleVoteModel, RaftClusterState, RaftAction>(
+        BrokenDoubleVoteModel { max_term: 1, max_log_len: 1, max_net: 4 },
+    ).try_explore(.{ name: "raft_double_vote_mutant", deadlock: false }).verdict
+
+    let stale_leader_mutant = verify.spec<BrokenStaleLeaderModel, RaftClusterState, RaftAction>(
+        BrokenStaleLeaderModel { max_term: 2, max_log_len: 1, max_net: 3 },
+    ).try_explore(.{ name: "raft_stale_leader_mutant", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "double_vote_breaks_election_safety",
+            double_vote_mutant,
+            op: .Some("raft"),
+            kind: .Some(.Custom("election-safety")),
+        ),
+        verify.breaks(
+            "stale_leader_breaks_leader_completeness",
+            stale_leader_mutant,
+            op: .Some("raft"),
+            kind: .Some(.Custom("leader-completeness")),
+        ),
+    ])
+}
+
+test "verify.spec conform proves real Node cluster matches specification across elections, proposals, failover, and heal" {
+    let sp = verify.spec<RaftConformModel, ConformState, ConformAction>(RaftConformModel { max_cmds: 2 })
+    let space = sp.explore(.{ name: "raft_conform", deadlock: false })
+    let sut: RealRaftClusterSut = RealRaftClusterSut {
+        nodes: make_conform_nodes(),
+        blocked: .None,
+    }
+    sp.conform(space, mut sut, .{ name: "raft_conform" })
+}
+
+test "verify.spec liveness proves eventual leader election under weak fairness" {
+    let sp = verify.spec<ElectionLivenessModel, ElectionLiveState, ElectionLiveAction>(ElectionLivenessModel {})
+    let space = sp.explore(.{ name: "raft_liveness", deadlock: true })
+    sp.liveness(space, .{ name: "raft_liveness" })
+}
+
+test "verify.property randomized Raft cluster with partitions, drops, duplicates, and restarts preserves all safety invariants" {
+    verify.property(seed: 202604, trials: 40) { mut t =>
+        let outcome: Result<bool, Error> = provide { std.sys.MemFs } {
+            try {
+                .Ok(run_raft_property_trial(mut t)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        outcome is .Ok(true)
+    }
+}

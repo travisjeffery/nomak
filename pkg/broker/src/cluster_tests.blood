@@ -1,0 +1,845 @@
+namespace nomak.broker
+
+priv fn reserve_ephemeral_ports(count: u64) -> Vec<u16> needs { std.sys.Net } fails { std.sys.IoError } {
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let ports: Vec<u16> = Vec.with_capacity<u16>(count)
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 16,
+    }
+    let err: Option<std.sys.IoError> = .None
+    for _ in 0..count {
+        let res: Result<(std.os.Fd, u16), std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+            errdefer std.sys.Net.close_quiet(move fd)
+            let p: u16 = std.sys.Net.local_port(fd)?
+            .Ok((move fd, p))
+        } catch {
+            e => .Err(e)
+        }
+        match move res {
+            .Ok((fd, p)) => {
+                ports.push(p)
+                fds.push_linear(move fd)
+            }
+            .Err(e) => {
+                err = .Some(e)
+                break
+            }
+        }
+    }
+    for fd in move fds {
+        std.sys.Net.close_quiet(move fd)
+    }
+    if err is .Some(e) {
+        fail e
+    }
+    ports
+}
+
+priv fn make_3node_cluster_configs(
+    base_dir: str,
+    kafka_ports: Vec<u16>,
+    raft_ports: Vec<u16>,
+) -> Vec<Config> {
+    let peers: Vec<nomak.raft.PeerInfo> = []
+    for i in 0..3u64 {
+        let rp: u16 = raft_ports[i]
+        let kp: u16 = kafka_ports[i]
+        peers.push(nomak.raft.PeerInfo {
+            node_id: i.to_i32(),
+            raft_addr: "127.0.0.1:$rp",
+            client_host: "127.0.0.1",
+            client_port: kp.to_i32(),
+        })
+    }
+    let cfgs: Vec<Config> = []
+    for i in 0..3u64 {
+        let kp: u16 = kafka_ports[i]
+        let rp: u16 = raft_ports[i]
+        let dir: str = std.path.join(base_dir, "node-$i")
+        let cfg: Config = Config.default()
+            .with_broker_id(i.to_i32())
+            .with_cluster_id("nomak-raft-it")
+            .with_listen_addr(std.sys.SocketAddr.localhost(kp))
+            .with_advertised_host("127.0.0.1")
+            .with_advertised_port(kp.to_i32())
+            .with_data_dir(dir)
+            .with_auto_create_topics(false)
+            .with_raft_listen_addr(std.sys.SocketAddr.localhost(rp))
+            .with_peers(peers)
+            .with_raft_tick_interval_ms(15)
+            .with_raft_election_ticks(6, 12)
+            .with_raft_heartbeat_ticks(2)
+            .with_raft_request_timeout_ms(5_000)
+        cfgs.push(cfg)
+    }
+    cfgs
+}
+
+priv fn drain_handle_channel(move ch: std.sync.Channel<ClusterServerHandle>) {
+    std.sync.Channel.close_drain(move ch) { move h =>
+        ClusterServerHandle.release(move h)
+    }
+}
+
+priv fn spawn_cluster_node(
+    cfg: Config,
+    ch: std.sync.Channel<ClusterServerHandle>,
+) -> Result<(), Error> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let bound: Result<(ClusterServer, ClusterServerHandle), Error> = try {
+        .Ok(ClusterServer.bind(cfg)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move bound {
+        .Ok((srv, handle)) => {
+            let send_res: Result<(), std.sync.SendError<ClusterServerHandle>> = ch.try_send(move handle)
+            match move send_res {
+                .Ok(()) => {
+                    try {
+                        ClusterServer.run(move srv)?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                }
+                .Err(.Full { item }) => {
+                    ClusterServerHandle.release(move item)
+                    ClusterServer.close(move srv)
+                    .Err(Error.InvalidConfig { reason: "handle channel full" })
+                }
+                .Err(.Closed { item }) => {
+                    ClusterServerHandle.release(move item)
+                    ClusterServer.close(move srv)
+                    .Err(Error.InvalidConfig { reason: "handle channel closed" })
+                }
+            }
+        }
+        .Err(e) => {
+            std.sync.Channel.close(ch)
+            .Err(e)
+        }
+    }
+}
+
+priv fn wait_for_cluster_leader(
+    h0: ClusterServerHandle,
+    h1: ClusterServerHandle,
+    h2: ClusterServerHandle,
+    alive0: bool,
+    alive1: bool,
+    alive2: bool,
+    min_term: u64,
+    timeout_ms: u64,
+) -> Option<(i32, u64)> needs { std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let l0: i32 = if alive0 { h0.leader_id() } else { -1 }
+        let l1: i32 = if alive1 { h1.leader_id() } else { -1 }
+        let l2: i32 = if alive2 { h2.leader_id() } else { -1 }
+        let t0: u64 = if alive0 { h0.current_term() } else { 0 }
+        let t1: u64 = if alive1 { h1.current_term() } else { 0 }
+        let t2: u64 = if alive2 { h2.current_term() } else { 0 }
+
+        let candidate: i32 = if alive0 && l0 >= 0 { l0 } else if alive1 && l1 >= 0 { l1 } else { l2 }
+        if candidate >= 0 {
+            let term: u64 = if candidate == 0 { t0 } else if candidate == 1 { t1 } else { t2 }
+            let ok0: bool = !alive0 || (l0 == candidate && t0 == term)
+            let ok1: bool = !alive1 || (l1 == candidate && t1 == term)
+            let ok2: bool = !alive2 || (l2 == candidate && t2 == term)
+            if ok0 && ok1 && ok2 && term >= min_term {
+                return .Some((candidate, term))
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn wait_for_applied(h: ClusterServerHandle, target_index: u64, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if h.last_applied() >= target_index {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn close_tempdir_quiet_cluster(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.r#test.TempDir.close(move tmp)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
+}
+
+test "ClusterCommand binary codec round-trips NoOp, CreateTopic, and ProduceBatch and rejects corrupt bytes" {
+    let cmds: Vec<ClusterCommand> = [
+        ClusterCommand.NoOp,
+        ClusterCommand.CreateTopic { name: "events", num_partitions: 4, replication_factor: 3i16 },
+        ClusterCommand.ProduceBatch {
+            topic: "events",
+            partition: 2,
+            leader_epoch: 5,
+            sync: true,
+            records: std.bytes.of_str("fake-batch-payload"),
+        },
+    ]
+    for i in 0..cmds.len() {
+        let enc: Vec<u8> = encode_cluster_command(cmds[i])?
+        let dec: ClusterCommand = decode_cluster_command(enc.view_of())?
+        assert dec == cmds[i]
+    }
+    // Empty Raft entry payload decodes as NoOp (election barrier).
+    assert decode_cluster_command([])? == ClusterCommand.NoOp
+
+    // Unknown tag fails closed.
+    let bad: Result<ClusterCommand, Error> = try {
+        .Ok(decode_cluster_command(b"\x7f")?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bad is .Err(Error.CorruptMetadata { .. })
+}
+
+test "Broker.apply_cluster_command is idempotent across last_applied_raft_index and restarts" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default().with_data_dir("/cluster-cmd-idem")
+        let batch: Vec<u8> = make_test_batch(["m0", "m1"], 1_700_000_000_000)?
+
+        {
+            let b: Broker = Broker.open(cfg)?
+            defer Broker.close_quiet(move b)
+            assert b.last_applied_raft_index() == 0
+
+            let o1: ClusterApplyOutcome = b.apply_cluster_command(1, ClusterCommand.NoOp)?
+            assert o1 == ClusterApplyOutcome.NoOp
+            assert b.last_applied_raft_index() == 1
+
+            let o2: ClusterApplyOutcome = b.apply_cluster_command(
+                2,
+                ClusterCommand.CreateTopic { name: "audit", num_partitions: 1, replication_factor: 3i16 },
+            )?
+            assert o2 == ClusterApplyOutcome.CreateTopic {
+                topic_id: topic_uuid("audit"),
+                error_code: nomak.protocol.ErrorCode.None,
+            }
+
+            let o3: ClusterApplyOutcome = b.apply_cluster_command(
+                3,
+                ClusterCommand.ProduceBatch {
+                    topic: "audit",
+                    partition: 0,
+                    leader_epoch: 1,
+                    sync: true,
+                    records: batch.clone(),
+                },
+            )?
+            assert o3 == ClusterApplyOutcome.Produce {
+                outcome: PartitionAppendOutcome.Ok { base_offset: 0, log_start_offset: 0 },
+            }
+
+            // Re-applying an already applied index is a no-op and does NOT duplicate records.
+            let dup: ClusterApplyOutcome = b.apply_cluster_command(
+                3,
+                ClusterCommand.ProduceBatch {
+                    topic: "audit",
+                    partition: 0,
+                    leader_epoch: 1,
+                    sync: true,
+                    records: batch,
+                },
+            )?
+            assert dup == ClusterApplyOutcome.AlreadyApplied
+            assert b.partition_offsets("audit", 0) == .Some((0, 2))
+        }
+
+        // Reopen confirms last_applied_raft_index and offsets survived restart.
+        let b2: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move b2)
+        assert b2.last_applied_raft_index() == 3
+        assert b2.partition_offsets("audit", 0) == .Some((0, 2))
+    }
+}
+
+priv fn run_cluster_e2e_client_inner(
+    leader_id: i32,
+    term: u64,
+    leader_port: u16,
+    follower_port: u16,
+) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    // 1. Follower Metadata advertises all 3 brokers and active Raft controller_id,
+    //    while CreateTopics & Produce on follower return NotController / NotLeaderOrFollower.
+    {
+        let ffd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(follower_port), .None)?
+        defer std.sys.Net.close_quiet(move ffd)
+
+        let (_, md_body) = tcp_rpc(
+            ffd,
+            nomak.protocol.ApiKey.Metadata,
+            12i16,
+            1,
+            nomak.protocol.RequestBody.Metadata(nomak.protocol.MetadataRequest { topics: .None }),
+        )?
+        let nomak.protocol.ResponseBody.Metadata(md) = md_body else { return false }
+        if md.brokers.len() != 3 || md.controller_id != leader_id || md.cluster_id != .Some("nomak-raft-it") {
+            return false
+        }
+
+        let (_, ct_body) = tcp_rpc(
+            ffd,
+            nomak.protocol.ApiKey.CreateTopics,
+            7i16,
+            2,
+            nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+                topics: [nomak.protocol.CreatableTopic { name: "orders", num_partitions: 2, replication_factor: 3i16 }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.CreateTopics(ct) = ct_body else { return false }
+        if ct.topics[0].error_code != nomak.protocol.ErrorCode.NotController.code() {
+            return false
+        }
+
+        let b0: Vec<u8> = make_test_batch(["nope"], 1_700_000_000_000)?
+        let (_, pr_body) = tcp_rpc(
+            ffd,
+            nomak.protocol.ApiKey.Produce,
+            9i16,
+            3,
+            nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                acks: 1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "orders",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b0) }],
+                }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.Produce(pr) = pr_body else { return false }
+        if pr.responses[0].partition_responses[0].error_code != nomak.protocol.ErrorCode.NotLeaderOrFollower.code() {
+            return false
+        }
+    }
+
+    // 2. Leader CreateTopics, Produce (acks=-1), ListOffsets, and Fetch succeed via Raft quorum!
+    {
+        let lfd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(leader_port), .None)?
+        defer std.sys.Net.close_quiet(move lfd)
+
+        let (_, ct_body) = tcp_rpc(
+            lfd,
+            nomak.protocol.ApiKey.CreateTopics,
+            7i16,
+            10,
+            nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+                topics: [nomak.protocol.CreatableTopic { name: "orders", num_partitions: 2, replication_factor: 3i16 }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.CreateTopics(ct) = ct_body else { return false }
+        if ct.topics[0].error_code != 0i16 || ct.topics[0].topic_id != topic_uuid("orders") {
+            return false
+        }
+        let orders_id: nomak.protocol.Uuid = ct.topics[0].topic_id
+
+        let (_, md_body) = tcp_rpc(
+            lfd,
+            nomak.protocol.ApiKey.Metadata,
+            12i16,
+            11,
+            nomak.protocol.RequestBody.Metadata(nomak.protocol.MetadataRequest {
+                topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some("orders") }]),
+            }),
+        )?
+        let nomak.protocol.ResponseBody.Metadata(md) = md_body else { return false }
+        if md.topics[0].error_code != 0i16
+            || md.topics[0].partitions.len() != 2
+            || md.topics[0].partitions[0].leader_id != leader_id
+            || md.topics[0].partitions[0].leader_epoch != term.to_i32()
+            || md.topics[0].partitions[0].replica_nodes != [0, 1, 2]
+            || md.topics[0].partitions[0].isr_nodes != [0, 1, 2]
+        {
+            return false
+        }
+
+        let batch1: Vec<u8> = make_test_batch(["ord-0", "ord-1"], 1_700_000_000_000)?
+        let batch2: Vec<u8> = make_test_batch(["ord-p1-0"], 1_700_000_001_000)?
+        let (_, pr_body) = tcp_rpc(
+            lfd,
+            nomak.protocol.ApiKey.Produce,
+            9i16,
+            12,
+            nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                acks: -1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "orders",
+                    partition_data: [
+                        nomak.protocol.PartitionProduceData { index: 0, records: .Some(batch1) },
+                        nomak.protocol.PartitionProduceData { index: 1, records: .Some(batch2) },
+                    ],
+                }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.Produce(pr) = pr_body else { return false }
+        if pr.responses[0].partition_responses[0].error_code != 0i16
+            || pr.responses[0].partition_responses[0].base_offset != 0
+            || pr.responses[0].partition_responses[1].error_code != 0i16
+            || pr.responses[0].partition_responses[1].base_offset != 0
+        {
+            return false
+        }
+
+        let (_, f_body) = tcp_rpc(
+            lfd,
+            nomak.protocol.ApiKey.Fetch,
+            13i16,
+            13,
+            nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+                topics: [nomak.protocol.FetchTopic {
+                    topic_id: orders_id,
+                    partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+                }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.Fetch(fr) = f_body else { return false }
+        let fp: nomak.protocol.FetchPartitionResponse = fr.responses[0].partitions[0]
+        if fp.error_code != 0i16 || fp.high_watermark != 2 {
+            return false
+        }
+        let .Some(rec_bytes) = fp.records else { return false }
+        let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(rec_bytes.view_of())?
+        if batches.len() != 1
+            || batches[0].records[0].value != .Some(std.bytes.of_str("ord-0"))
+            || batches[0].records[1].value != .Some(std.bytes.of_str("ord-1"))
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_cluster_e2e_client_ops(
+    leader_id: i32,
+    term: u64,
+    leader_port: u16,
+    follower_port: u16,
+) -> Result<(), Error> needs { std.sys.Net } {
+    try {
+        if run_cluster_e2e_client_inner(leader_id, term, leader_port, follower_port)? {
+            .Ok(())
+        } else {
+            .Err(Error.InvalidConfig { reason: "e2e cluster assertion failed" })
+        }
+    } catch {
+        std.sys.IoError { kind, path } => .Err(Error.Io { kind, path })
+        e => .Err(wrap_protocol(e))
+    }
+}
+
+priv fn run_failover_phase1_inner(leader_port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(leader_port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let (_, ct_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.CreateTopics,
+        7i16,
+        1,
+        nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+            topics: [nomak.protocol.CreatableTopic { name: "ledger", num_partitions: 1, replication_factor: 3i16 }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.CreateTopics(ct) = ct_body else { return false }
+    if ct.topics[0].error_code != 0i16 { return false }
+
+    let b1: Vec<u8> = make_test_batch(["tx-0", "tx-1"], 1_700_000_000_000)?
+    let (_, pr1_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Produce,
+        9i16,
+        2,
+        nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+            acks: -1i16,
+            topic_data: [nomak.protocol.TopicProduceData {
+                name: "ledger",
+                partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b1) }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Produce(pr1) = pr1_body else { return false }
+    if pr1.responses[0].partition_responses[0].error_code != 0i16
+        || pr1.responses[0].partition_responses[0].base_offset != 0
+    {
+        return false
+    }
+
+    let b2: Vec<u8> = make_test_batch(["tx-2"], 1_700_000_001_000)?
+    let (_, pr2_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Produce,
+        9i16,
+        3,
+        nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+            acks: -1i16,
+            topic_data: [nomak.protocol.TopicProduceData {
+                name: "ledger",
+                partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b2) }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Produce(pr2) = pr2_body else { return false }
+    pr2.responses[0].partition_responses[0].error_code == 0i16
+        && pr2.responses[0].partition_responses[0].base_offset == 2
+}
+
+priv fn run_failover_phase1_client(leader_port: u16) -> Result<(), Error> needs { std.sys.Net } {
+    try {
+        if run_failover_phase1_inner(leader_port)? {
+            .Ok(())
+        } else {
+            .Err(Error.InvalidConfig { reason: "failover phase 1 assertion failed" })
+        }
+    } catch {
+        std.sys.IoError { kind, path } => .Err(Error.Io { kind, path })
+        e => .Err(wrap_protocol(e))
+    }
+}
+
+priv fn run_failover_phase2_inner(
+    new_leader_id: i32,
+    new_term: u64,
+    new_leader_port: u16,
+) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(new_leader_port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let (_, md_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Metadata,
+        12i16,
+        20,
+        nomak.protocol.RequestBody.Metadata(nomak.protocol.MetadataRequest {
+            topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some("ledger") }]),
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Metadata(md) = md_body else { return false }
+    if md.controller_id != new_leader_id
+        || md.topics[0].partitions[0].leader_id != new_leader_id
+        || md.topics[0].partitions[0].leader_epoch < new_term.to_i32()
+    {
+        return false
+    }
+
+    let (_, f1_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Fetch,
+        12i16,
+        21,
+        nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+            topics: [nomak.protocol.FetchTopic {
+                topic: "ledger",
+                partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Fetch(f1) = f1_body else { return false }
+    let fp1: nomak.protocol.FetchPartitionResponse = f1.responses[0].partitions[0]
+    if fp1.error_code != 0i16 || fp1.high_watermark != 3 { return false }
+    let .Some(raw1) = fp1.records else { return false }
+    let bs1: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(raw1.view_of())?
+    if bs1.len() != 2
+        || bs1[0].records[0].value != .Some(std.bytes.of_str("tx-0"))
+        || bs1[0].records[1].value != .Some(std.bytes.of_str("tx-1"))
+        || bs1[1].records[0].value != .Some(std.bytes.of_str("tx-2"))
+    {
+        return false
+    }
+
+    let b3: Vec<u8> = make_test_batch(["tx-3-after-failover"], 1_700_000_002_000)?
+    let (_, pr3_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Produce,
+        9i16,
+        22,
+        nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+            acks: -1i16,
+            topic_data: [nomak.protocol.TopicProduceData {
+                name: "ledger",
+                partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b3) }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Produce(pr3) = pr3_body else { return false }
+    pr3.responses[0].partition_responses[0].error_code == 0i16
+        && pr3.responses[0].partition_responses[0].base_offset == 3
+}
+
+priv fn run_failover_phase2_client(new_leader_id: i32, new_term: u64, new_leader_port: u16) -> Result<(), Error> needs { std.sys.Net } {
+    try {
+        if run_failover_phase2_inner(new_leader_id, new_term, new_leader_port)? {
+            .Ok(())
+        } else {
+            .Err(Error.InvalidConfig { reason: "failover phase 2 assertion failed" })
+        }
+    } catch {
+        std.sys.IoError { kind, path } => .Err(Error.Io { kind, path })
+        e => .Err(wrap_protocol(e))
+    }
+}
+
+priv fn recv_handle_opt(ch: std.sync.Channel<ClusterServerHandle>) -> Option<ClusterServerHandle> {
+    let r: Result<ClusterServerHandle, std.sync.ChannelClosed> = try {
+        .Ok(ch.recv()?)
+    } catch {
+        e => .Err(e)
+    }
+    match move r {
+        .Ok(h) => .Some(move h)
+        .Err(_) => .None
+    }
+}
+
+priv fn release_handle_opt(move h: Option<ClusterServerHandle>) {
+    match move h {
+        .Some(v) => ClusterServerHandle.release(move v)
+        .None => ()
+    }
+}
+
+test "3-node loopback Raft cluster elects leader, replicates CreateTopics/Produce/Fetch, and rejects writes on followers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-cluster-e2e-")?
+        defer close_tempdir_quiet_cluster(move tmp)
+
+        let ports: Vec<u16> = reserve_ephemeral_ports(6)?
+        let kafka_ports: Vec<u16> = [ports[0], ports[1], ports[2]]
+        let raft_ports: Vec<u16> = [ports[3], ports[4], ports[5]]
+        let cfgs: Vec<Config> = make_3node_cluster_configs(tmp.path(), kafka_ports, raft_ports)
+
+        let ch0: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+        let ch1: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+        let ch2: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+        defer drain_handle_channel(move ch0)
+        defer drain_handle_channel(move ch1)
+        defer drain_handle_channel(move ch2)
+
+        let client_res: Result<(), Error> = .Err(Error.InvalidConfig { reason: "did not run" })
+        let all_applied: bool = false
+
+        let (r0, r1, r2): (Result<(), Error>, Result<(), Error>, Result<(), Error>) = scope {
+            let t0 = fork { spawn_cluster_node(cfgs[0], ch0) }
+            let t1 = fork { spawn_cluster_node(cfgs[1], ch1) }
+            let t2 = fork { spawn_cluster_node(cfgs[2], ch2) }
+
+            let h0_opt: Option<ClusterServerHandle> = recv_handle_opt(ch0)
+            let h1_opt: Option<ClusterServerHandle> = recv_handle_opt(ch1)
+            let h2_opt: Option<ClusterServerHandle> = recv_handle_opt(ch2)
+
+            if h0_opt is .Some(h0) && h1_opt is .Some(h1) && h2_opt is .Some(h2) {
+                if wait_for_cluster_leader(h0, h1, h2, true, true, true, 1, 5_000) is .Some((leader_id, term)) {
+                    let follower_id: i32 = (leader_id + 1) % 3
+                    client_res = run_cluster_e2e_client_ops(
+                        leader_id,
+                        term,
+                        kafka_ports[leader_id.to_u64()],
+                        kafka_ports[follower_id.to_u64()],
+                    )
+                    let target_ci: u64 = if leader_id == 0 {
+                        h0.commit_index()
+                    } else if leader_id == 1 {
+                        h1.commit_index()
+                    } else {
+                        h2.commit_index()
+                    }
+                    all_applied = wait_for_applied(h0, target_ci, 3_000)
+                        && wait_for_applied(h1, target_ci, 3_000)
+                        && wait_for_applied(h2, target_ci, 3_000)
+                }
+                h0.shutdown()
+                h1.shutdown()
+                h2.shutdown()
+            } else {
+                if h0_opt is .Some(h) { h.shutdown() }
+                if h1_opt is .Some(h) { h.shutdown() }
+                if h2_opt is .Some(h) { h.shutdown() }
+            }
+            release_handle_opt(move h0_opt)
+            release_handle_opt(move h1_opt)
+            release_handle_opt(move h2_opt)
+
+            (
+                std.tasks.Task.join_ok(move t0),
+                std.tasks.Task.join_ok(move t1),
+                std.tasks.Task.join_ok(move t2),
+            )
+        }
+        assert client_res is .Ok(())
+        assert all_applied
+        assert r0 is .Ok(())
+        assert r1 is .Ok(())
+        assert r2 is .Ok(())
+    }
+}
+
+priv fn run_rejoin_check(
+    cfg: Config,
+    ch_rejoin: std.sync.Channel<ClusterServerHandle>,
+    final_commit: u64,
+    min_term: u64,
+) -> (bool, Result<(), Error>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    scope {
+        let t_rejoin = fork { spawn_cluster_node(cfg, ch_rejoin) }
+        let h_opt: Option<ClusterServerHandle> = recv_handle_opt(ch_rejoin)
+        let ok: bool = false
+        if h_opt is .Some(hr) {
+            ok = wait_for_applied(hr, final_commit, 5_000)
+                && hr.current_term() >= min_term
+                && !hr.is_leader()
+            hr.shutdown()
+        }
+        release_handle_opt(move h_opt)
+        let res: Result<(), Error> = std.tasks.Task.join_ok(move t_rejoin)
+        (ok, res)
+    }
+}
+
+test "3-node loopback Raft cluster survives leader failover, preserves committed records, accepts new writes, and catches up rejoined old leader" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-cluster-failover-")?
+        defer close_tempdir_quiet_cluster(move tmp)
+
+        let ports: Vec<u16> = reserve_ephemeral_ports(6)?
+        let kafka_ports: Vec<u16> = [ports[0], ports[1], ports[2]]
+        let raft_ports: Vec<u16> = [ports[3], ports[4], ports[5]]
+        let cfgs: Vec<Config> = make_3node_cluster_configs(tmp.path(), kafka_ports, raft_ports)
+
+        let ch0: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+        let ch1: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+        let ch2: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+        let ch_rejoin: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+        defer drain_handle_channel(move ch0)
+        defer drain_handle_channel(move ch1)
+        defer drain_handle_channel(move ch2)
+        defer drain_handle_channel(move ch_rejoin)
+
+        let old_leader_id: i32 = -1
+        let phase1_res: Result<(), Error> = .Err(Error.InvalidConfig { reason: "did not run phase 1" })
+        let phase2_res: Result<(), Error> = .Err(Error.InvalidConfig { reason: "did not run phase 2" })
+        let rejoined_ok: bool = false
+        let failover_ok: bool = false
+
+        let (r0, r1, r2, r_rejoin): (Result<(), Error>, Result<(), Error>, Result<(), Error>, Result<(), Error>) = scope {
+            let t0 = fork { spawn_cluster_node(cfgs[0], ch0) }
+            let t1 = fork { spawn_cluster_node(cfgs[1], ch1) }
+            let t2 = fork { spawn_cluster_node(cfgs[2], ch2) }
+
+            let h0_opt: Option<ClusterServerHandle> = recv_handle_opt(ch0)
+            let h1_opt: Option<ClusterServerHandle> = recv_handle_opt(ch1)
+            let h2_opt: Option<ClusterServerHandle> = recv_handle_opt(ch2)
+
+            let final_commit: u64 = 0
+            let min_rejoin_term: u64 = 0
+
+            if h0_opt is .Some(h0) && h1_opt is .Some(h1) && h2_opt is .Some(h2) {
+                if wait_for_cluster_leader(h0, h1, h2, true, true, true, 1, 5_000) is .Some((l1, t_first)) {
+                    old_leader_id = l1
+                    phase1_res = run_failover_phase1_client(kafka_ports[l1.to_u64()])
+
+                    // Kill leader L1 to force Raft failover on the remaining 2/3 quorum!
+                    if l1 == 0 { h0.shutdown() } else if l1 == 1 { h1.shutdown() } else { h2.shutdown() }
+
+                    if wait_for_cluster_leader(h0, h1, h2, l1 != 0, l1 != 1, l1 != 2, t_first + 1, 5_000) is .Some((l2, t_second)) {
+                        failover_ok = l2 != l1 && t_second > t_first
+                        min_rejoin_term = t_second
+                        phase2_res = run_failover_phase2_client(l2, t_second, kafka_ports[l2.to_u64()])
+                        final_commit = if l2 == 0 {
+                            h0.commit_index()
+                        } else if l2 == 1 {
+                            h1.commit_index()
+                        } else {
+                            h2.commit_index()
+                        }
+                    }
+                }
+            }
+
+            if old_leader_id == 0 && failover_ok {
+                let res0: Result<(), Error> = std.tasks.Task.join_ok(move t0)
+                let (rok, rrej) = run_rejoin_check(cfgs[0], ch_rejoin, final_commit, min_rejoin_term)
+                rejoined_ok = rok
+                if h0_opt is .Some(h) { h.shutdown() }
+                if h1_opt is .Some(h) { h.shutdown() }
+                if h2_opt is .Some(h) { h.shutdown() }
+                release_handle_opt(move h0_opt)
+                release_handle_opt(move h1_opt)
+                release_handle_opt(move h2_opt)
+                (res0, std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2), rrej)
+            } else if old_leader_id == 1 && failover_ok {
+                let res1: Result<(), Error> = std.tasks.Task.join_ok(move t1)
+                let (rok, rrej) = run_rejoin_check(cfgs[1], ch_rejoin, final_commit, min_rejoin_term)
+                rejoined_ok = rok
+                if h0_opt is .Some(h) { h.shutdown() }
+                if h1_opt is .Some(h) { h.shutdown() }
+                if h2_opt is .Some(h) { h.shutdown() }
+                release_handle_opt(move h0_opt)
+                release_handle_opt(move h1_opt)
+                release_handle_opt(move h2_opt)
+                (std.tasks.Task.join_ok(move t0), res1, std.tasks.Task.join_ok(move t2), rrej)
+            } else if old_leader_id == 2 && failover_ok {
+                let res2: Result<(), Error> = std.tasks.Task.join_ok(move t2)
+                let (rok, rrej) = run_rejoin_check(cfgs[2], ch_rejoin, final_commit, min_rejoin_term)
+                rejoined_ok = rok
+                if h0_opt is .Some(h) { h.shutdown() }
+                if h1_opt is .Some(h) { h.shutdown() }
+                if h2_opt is .Some(h) { h.shutdown() }
+                release_handle_opt(move h0_opt)
+                release_handle_opt(move h1_opt)
+                release_handle_opt(move h2_opt)
+                (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), res2, rrej)
+            } else {
+                if h0_opt is .Some(h) { h.shutdown() }
+                if h1_opt is .Some(h) { h.shutdown() }
+                if h2_opt is .Some(h) { h.shutdown() }
+                release_handle_opt(move h0_opt)
+                release_handle_opt(move h1_opt)
+                release_handle_opt(move h2_opt)
+                (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2), .Ok(()))
+            }
+        }
+
+        assert old_leader_id >= 0
+        assert phase1_res is .Ok(())
+        assert failover_ok
+        assert phase2_res is .Ok(())
+        assert rejoined_ok
+        assert r0 is .Ok(())
+        assert r1 is .Ok(())
+        assert r2 is .Ok(())
+        assert r_rejoin is .Ok(())
+
+        // Reopen the rejoined old leader's Broker from disk and confirm all 4 replicated records are persisted!
+        let b_check: Broker = Broker.open(cfgs[old_leader_id.to_u64()])?
+        defer Broker.close_quiet(move b_check)
+        assert b_check.partition_offsets("ledger", 0) == .Some((0, 4))
+        let fr: nomak.protocol.FetchResponse = b_check.handle_fetch(
+            nomak.protocol.FetchRequest {
+                topics: [nomak.protocol.FetchTopic {
+                    topic: "ledger",
+                    partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+                }],
+            },
+            12i16,
+        )
+        let .Some(raw_final) = fr.responses[0].partitions[0].records else { assert false }
+        let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(raw_final.view_of())?
+        assert batches.len() == 3
+        assert batches[0].records[0].value == .Some(std.bytes.of_str("tx-0"))
+        assert batches[0].records[1].value == .Some(std.bytes.of_str("tx-1"))
+        assert batches[1].records[0].value == .Some(std.bytes.of_str("tx-2"))
+        assert batches[2].records[0].value == .Some(std.bytes.of_str("tx-3-after-failover"))
+    }
+}
