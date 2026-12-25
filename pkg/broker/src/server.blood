@@ -342,6 +342,7 @@ priv fn drain_conn_frames(
     now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs } {
+    let dirty_sync: Vec<(u64, u64)> = []
     while !conn.closed && conn.rx_pos < conn.rx.len() {
         let rx_base: u64 = conn.rx_pos
         let status_res: Result<nomak.protocol.FrameStatus, nomak.protocol.Error> = try {
@@ -352,6 +353,8 @@ priv fn drain_conn_frames(
         match status_res {
             .Ok(.Incomplete { .. }) => break
             .Ok(.Complete { payload_start, payload_end, next_pos }) => {
+                let has_more_rx: bool = rx_base + next_pos < conn.rx.len()
+                let defer_sync: bool = has_more_rx || !dirty_sync.is_empty()
                 let outcome: StreamFrameOutcome = broker.process_frame_payload_stream(
                     mut conn.rx,
                     rx_base + payload_start,
@@ -360,6 +363,8 @@ priv fn drain_conn_frames(
                     mut conn.tx_buf,
                     mut conn.tx_items,
                     conn.tx_head,
+                    defer_sync,
+                    mut dirty_sync,
                 )
                 conn.rx_pos = rx_base + next_pos
                 match outcome {
@@ -377,6 +382,22 @@ priv fn drain_conn_frames(
                 conn.closed = true
                 break
             }
+        }
+    }
+
+    // Strictly fsync every dirty acks=all partition before any response bytes leave the socket.
+    if !dirty_sync.is_empty() && !conn.closed {
+        let sync_res: Result<(), Error> = try {
+            broker.sync_dirty_partitions(dirty_sync)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if sync_res is .Err(_) {
+            conn.closed = true
+            conn.tx_items.clear()
+            conn.tx_head = 0
+            conn.tx_buf.clear()
         }
     }
 

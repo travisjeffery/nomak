@@ -2741,6 +2741,29 @@ priv fn parse_produce_spans(
     ParsedProduceSpans { acks, topics }
 }
 
+/// Syncs the active segment `.log` file for every `(topic_idx, part_idx)` in `dirty`.
+pub fn Broker.sync_dirty_partitions(
+    b: Broker,
+    dirty: Vec<(u64, u64)>,
+) needs { std.sys.Fs } fails { Error } {
+    for i in 0..dirty.len() {
+        let (t_idx, p_idx) = dirty[i]
+        if t_idx < b.topics.len() && p_idx < b.topics[t_idx].partitions.len() {
+            b.topics[t_idx].partitions[p_idx].sync()?
+        }
+    }
+}
+
+priv fn push_dirty_partition(mut dirty: Vec<(u64, u64)>, t_idx: u64, p_idx: u64) {
+    for i in 0..dirty.len() {
+        let (et, ep) = dirty[i]
+        if et == t_idx && ep == p_idx {
+            return
+        }
+    }
+    dirty.push((t_idx, p_idx))
+}
+
 priv fn Broker.handle_produce_stream(
     mut b: Broker,
     correlation_id: i32,
@@ -2750,9 +2773,12 @@ priv fn Broker.handle_produce_stream(
     mut tx_buf: std.bytes.Bytes,
     mut tx_items: Vec<TxChunk>,
     tx_head: u64,
+    defer_sync: bool,
+    mut dirty_sync: Vec<(u64, u64)>,
 ) -> StreamFrameOutcome needs { std.sys.Fs } {
     let valid_acks: bool = parsed.acks == -1i16 || parsed.acks == 0i16 || parsed.acks == 1i16
     let sync_required: bool = parsed.acks == -1i16
+    let inline_sync: bool = sync_required && !defer_sync
     let send_reply: bool = parsed.acks != 0i16
     let flex: bool = version >= nomak.protocol.PRODUCE_FLEXIBLE_VERSION
 
@@ -2765,7 +2791,7 @@ priv fn Broker.handle_produce_stream(
                     let pd: ProducePartSpan = td.parts[j]
                     if valid_acks && pd.index >= 0 && pd.index.to_u64() < b.topics[t_idx].partitions.len() && pd.has_records {
                         let _ = b.topics[t_idx].partitions[pd.index.to_u64()]
-                            .append_batches_in_place(mut rx_buf, pd.records_start, pd.records_end, 0, sync_required)
+                            .append_batches_in_place(mut rx_buf, pd.records_start, pd.records_end, 0, false)
                     }
                 }
             }
@@ -2803,13 +2829,16 @@ priv fn Broker.handle_produce_stream(
                         }
                     } else {
                         b.topics[t_idx].partitions[p_idx]
-                            .append_batches_in_place(mut rx_buf, pd.records_start, pd.records_end, 0, sync_required)
+                            .append_batches_in_place(mut rx_buf, pd.records_start, pd.records_end, 0, inline_sync)
                     }
                     match outcome {
                         .Ok { base_offset: bo, log_start_offset: lso } => {
                             err_code = nomak.protocol.ErrorCode.None.code()
                             base_offset = bo
                             log_start_offset = lso
+                            if sync_required && defer_sync && pd.has_records && pd.records_end > pd.records_start {
+                                push_dirty_partition(mut dirty_sync, t_idx, p_idx)
+                            }
                         }
                         .Err { error_code: ec } => {
                             err_code = ec.code()
@@ -2888,32 +2917,13 @@ pub fn Broker.process_frame_payload_stream(
     mut tx_buf: std.bytes.Bytes,
     mut tx_items: Vec<TxChunk>,
     tx_head: u64,
+    defer_sync: bool,
+    mut dirty_sync: Vec<(u64, u64)>,
 ) -> StreamFrameOutcome needs { std.sys.Fs } {
     let payload_len: u64 = payload_end - payload_start
     if payload_len >= 8 {
         let raw_key: i16 = std.bytes.load_u16_be(rx_buf.view_range(payload_start, payload_end), 0).to_i16()
         let api_version: i16 = std.bytes.load_u16_be(rx_buf.view_range(payload_start, payload_end), 2).to_i16()
-        if raw_key == nomak.protocol.ApiKey.Fetch.code()
-            && api_version >= nomak.protocol.FETCH_MIN_VERSION
-            && api_version <= nomak.protocol.FETCH_MAX_VERSION
-        {
-            let payload: [u8] = rx_buf.view_range(payload_start, payload_end)
-            let fetch_res: Result<(), nomak.protocol.Error> = try {
-                let hdr_ver: i16 = nomak.protocol.request_header_version(nomak.protocol.ApiKey.Fetch, api_version)
-                let cur: nomak.protocol.Cursor = nomak.protocol.Cursor.new()
-                let header: nomak.protocol.RequestHeader = nomak.protocol.RequestHeader.decode(payload, mut cur, hdr_ver)?
-                let req: nomak.protocol.FetchRequest = nomak.protocol.FetchRequest.decode(payload, mut cur, api_version)?
-                cur.expect_eof(payload, "request payload")?
-                b.enqueue_fetch_stream(header.correlation_id, api_version, req, mut tx_buf, mut tx_items, tx_head)?
-                .Ok(())
-            } catch {
-                e => .Err(e)
-            }
-            return match fetch_res {
-                .Ok(_) => StreamFrameOutcome.Enqueued
-                .Err(error) => StreamFrameOutcome.ProtocolError { error }
-            }
-        }
         if raw_key == nomak.protocol.ApiKey.Produce.code()
             && api_version >= nomak.protocol.PRODUCE_MIN_VERSION
             && api_version <= nomak.protocol.PRODUCE_MAX_VERSION
@@ -2937,8 +2947,61 @@ pub fn Broker.process_frame_payload_stream(
                     mut tx_buf,
                     mut tx_items,
                     tx_head,
+                    defer_sync,
+                    mut dirty_sync,
                 )
                 .Err(error) => StreamFrameOutcome.ProtocolError { error }
+            }
+        }
+        // Flush any pending deferred acks=all syncs before handling non-Produce requests (e.g. DeleteTopics).
+        if !dirty_sync.is_empty() {
+            let sync_res: Result<(), Error> = try {
+                b.sync_dirty_partitions(dirty_sync)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            dirty_sync.clear()
+            if sync_res is .Err(_) {
+                return StreamFrameOutcome.ProtocolError {
+                    error: nomak.protocol.Error.InvalidRecordBatch { reason: "failed to sync produce batch" },
+                }
+            }
+        }
+        if raw_key == nomak.protocol.ApiKey.Fetch.code()
+            && api_version >= nomak.protocol.FETCH_MIN_VERSION
+            && api_version <= nomak.protocol.FETCH_MAX_VERSION
+        {
+            let payload: [u8] = rx_buf.view_range(payload_start, payload_end)
+            let fetch_res: Result<(), nomak.protocol.Error> = try {
+                let hdr_ver: i16 = nomak.protocol.request_header_version(nomak.protocol.ApiKey.Fetch, api_version)
+                let cur: nomak.protocol.Cursor = nomak.protocol.Cursor.new()
+                let header: nomak.protocol.RequestHeader = nomak.protocol.RequestHeader.decode(payload, mut cur, hdr_ver)?
+                let req: nomak.protocol.FetchRequest = nomak.protocol.FetchRequest.decode(payload, mut cur, api_version)?
+                cur.expect_eof(payload, "request payload")?
+                b.enqueue_fetch_stream(header.correlation_id, api_version, req, mut tx_buf, mut tx_items, tx_head)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            return match fetch_res {
+                .Ok(_) => StreamFrameOutcome.Enqueued
+                .Err(error) => StreamFrameOutcome.ProtocolError { error }
+            }
+        }
+    }
+
+    if !dirty_sync.is_empty() {
+        let sync_res: Result<(), Error> = try {
+            b.sync_dirty_partitions(dirty_sync)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        dirty_sync.clear()
+        if sync_res is .Err(_) {
+            return StreamFrameOutcome.ProtocolError {
+                error: nomak.protocol.Error.InvalidRecordBatch { reason: "failed to sync produce batch" },
             }
         }
     }
