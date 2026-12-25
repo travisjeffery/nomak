@@ -1,0 +1,943 @@
+namespace nomak.broker
+
+/// One topic managed by the single-node [[Broker]], owning one linear [[Partition]] per partition index.
+pub linear struct TopicState {
+    pub name: str
+    pub topic_id: nomak.protocol.Uuid
+    pub partitions: Vec<Partition>
+}
+
+priv fn close_partitions_quiet(move parts: Vec<Partition>) needs { std.sys.Fs } {
+    for p in move parts {
+        Partition.close_quiet(move p)
+    }
+}
+
+priv fn close_topics_quiet(move topics: Vec<TopicState>) needs { std.sys.Fs } {
+    for t in move topics {
+        let TopicState { partitions, .. } = move t
+        close_partitions_quiet(move partitions)
+    }
+}
+
+/// Result of dispatching a decoded Kafka request against a [[Broker]].
+@derive(Eq)
+pub enum DispatchOutcome {
+    Reply {
+        correlation_id: i32
+        api_version: i16
+        body: nomak.protocol.ResponseBody
+    }
+    /// Returned for fire-and-forget requests such as `Produce` with `acks == 0`.
+    NoReply
+}
+
+/// Result of processing one raw Kafka request payload (post-frame-prefix).
+@derive(Eq)
+pub enum FrameOutcome {
+    /// Encoded Kafka response frame (`[size: i32 BE][ResponseHeader][ResponseBody]`) ready to write.
+    SendFrame { bytes: Vec<u8> }
+    /// Valid request that requires no response on the wire (e.g. `Produce` with `acks == 0`).
+    NoReply
+    /// Unrecoverable protocol decode error; the TCP server closes the offending client cleanly.
+    ProtocolError { error: nomak.protocol.Error }
+}
+
+/// Single-broker Kafka state machine managing persistent topics, partitions, and `CommitLog`s.
+pub linear struct Broker {
+    priv config: Config
+    priv topics: Vec<TopicState>
+    priv name_to_idx: Map<str, u64>
+    priv id_to_idx: Map<nomak.protocol.Uuid, u64>
+}
+
+priv fn open_topic_partitions(
+    data_dir: str,
+    name: str,
+    num_partitions: i32,
+    storage_cfg: nomak.storage.Config,
+) -> Vec<Partition> needs { std.sys.Fs } fails { Error } {
+    let parts: Vec<Partition> = Vec.new_linear<Partition>()
+    let count: u64 = num_partitions.to_u64()
+    for p_idx in 0..count {
+        let open_res: Result<Partition, Error> = try {
+            .Ok(Partition.open(data_dir, name, p_idx.to_i32(), storage_cfg)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move open_res {
+            .Ok(part) => parts.push_linear(move part)
+            .Err(e) => {
+                close_partitions_quiet(move parts)
+                fail e
+            }
+        }
+    }
+    parts
+}
+
+/// Opens a broker against `config.data_dir`, restoring persisted topic metadata and reopening all
+/// topic-partition `CommitLog`s (recovering torn tails and rebuilding sparse indexes).
+pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error } {
+    config.validate()?
+    try {
+        std.sys.Fs.make_dir_all(config.data_dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let maybe_meta: Option<PersistedMetadata> = load_metadata(config.data_dir)?
+    let topics: Vec<TopicState> = Vec.new_linear<TopicState>()
+    let name_to_idx: Map<str, u64> = Map.new()
+    let id_to_idx: Map<nomak.protocol.Uuid, u64> = Map.new()
+    if maybe_meta is .Some(meta) {
+        let mpath: str = metadata_path(config.data_dir)
+        for i in 0..meta.topics.len() {
+            let pt: PersistedTopic = meta.topics[i]
+            if !is_valid_topic_name(pt.name) {
+                close_topics_quiet(move topics)
+                fail Error.CorruptMetadata { path: mpath, reason: "invalid topic name in metadata: ${pt.name}" }
+            }
+            if pt.num_partitions < 1 || pt.num_partitions > MAX_PARTITIONS_PER_TOPIC {
+                close_topics_quiet(move topics)
+                fail Error.CorruptMetadata { path: mpath, reason: "invalid partition count ${pt.num_partitions} for topic ${pt.name}" }
+            }
+            if name_to_idx.contains(pt.name) {
+                close_topics_quiet(move topics)
+                fail Error.CorruptMetadata { path: mpath, reason: "duplicate topic in metadata: ${pt.name}" }
+            }
+            let tid_res: Result<nomak.protocol.Uuid, Error> = try {
+                .Ok(uuid_from_hex(pt.topic_id_hex, mpath)?)
+            } catch {
+                e => .Err(e)
+            }
+            let tid: nomak.protocol.Uuid = match tid_res {
+                .Ok(u) => u
+                .Err(e) => {
+                    close_topics_quiet(move topics)
+                    fail e
+                }
+            }
+            let parts_res: Result<Vec<Partition>, Error> = try {
+                .Ok(open_topic_partitions(config.data_dir, pt.name, pt.num_partitions, config.storage)?)
+            } catch {
+                e => .Err(e)
+            }
+            let parts: Vec<Partition> = match move parts_res {
+                .Ok(ps) => ps
+                .Err(e) => {
+                    close_topics_quiet(move topics)
+                    fail e
+                }
+            }
+            let idx: u64 = topics.len()
+            name_to_idx.insert(pt.name.clone(), idx)
+            id_to_idx.insert(tid, idx)
+            topics.push_linear(TopicState {
+                name: pt.name.clone(),
+                topic_id: tid,
+                partitions: parts,
+            })
+        }
+    }
+
+    let broker: Broker = Broker { config: config.clone(), topics, name_to_idx, id_to_idx }
+    if maybe_meta is .None {
+        let save_res: Result<(), Error> = try {
+            broker.persist_metadata()?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if save_res is .Err(e) {
+            Broker.close_quiet(move broker)
+            fail e
+        }
+    }
+    broker
+}
+
+pub fn Broker.config(b: Broker) -> view Config {
+    b.config
+}
+
+/// Updates the advertised port (used by `BoundServer` when binding to ephemeral port `0`).
+pub fn Broker.set_advertised_port(mut b: Broker, port: i32) {
+    b.config.advertised_port = port
+}
+
+/// Returns the number of topics currently hosted by this broker.
+pub fn Broker.topic_count(b: Broker) -> u64 {
+    b.topics.len()
+}
+
+/// Returns sorted topic names currently hosted by this broker.
+pub fn Broker.topic_names(b: Broker) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity<str>(b.topics.len())
+    for i in 0..b.topics.len() {
+        names.push(b.topics[i].name.clone())
+    }
+    names.sort()
+    names
+}
+
+/// Returns the deterministic UUID for an existing topic, or `.None` if it does not exist.
+pub fn Broker.topic_id(b: Broker, name: str) -> Option<nomak.protocol.Uuid> {
+    match b.name_to_idx.lookup(name) {
+        .Some(idx) => .Some(b.topics[idx].topic_id)
+        .None => .None
+    }
+}
+
+/// Returns the number of partitions for an existing topic, or `.None` if it does not exist.
+pub fn Broker.partition_count(b: Broker, name: str) -> Option<i32> {
+    match b.name_to_idx.lookup(name) {
+        .Some(idx) => .Some(b.topics[idx].partitions.len().to_i32())
+        .None => .None
+    }
+}
+
+/// Returns `(log_start_offset, next_offset)` for `(topic, partition)` if it exists.
+pub fn Broker.partition_offsets(b: Broker, name: str, partition: i32) -> Option<(i64, i64)> {
+    if partition < 0 {
+        return .None
+    }
+    let .Some(t_idx) = b.name_to_idx.lookup(name) else {
+        return .None
+    }
+    let p_u64: u64 = partition.to_u64()
+    if p_u64 >= b.topics[t_idx].partitions.len() {
+        return .None
+    }
+    .Some((
+        b.topics[t_idx].partitions[p_u64].log_start_offset(),
+        b.topics[t_idx].partitions[p_u64].next_offset(),
+    ))
+}
+
+priv fn Broker.persist_metadata(b: Broker) needs { std.sys.Fs } fails { Error } {
+    let list: Vec<PersistedTopic> = Vec.with_capacity<PersistedTopic>(b.topics.len())
+    for i in 0..b.topics.len() {
+        list.push(PersistedTopic {
+            name: b.topics[i].name.clone(),
+            topic_id_hex: uuid_to_hex(b.topics[i].topic_id),
+            num_partitions: b.topics[i].partitions.len().to_i32(),
+        })
+    }
+    let meta: PersistedMetadata = PersistedMetadata {
+        version: METADATA_FORMAT_VERSION,
+        broker_id: b.config.broker_id,
+        cluster_id: b.config.cluster_id.clone(),
+        topics: list,
+    }
+    save_metadata(b.config.data_dir, meta)?
+}
+
+/// Creates a new topic with `num_partitions` partitions backed by `CommitLog`s and persists metadata.
+pub fn Broker.create_topic(
+    mut b: Broker,
+    name: str,
+    num_partitions: i32,
+) -> Result<nomak.protocol.Uuid, nomak.protocol.ErrorCode> needs { std.sys.Fs } {
+    if !is_valid_topic_name(name) {
+        return .Err(nomak.protocol.ErrorCode.InvalidTopicException)
+    }
+    if num_partitions < 1 || num_partitions > MAX_PARTITIONS_PER_TOPIC {
+        return .Err(nomak.protocol.ErrorCode.InvalidPartitions)
+    }
+    if b.name_to_idx.contains(name) {
+        return .Err(nomak.protocol.ErrorCode.TopicAlreadyExists)
+    }
+
+    let tid: nomak.protocol.Uuid = topic_uuid(name)
+    let parts_res: Result<Vec<Partition>, Error> = try {
+        .Ok(open_topic_partitions(b.config.data_dir, name, num_partitions, b.config.storage)?)
+    } catch {
+        e => .Err(e)
+    }
+    let parts: Vec<Partition> = match move parts_res {
+        .Ok(ps) => ps
+        .Err(_) => return .Err(nomak.protocol.ErrorCode.KafkaStorageError)
+    }
+
+    let idx: u64 = b.topics.len()
+    b.name_to_idx.insert(name.clone(), idx)
+    b.id_to_idx.insert(tid, idx)
+    b.topics.push_linear(TopicState {
+        name: name.clone(),
+        topic_id: tid,
+        partitions: parts,
+    })
+
+    let save_res: Result<(), Error> = try {
+        b.persist_metadata()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if save_res is .Err(_) {
+        // Roll back in-memory registration so metadata stays consistent.
+        let _ = b.name_to_idx.remove(name)
+        let _ = b.id_to_idx.remove(tid)
+        match (try b.topics.pop_linear()) {
+            .Ok(popped) => {
+                let TopicState { partitions, .. } = move popped
+                close_partitions_quiet(move partitions)
+            }
+            .Err(_) => ()
+        }
+        return .Err(nomak.protocol.ErrorCode.KafkaStorageError)
+    }
+    .Ok(tid)
+}
+
+/// Handles `ApiVersionsRequest` (v0–v3).
+pub fn Broker.handle_api_versions(
+    _b: Broker,
+    _req: nomak.protocol.ApiVersionsRequest,
+    _version: i16,
+) -> nomak.protocol.ApiVersionsResponse {
+    nomak.protocol.ApiVersionsResponse {
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        api_keys: nomak.protocol.default_supported_apis(),
+        throttle_time_ms: 0,
+    }
+}
+
+priv fn Broker.build_metadata_topic(b: Broker, t_idx: u64) -> nomak.protocol.MetadataTopic {
+    let broker_id: i32 = b.config.broker_id
+    let pcount: u64 = b.topics[t_idx].partitions.len()
+    let partitions: Vec<nomak.protocol.MetadataPartition> = Vec.with_capacity<nomak.protocol.MetadataPartition>(pcount)
+    for p in 0..pcount {
+        partitions.push(nomak.protocol.MetadataPartition {
+            error_code: nomak.protocol.ErrorCode.None.code(),
+            partition_index: p.to_i32(),
+            leader_id: broker_id,
+            leader_epoch: 0,
+            replica_nodes: [broker_id],
+            isr_nodes: [broker_id],
+            offline_replicas: [],
+        })
+    }
+    nomak.protocol.MetadataTopic {
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        name: .Some(b.topics[t_idx].name.clone()),
+        topic_id: b.topics[t_idx].topic_id,
+        is_internal: false,
+        partitions,
+    }
+}
+
+/// Handles `MetadataRequest` (v0–v12), including optional auto-topic-creation and v10+ topic UUID lookup.
+pub fn Broker.handle_metadata(
+    mut b: Broker,
+    req: nomak.protocol.MetadataRequest,
+    version: i16,
+) -> nomak.protocol.MetadataResponse needs { std.sys.Fs } {
+    let broker_id: i32 = b.config.broker_id
+    let brokers: Vec<nomak.protocol.MetadataBroker> = [
+        nomak.protocol.MetadataBroker {
+            node_id: broker_id,
+            host: b.config.advertised_host.clone(),
+            port: b.config.effective_advertised_port(),
+            rack: .None,
+        },
+    ]
+
+    let topics_out: Vec<nomak.protocol.MetadataTopic> = []
+    let list_all: bool = match req.topics {
+        .None => true
+        .Some(ts) => version == 0 && ts.is_empty()
+    }
+
+    if list_all {
+        let sorted_names: Vec<str> = b.topic_names()
+        for i in 0..sorted_names.len() {
+            if b.name_to_idx.lookup(sorted_names[i]) is .Some(t_idx) {
+                topics_out.push(b.build_metadata_topic(t_idx))
+            }
+        }
+    } else if req.topics is .Some(requested) {
+        for i in 0..requested.len() {
+            let sel: nomak.protocol.MetadataRequestTopic = requested[i]
+            match sel.name {
+                .Some(name) => {
+                    if !is_valid_topic_name(name) {
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.InvalidTopicException.code(),
+                            name: .Some(name.clone()),
+                            topic_id: nomak.protocol.Uuid.zero(),
+                        })
+                    } else if b.name_to_idx.lookup(name) is .Some(t_idx) {
+                        topics_out.push(b.build_metadata_topic(t_idx))
+                    } else if b.config.auto_create_topics && req.allow_auto_topic_creation {
+                        match b.create_topic(name, b.config.default_partitions) {
+                            .Ok(_) => {
+                                if b.name_to_idx.lookup(name) is .Some(new_idx) {
+                                    topics_out.push(b.build_metadata_topic(new_idx))
+                                } else {
+                                    topics_out.push(nomak.protocol.MetadataTopic {
+                                        error_code: nomak.protocol.ErrorCode.UnknownServerError.code(),
+                                        name: .Some(name.clone()),
+                                        topic_id: nomak.protocol.Uuid.zero(),
+                                    })
+                                }
+                            }
+                            .Err(ec) => {
+                                topics_out.push(nomak.protocol.MetadataTopic {
+                                    error_code: ec.code(),
+                                    name: .Some(name.clone()),
+                                    topic_id: nomak.protocol.Uuid.zero(),
+                                })
+                            }
+                        }
+                    } else {
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                            name: .Some(name.clone()),
+                            topic_id: nomak.protocol.Uuid.zero(),
+                        })
+                    }
+                }
+                .None => {
+                    if b.id_to_idx.lookup(sel.topic_id) is .Some(t_idx) {
+                        topics_out.push(b.build_metadata_topic(t_idx))
+                    } else {
+                        // MetadataResponse < v12 requires a non-null topic name on the wire.
+                        let missing_name: Option<str> = if version >= 12 { .None } else { .Some("") }
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.UnknownTopicId.code(),
+                            name: missing_name,
+                            topic_id: sel.topic_id,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    nomak.protocol.MetadataResponse {
+        throttle_time_ms: 0,
+        brokers,
+        cluster_id: .Some(b.config.cluster_id.clone()),
+        controller_id: broker_id,
+        topics: topics_out,
+    }
+}
+
+priv fn validate_create_topic_spec(
+    b: Broker,
+    spec: nomak.protocol.CreatableTopic,
+) -> Result<(i32, i16), (nomak.protocol.ErrorCode, str)> {
+    if !is_valid_topic_name(spec.name) {
+        return .Err((nomak.protocol.ErrorCode.InvalidTopicException, "invalid topic name"))
+    }
+    if b.name_to_idx.contains(spec.name) {
+        return .Err((nomak.protocol.ErrorCode.TopicAlreadyExists, "topic already exists"))
+    }
+    if !spec.assignments.is_empty() {
+        let count: i32 = spec.assignments.len().to_i32()
+        if count > MAX_PARTITIONS_PER_TOPIC {
+            return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "too many partitions in assignment"))
+        }
+        let seen: Set<i32> = Set.new()
+        for i in 0..spec.assignments.len() {
+            let a: nomak.protocol.CreatableReplicaAssignment = spec.assignments[i]
+            if a.partition_index < 0 || a.partition_index >= count || seen.contains(a.partition_index) {
+                return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "invalid partition index in replica assignment"))
+            }
+            let _ = seen.insert(a.partition_index)
+            if a.broker_ids.len() != 1 || a.broker_ids[0] != b.config.broker_id {
+                return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "single broker only supports replica assignment to local broker"))
+            }
+        }
+        return .Ok((count, 1i16))
+    }
+
+    let num_parts: i32 = if spec.num_partitions == -1 {
+        b.config.default_partitions
+    } else {
+        spec.num_partitions
+    }
+    if num_parts < 1 || num_parts > MAX_PARTITIONS_PER_TOPIC {
+        return .Err((nomak.protocol.ErrorCode.InvalidPartitions, "num_partitions must be between 1 and $MAX_PARTITIONS_PER_TOPIC"))
+    }
+    let rf: i16 = if spec.replication_factor == -1i16 { 1i16 } else { spec.replication_factor }
+    if rf != 1i16 {
+        return .Err((nomak.protocol.ErrorCode.InvalidReplicationFactor, "single broker requires replication_factor of 1"))
+    }
+    .Ok((num_parts, rf))
+}
+
+/// Handles `CreateTopicsRequest` (v2–v7).
+pub fn Broker.handle_create_topics(
+    mut b: Broker,
+    req: nomak.protocol.CreateTopicsRequest,
+    _version: i16,
+) -> nomak.protocol.CreateTopicsResponse needs { std.sys.Fs } {
+    let results: Vec<nomak.protocol.CreatableTopicResult> = Vec.with_capacity<nomak.protocol.CreatableTopicResult>(req.topics.len())
+    let seen_in_req: Set<str> = Set.new()
+
+    for i in 0..req.topics.len() {
+        let spec: nomak.protocol.CreatableTopic = req.topics[i]
+        if seen_in_req.contains(spec.name) {
+            results.push(nomak.protocol.CreatableTopicResult {
+                name: spec.name.clone(),
+                topic_id: nomak.protocol.Uuid.zero(),
+                error_code: nomak.protocol.ErrorCode.InvalidRequest.code(),
+                error_message: .Some("duplicate topic in CreateTopics request"),
+                num_partitions: -1,
+                replication_factor: -1i16,
+                configs: .None,
+            })
+            continue
+        }
+        let _ = seen_in_req.insert(spec.name.clone())
+
+        match validate_create_topic_spec(b, spec) {
+            .Err((ec, msg)) => {
+                results.push(nomak.protocol.CreatableTopicResult {
+                    name: spec.name.clone(),
+                    topic_id: nomak.protocol.Uuid.zero(),
+                    error_code: ec.code(),
+                    error_message: .Some(msg),
+                    num_partitions: -1,
+                    replication_factor: -1i16,
+                    configs: .None,
+                })
+            }
+            .Ok((num_parts, rf)) => {
+                if req.validate_only {
+                    results.push(nomak.protocol.CreatableTopicResult {
+                        name: spec.name.clone(),
+                        topic_id: nomak.protocol.Uuid.zero(),
+                        error_code: nomak.protocol.ErrorCode.None.code(),
+                        error_message: .None,
+                        num_partitions: num_parts,
+                        replication_factor: rf,
+                        configs: .Some([]),
+                    })
+                } else {
+                    match b.create_topic(spec.name, num_parts) {
+                        .Ok(tid) => {
+                            results.push(nomak.protocol.CreatableTopicResult {
+                                name: spec.name.clone(),
+                                topic_id: tid,
+                                error_code: nomak.protocol.ErrorCode.None.code(),
+                                error_message: .None,
+                                num_partitions: num_parts,
+                                replication_factor: rf,
+                                configs: .Some([]),
+                            })
+                        }
+                        .Err(ec) => {
+                            results.push(nomak.protocol.CreatableTopicResult {
+                                name: spec.name.clone(),
+                                topic_id: nomak.protocol.Uuid.zero(),
+                                error_code: ec.code(),
+                                error_message: .Some("failed to create topic"),
+                                num_partitions: -1,
+                                replication_factor: -1i16,
+                                configs: .None,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    nomak.protocol.CreateTopicsResponse {
+        throttle_time_ms: 0,
+        topics: results,
+    }
+}
+
+/// Handles `ProduceRequest` (v0–v9), validating `acks`, assigning base offsets, persisting
+/// RecordBatch v2 frames, and syncing to disk when `acks == -1`.
+pub fn Broker.handle_produce(
+    mut b: Broker,
+    req: nomak.protocol.ProduceRequest,
+    _version: i16,
+) -> nomak.protocol.ProduceResponse needs { std.sys.Fs } {
+    let valid_acks: bool = req.acks == -1i16 || req.acks == 0i16 || req.acks == 1i16
+    let sync_required: bool = req.acks == -1i16
+    let topic_resps: Vec<nomak.protocol.TopicProduceResponse> = Vec.with_capacity<nomak.protocol.TopicProduceResponse>(req.topic_data.len())
+
+    for i in 0..req.topic_data.len() {
+        let td: nomak.protocol.TopicProduceData = req.topic_data[i]
+        let part_resps: Vec<nomak.protocol.PartitionProduceResponse> = Vec.with_capacity<nomak.protocol.PartitionProduceResponse>(td.partition_data.len())
+
+        for j in 0..td.partition_data.len() {
+            let pd: nomak.protocol.PartitionProduceData = td.partition_data[j]
+            if !valid_acks {
+                part_resps.push(nomak.protocol.PartitionProduceResponse {
+                    index: pd.index,
+                    error_code: nomak.protocol.ErrorCode.InvalidRequiredAcks.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                })
+                continue
+            }
+
+            let .Some(t_idx) = b.name_to_idx.lookup(td.name) else {
+                part_resps.push(nomak.protocol.PartitionProduceResponse {
+                    index: pd.index,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                })
+                continue
+            }
+
+            if pd.index < 0 || pd.index.to_u64() >= b.topics[t_idx].partitions.len() {
+                part_resps.push(nomak.protocol.PartitionProduceResponse {
+                    index: pd.index,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                })
+                continue
+            }
+
+            let p_idx: u64 = pd.index.to_u64()
+            let outcome: PartitionAppendOutcome = match pd.records {
+                .None => PartitionAppendOutcome.Ok {
+                    base_offset: b.topics[t_idx].partitions[p_idx].next_offset(),
+                    log_start_offset: b.topics[t_idx].partitions[p_idx].log_start_offset(),
+                }
+                .Some(raw) => b.topics[t_idx].partitions[p_idx].append_batches(raw.view_of(), 0, sync_required)
+            }
+
+            match outcome {
+                .Ok { base_offset, log_start_offset } => {
+                    part_resps.push(nomak.protocol.PartitionProduceResponse {
+                        index: pd.index,
+                        error_code: nomak.protocol.ErrorCode.None.code(),
+                        base_offset,
+                        log_append_time_ms: -1,
+                        log_start_offset,
+                    })
+                }
+                .Err { error_code } => {
+                    part_resps.push(nomak.protocol.PartitionProduceResponse {
+                        index: pd.index,
+                        error_code: error_code.code(),
+                        base_offset: -1,
+                        log_append_time_ms: -1,
+                        log_start_offset: b.topics[t_idx].partitions[p_idx].log_start_offset(),
+                    })
+                }
+            }
+        }
+
+        topic_resps.push(nomak.protocol.TopicProduceResponse {
+            name: td.name.clone(),
+            partition_responses: part_resps,
+        })
+    }
+
+    nomak.protocol.ProduceResponse {
+        responses: topic_resps,
+        throttle_time_ms: 0,
+    }
+}
+
+/// Handles `FetchRequest` (v4–v13), supporting both topic-name (v4–v12) and topic-UUID (v13)
+/// resolution and returning RecordBatch v2 slices with high watermark and log start offset.
+pub fn Broker.handle_fetch(
+    b: Broker,
+    req: nomak.protocol.FetchRequest,
+    version: i16,
+) -> nomak.protocol.FetchResponse needs { std.sys.Fs } {
+    let default_resp_cap: u64 = 52_428_800
+    let remaining_resp_bytes: u64 = if req.max_bytes > 0 { req.max_bytes.to_u64() } else { default_resp_cap }
+    let topic_resps: Vec<nomak.protocol.FetchTopicResponse> = Vec.with_capacity<nomak.protocol.FetchTopicResponse>(req.topics.len())
+
+    for i in 0..req.topics.len() {
+        let ft: nomak.protocol.FetchTopic = req.topics[i]
+        let resolved: Option<u64> = if version >= 13 {
+            b.id_to_idx.lookup(ft.topic_id)
+        } else {
+            b.name_to_idx.lookup(ft.topic)
+        }
+        let missing_err: nomak.protocol.ErrorCode = if version >= 13 {
+            nomak.protocol.ErrorCode.UnknownTopicId
+        } else {
+            nomak.protocol.ErrorCode.UnknownTopicOrPartition
+        }
+
+        let part_resps: Vec<nomak.protocol.FetchPartitionResponse> = Vec.with_capacity<nomak.protocol.FetchPartitionResponse>(ft.partitions.len())
+        for j in 0..ft.partitions.len() {
+            let fp: nomak.protocol.FetchPartition = ft.partitions[j]
+            let .Some(t_idx) = resolved else {
+                part_resps.push(nomak.protocol.FetchPartitionResponse {
+                    partition_index: fp.partition,
+                    error_code: missing_err.code(),
+                    high_watermark: -1,
+                    last_stable_offset: -1,
+                    log_start_offset: -1,
+                    aborted_transactions: .None,
+                    preferred_read_replica: -1,
+                    records: .None,
+                })
+                continue
+            }
+
+            if fp.partition < 0 || fp.partition.to_u64() >= b.topics[t_idx].partitions.len() {
+                part_resps.push(nomak.protocol.FetchPartitionResponse {
+                    partition_index: fp.partition,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    high_watermark: -1,
+                    last_stable_offset: -1,
+                    log_start_offset: -1,
+                    aborted_transactions: .None,
+                    preferred_read_replica: -1,
+                    records: .None,
+                })
+                continue
+            }
+
+            let part_cap: u64 = if fp.partition_max_bytes > 0 { fp.partition_max_bytes.to_u64() } else { 0 }
+            let eff_cap: u64 = if part_cap < remaining_resp_bytes { part_cap } else { remaining_resp_bytes }
+            let outcome: PartitionFetchOutcome = b.topics[t_idx].partitions[fp.partition.to_u64()]
+                .fetch_batches(fp.fetch_offset, eff_cap)
+
+            let sent_len: u64 = match outcome.records {
+                .Some(bs) => bs.len()
+                .None => 0
+            }
+            if sent_len >= remaining_resp_bytes {
+                remaining_resp_bytes = 0
+            } else {
+                remaining_resp_bytes -= sent_len
+            }
+
+            part_resps.push(nomak.protocol.FetchPartitionResponse {
+                partition_index: fp.partition,
+                error_code: outcome.error_code.code(),
+                high_watermark: outcome.high_watermark,
+                last_stable_offset: outcome.high_watermark,
+                log_start_offset: outcome.log_start_offset,
+                aborted_transactions: .Some([]),
+                preferred_read_replica: -1,
+                records: outcome.records,
+            })
+        }
+
+        topic_resps.push(nomak.protocol.FetchTopicResponse {
+            topic: ft.topic.clone(),
+            topic_id: ft.topic_id,
+            partitions: part_resps,
+        })
+    }
+
+    nomak.protocol.FetchResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        session_id: 0,
+        responses: topic_resps,
+    }
+}
+
+/// Handles `ListOffsetsRequest` (v1–v7), supporting earliest (`-2`), latest (`-1`), max timestamp
+/// (`-3`), and non-negative timestamp queries.
+pub fn Broker.handle_list_offsets(
+    b: Broker,
+    req: nomak.protocol.ListOffsetsRequest,
+    _version: i16,
+) -> nomak.protocol.ListOffsetsResponse {
+    let topic_resps: Vec<nomak.protocol.ListOffsetsTopicResponse> = Vec.with_capacity<nomak.protocol.ListOffsetsTopicResponse>(req.topics.len())
+    for i in 0..req.topics.len() {
+        let lt: nomak.protocol.ListOffsetsTopic = req.topics[i]
+        let resolved: Option<u64> = b.name_to_idx.lookup(lt.name)
+        let part_resps: Vec<nomak.protocol.ListOffsetsPartitionResponse> = Vec.with_capacity<nomak.protocol.ListOffsetsPartitionResponse>(lt.partitions.len())
+        for j in 0..lt.partitions.len() {
+            let lp: nomak.protocol.ListOffsetsPartition = lt.partitions[j]
+            let .Some(t_idx) = resolved else {
+                part_resps.push(nomak.protocol.ListOffsetsPartitionResponse {
+                    partition_index: lp.partition_index,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    timestamp: -1,
+                    offset: -1,
+                    leader_epoch: -1,
+                })
+                continue
+            }
+            if lp.partition_index < 0 || lp.partition_index.to_u64() >= b.topics[t_idx].partitions.len() {
+                part_resps.push(nomak.protocol.ListOffsetsPartitionResponse {
+                    partition_index: lp.partition_index,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    timestamp: -1,
+                    offset: -1,
+                    leader_epoch: -1,
+                })
+                continue
+            }
+            let out: PartitionOffsetOutcome = b.topics[t_idx].partitions[lp.partition_index.to_u64()]
+                .list_offset(lp.timestamp)
+            part_resps.push(nomak.protocol.ListOffsetsPartitionResponse {
+                partition_index: lp.partition_index,
+                error_code: nomak.protocol.ErrorCode.None.code(),
+                timestamp: out.timestamp,
+                offset: out.offset,
+                leader_epoch: out.leader_epoch,
+            })
+        }
+        topic_resps.push(nomak.protocol.ListOffsetsTopicResponse {
+            name: lt.name.clone(),
+            partitions: part_resps,
+        })
+    }
+    nomak.protocol.ListOffsetsResponse {
+        throttle_time_ms: 0,
+        topics: topic_resps,
+    }
+}
+
+/// Dispatches a decoded Kafka request to the matching API handler.
+pub fn Broker.dispatch_request(
+    mut b: Broker,
+    req: nomak.protocol.DecodedRequest,
+) -> DispatchOutcome needs { std.sys.Fs } {
+    let cid: i32 = req.header.correlation_id
+    let ver: i16 = req.header.request_api_version
+    match req.body {
+        .ApiVersions(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.ApiVersions(b.handle_api_versions(r, ver)),
+        }
+        .Metadata(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.Metadata(b.handle_metadata(r, ver)),
+        }
+        .CreateTopics(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.CreateTopics(b.handle_create_topics(r, ver)),
+        }
+        .Produce(r) => {
+            let acks: i16 = r.acks
+            let resp: nomak.protocol.ProduceResponse = b.handle_produce(r, ver)
+            if acks == 0i16 {
+                DispatchOutcome.NoReply
+            } else {
+                DispatchOutcome.Reply {
+                    correlation_id: cid,
+                    api_version: ver,
+                    body: nomak.protocol.ResponseBody.Produce(resp),
+                }
+            }
+        }
+        .Fetch(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.Fetch(b.handle_fetch(r, ver)),
+        }
+        .ListOffsets(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.ListOffsets(b.handle_list_offsets(r, ver)),
+        }
+    }
+}
+
+/// Decodes one Kafka request payload, dispatches it (including KIP-511 `ApiVersions` v0 fallback
+/// on unsupported `ApiVersions` versions), and encodes the size-prefixed response frame.
+pub fn Broker.process_frame_payload(
+    mut b: Broker,
+    payload: [u8],
+) -> FrameOutcome needs { std.sys.Fs } {
+    let decoded_res: Result<nomak.protocol.DecodedRequest, nomak.protocol.Error> = try {
+        .Ok(nomak.protocol.decode_request_payload(payload)?)
+    } catch {
+        e => .Err(e)
+    }
+
+    match decoded_res {
+        .Ok(req) => {
+            match b.dispatch_request(req) {
+                .NoReply => FrameOutcome.NoReply
+                .Reply { correlation_id, api_version, body } => {
+                    let enc_res: Result<Vec<u8>, nomak.protocol.Error> = try {
+                        .Ok(nomak.protocol.encode_response_frame(
+                            correlation_id,
+                            api_version,
+                            body,
+                            b.config.max_frame_size,
+                        )?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match enc_res {
+                        .Ok(bytes) => FrameOutcome.SendFrame { bytes }
+                        .Err(error) => FrameOutcome.ProtocolError { error }
+                    }
+                }
+            }
+        }
+        .Err(err) => {
+            // KIP-511: respond with v0 ApiVersionsResponse(UNSUPPORTED_VERSION) whenever a client
+            // probes ApiVersions with an unsupported version (e.g., v4+).
+            if err is nomak.protocol.Error.UnsupportedVersion { api_key, .. }
+                && api_key == nomak.protocol.ApiKey.ApiVersions.code()
+            {
+                let env_res: Result<(i16, i16, i32), nomak.protocol.Error> = try {
+                    .Ok(nomak.protocol.peek_request_envelope(payload)?)
+                } catch {
+                    e => .Err(e)
+                }
+                if env_res is .Ok((_, _, correlation_id)) {
+                    let fb_res: Result<Vec<u8>, nomak.protocol.Error> = try {
+                        .Ok(nomak.protocol.encode_api_versions_unsupported_frame(
+                            correlation_id,
+                            nomak.protocol.default_supported_apis(),
+                            b.config.max_frame_size,
+                        )?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match fb_res {
+                        .Ok(bytes) => return FrameOutcome.SendFrame { bytes }
+                        .Err(error) => return FrameOutcome.ProtocolError { error }
+                    }
+                }
+            }
+            FrameOutcome.ProtocolError { error: err }
+        }
+    }
+}
+
+/// Consumes the broker and closes every open topic-partition `CommitLog`.
+pub fn Broker.close(move b: Broker) needs { std.sys.Fs } fails { Error } {
+    let Broker { topics, .. } = move b
+    let first_err: Option<Error> = .None
+    for t in move topics {
+        let TopicState { partitions, .. } = move t
+        for p in move partitions {
+            let res: Result<(), Error> = try {
+                Partition.close(move p)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            if res is .Err(e) && first_err is .None {
+                first_err = .Some(e)
+            }
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
+/// Consumes the broker and closes every open topic-partition `CommitLog`, ignoring I/O errors.
+pub fn Broker.close_quiet(move b: Broker) needs { std.sys.Fs } {
+    let Broker { topics, .. } = move b
+    close_topics_quiet(move topics)
+}

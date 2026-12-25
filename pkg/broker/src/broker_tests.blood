@@ -1,0 +1,512 @@
+namespace nomak.broker
+
+priv fn make_test_batch(values: Vec<str>, base_timestamp: i64) -> Vec<u8> fails { nomak.protocol.Error } {
+    let records: Vec<nomak.protocol.Record> = Vec.with_capacity<nomak.protocol.Record>(values.len())
+    for i in 0..values.len() {
+        records.push(nomak.protocol.Record {
+            attributes: 0i8,
+            timestamp_delta: i.to_i64(),
+            offset_delta: i.to_i32(),
+            key: .Some(std.bytes.of_str("k-$i")),
+            value: .Some(std.bytes.of_str(values[i])),
+            headers: [],
+        })
+    }
+    let last_delta: i32 = if values.is_empty() { 0 } else { (values.len() - 1).to_i32() }
+    let batch: nomak.protocol.RecordBatch = nomak.protocol.RecordBatch {
+        base_offset: 0,
+        partition_leader_epoch: nomak.protocol.NO_LEADER_EPOCH,
+        attributes: 0i16,
+        last_offset_delta: last_delta,
+        base_timestamp,
+        max_timestamp: base_timestamp + last_delta.to_i64(),
+        producer_id: nomak.protocol.NO_PRODUCER_ID,
+        producer_epoch: nomak.protocol.NO_PRODUCER_EPOCH,
+        base_sequence: nomak.protocol.NO_SEQUENCE,
+        records,
+    }
+    batch.encode()?
+}
+
+priv fn make_req_header(api_key: nomak.protocol.ApiKey, version: i16, cid: i32) -> nomak.protocol.RequestHeader {
+    nomak.protocol.RequestHeader {
+        request_api_key: api_key.code(),
+        request_api_version: version,
+        correlation_id: cid,
+        client_id: .Some("nomak-test"),
+    }
+}
+
+test "topic_uuid is deterministic, non-zero, distinct, and hex round-trips" {
+    let u1: nomak.protocol.Uuid = topic_uuid("orders")
+    let u2: nomak.protocol.Uuid = topic_uuid("orders")
+    let u3: nomak.protocol.Uuid = topic_uuid("payments")
+    assert !u1.is_zero()
+    assert u1 == u2
+    assert u1 != u3
+
+    let hex: str = uuid_to_hex(u1)
+    assert hex.len() == 32
+    let back: nomak.protocol.Uuid = uuid_from_hex(hex, "/meta")?
+    assert back == u1
+}
+
+test "is_valid_topic_name accepts Kafka names and rejects path traversal" {
+    assert is_valid_topic_name("orders")
+    assert is_valid_topic_name("events.v1_prod-01")
+    assert !is_valid_topic_name("")
+    assert !is_valid_topic_name(".")
+    assert !is_valid_topic_name("..")
+    assert !is_valid_topic_name("../etc/passwd")
+    assert !is_valid_topic_name("a/b")
+    assert !is_valid_topic_name("bad topic")
+}
+
+test "ApiVersions v0-v3 and KIP-511 v0 fallback on unsupported version" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default().with_data_dir("/broker-apiv")
+        let broker: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move broker)
+
+        for v in 0..=3i16 {
+            let payload: Vec<u8> = nomak.protocol.encode_request_payload(
+                make_req_header(nomak.protocol.ApiKey.ApiVersions, v, 100 + v.to_i32()),
+                nomak.protocol.RequestBody.ApiVersions(nomak.protocol.ApiVersionsRequest {
+                    client_software_name: "test-client",
+                    client_software_version: "1.0.0",
+                }),
+            )?
+            let out: FrameOutcome = broker.process_frame_payload(payload.view_of())
+            let .SendFrame { bytes } = out else { assert false; return }
+            let (hdr, body, consumed) = nomak.protocol.decode_response_frame(
+                nomak.protocol.ApiKey.ApiVersions,
+                v,
+                bytes.view_of(),
+                cfg.max_frame_size,
+            )?
+            assert consumed == bytes.len()
+            assert hdr.correlation_id == 100 + v.to_i32()
+            let nomak.protocol.ResponseBody.ApiVersions(resp) = body else { assert false; return }
+            assert resp.error_code == nomak.protocol.ErrorCode.None.code()
+            assert resp.api_keys.len() == 6
+        }
+
+        // KIP-511: ApiVersions v4 (unsupported) must return a v0 UNSUPPORTED_VERSION (35) response.
+        let w: nomak.protocol.Writer = nomak.protocol.Writer.new()
+        w.write_i16(nomak.protocol.ApiKey.ApiVersions.code())
+        w.write_i16(4i16)
+        w.write_i32(777)
+        w.write_nullable_string(.Some("modern-client"))?
+        w.write_tagged_fields([])?
+        w.write_compact_string("franz-go")?
+        w.write_compact_string("1.18")?
+        w.write_tagged_fields([])?
+        let raw_v4: Vec<u8> = nomak.protocol.Writer.into_vec(move w)
+
+        let fb_out: FrameOutcome = broker.process_frame_payload(raw_v4.view_of())
+        let .SendFrame { bytes: fb_bytes } = fb_out else { assert false; return }
+        let (fb_hdr, fb_body, _) = nomak.protocol.decode_response_frame(
+            nomak.protocol.ApiKey.ApiVersions,
+            4i16,
+            fb_bytes.view_of(),
+            cfg.max_frame_size,
+        )?
+        assert fb_hdr.correlation_id == 777
+        let nomak.protocol.ResponseBody.ApiVersions(fb_resp) = fb_body else { assert false; return }
+        assert fb_resp.error_code == nomak.protocol.ErrorCode.UnsupportedVersion.code()
+        assert fb_resp.api_keys == nomak.protocol.default_supported_apis()
+    }
+}
+
+test "CreateTopics validation, validate_only, duplicates, assignments, and Metadata lookup" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default()
+            .with_data_dir("/broker-create")
+            .with_broker_id(7)
+            .with_advertised_host("localhost")
+            .with_advertised_port(19092)
+            .with_auto_create_topics(false)
+            .with_default_partitions(2)
+        let broker: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move broker)
+
+        // validate_only does not materialize topics
+        let val_resp: nomak.protocol.CreateTopicsResponse = broker.handle_create_topics(
+            nomak.protocol.CreateTopicsRequest {
+                topics: [nomak.protocol.CreatableTopic { name: "dry-run", num_partitions: -1, replication_factor: -1i16 }],
+                validate_only: true,
+            },
+            7i16,
+        )
+        assert val_resp.topics[0].error_code == 0i16
+        assert val_resp.topics[0].num_partitions == 2
+        assert val_resp.topics[0].replication_factor == 1i16
+        assert broker.topic_count() == 0
+
+        // Create mixed valid and invalid topics
+        let ct_resp: nomak.protocol.CreateTopicsResponse = broker.handle_create_topics(
+            nomak.protocol.CreateTopicsRequest {
+                topics: [
+                    nomak.protocol.CreatableTopic { name: "events", num_partitions: 3, replication_factor: 1i16 },
+                    nomak.protocol.CreatableTopic { name: "events", num_partitions: 1, replication_factor: 1i16 },
+                    nomak.protocol.CreatableTopic { name: "../bad", num_partitions: 1, replication_factor: 1i16 },
+                    nomak.protocol.CreatableTopic { name: "rf-too-high", num_partitions: 1, replication_factor: 2i16 },
+                    nomak.protocol.CreatableTopic { name: "zero-parts", num_partitions: 0, replication_factor: 1i16 },
+                    nomak.protocol.CreatableTopic {
+                        name: "assigned",
+                        num_partitions: -1,
+                        replication_factor: -1i16,
+                        assignments: [
+                            nomak.protocol.CreatableReplicaAssignment { partition_index: 0, broker_ids: [7] },
+                            nomak.protocol.CreatableReplicaAssignment { partition_index: 1, broker_ids: [7] },
+                        ],
+                    },
+                ],
+                validate_only: false,
+            },
+            7i16,
+        )
+        assert ct_resp.topics.len() == 6
+        assert ct_resp.topics[0].error_code == nomak.protocol.ErrorCode.None.code()
+        assert ct_resp.topics[0].topic_id == topic_uuid("events")
+        assert ct_resp.topics[0].num_partitions == 3
+        assert ct_resp.topics[1].error_code == nomak.protocol.ErrorCode.InvalidRequest.code()
+        assert ct_resp.topics[2].error_code == nomak.protocol.ErrorCode.InvalidTopicException.code()
+        assert ct_resp.topics[3].error_code == nomak.protocol.ErrorCode.InvalidReplicationFactor.code()
+        assert ct_resp.topics[4].error_code == nomak.protocol.ErrorCode.InvalidPartitions.code()
+        assert ct_resp.topics[5].error_code == nomak.protocol.ErrorCode.None.code()
+        assert ct_resp.topics[5].num_partitions == 2
+
+        // Already exists on second call
+        let dup_resp: nomak.protocol.CreateTopicsResponse = broker.handle_create_topics(
+            nomak.protocol.CreateTopicsRequest {
+                topics: [nomak.protocol.CreatableTopic { name: "events", num_partitions: 1, replication_factor: 1i16 }],
+            },
+            7i16,
+        )
+        assert dup_resp.topics[0].error_code == nomak.protocol.ErrorCode.TopicAlreadyExists.code()
+
+        // Metadata v12 all topics (sorted)
+        let all_meta: nomak.protocol.MetadataResponse = broker.handle_metadata(
+            nomak.protocol.MetadataRequest { topics: .None },
+            12i16,
+        )
+        assert all_meta.brokers.len() == 1
+        assert all_meta.brokers[0].node_id == 7
+        assert all_meta.brokers[0].host == "localhost"
+        assert all_meta.brokers[0].port == 19092
+        assert all_meta.controller_id == 7
+        assert all_meta.topics.len() == 2
+        assert all_meta.topics[0].name == .Some("assigned")
+        assert all_meta.topics[1].name == .Some("events")
+        assert all_meta.topics[1].partitions.len() == 3
+
+        // Metadata v12 empty array means no topics; v0 empty array means all topics
+        let empty_v12: nomak.protocol.MetadataResponse = broker.handle_metadata(
+            nomak.protocol.MetadataRequest { topics: .Some([]) },
+            12i16,
+        )
+        assert empty_v12.topics.is_empty()
+        let empty_v0: nomak.protocol.MetadataResponse = broker.handle_metadata(
+            nomak.protocol.MetadataRequest { topics: .Some([]) },
+            0i16,
+        )
+        assert empty_v0.topics.len() == 2
+
+        // Metadata v12 lookup by UUID and missing topic with auto_create disabled
+        let by_id: nomak.protocol.MetadataResponse = broker.handle_metadata(
+            nomak.protocol.MetadataRequest {
+                topics: .Some([
+                    nomak.protocol.MetadataRequestTopic { topic_id: topic_uuid("events"), name: .None },
+                    nomak.protocol.MetadataRequestTopic { topic_id: topic_uuid("missing"), name: .None },
+                    nomak.protocol.MetadataRequestTopic { topic_id: nomak.protocol.Uuid.zero(), name: .Some("nope") },
+                ]),
+                allow_auto_topic_creation: true,
+            },
+            12i16,
+        )
+        assert by_id.topics[0].error_code == 0i16
+        assert by_id.topics[0].name == .Some("events")
+        assert by_id.topics[1].error_code == nomak.protocol.ErrorCode.UnknownTopicId.code()
+        assert by_id.topics[2].error_code == nomak.protocol.ErrorCode.UnknownTopicOrPartition.code()
+    }
+}
+
+test "Metadata auto-creates topics when enabled and honors allow_auto_topic_creation flag" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default()
+            .with_data_dir("/broker-autocreate")
+            .with_auto_create_topics(true)
+            .with_default_partitions(2)
+        let broker: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move broker)
+
+        // Request explicitly opts out of auto-creation
+        let opt_out: nomak.protocol.MetadataResponse = broker.handle_metadata(
+            nomak.protocol.MetadataRequest {
+                topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some("lazy") }]),
+                allow_auto_topic_creation: false,
+            },
+            9i16,
+        )
+        assert opt_out.topics[0].error_code == nomak.protocol.ErrorCode.UnknownTopicOrPartition.code()
+        assert broker.topic_count() == 0
+
+        // Request allows auto-creation
+        let created: nomak.protocol.MetadataResponse = broker.handle_metadata(
+            nomak.protocol.MetadataRequest {
+                topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some("lazy") }]),
+                allow_auto_topic_creation: true,
+            },
+            9i16,
+        )
+        assert created.topics[0].error_code == 0i16
+        assert created.topics[0].partitions.len() == 2
+        assert broker.topic_count() == 1
+    }
+}
+
+test "Produce, ListOffsets, and Fetch assign monotonic offsets, honor acks, and reject corrupt batches" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default().with_data_dir("/broker-pf")
+        let broker: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move broker)
+
+        let tid_res: Result<nomak.protocol.Uuid, nomak.protocol.ErrorCode> = broker.create_topic("logs", 2)
+        let .Ok(tid) = tid_res else { assert false; return }
+
+        // Produce 3 records in batch 1 (offsets 0, 1, 2) with acks = 1
+        let b1: Vec<u8> = make_test_batch(["alpha", "beta", "gamma"], 1_700_000_000_000)?
+        let p1: nomak.protocol.ProduceResponse = broker.handle_produce(
+            nomak.protocol.ProduceRequest {
+                acks: 1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "logs",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b1) }],
+                }],
+            },
+            9i16,
+        )
+        assert p1.responses[0].partition_responses[0].error_code == 0i16
+        assert p1.responses[0].partition_responses[0].base_offset == 0
+        assert p1.responses[0].partition_responses[0].log_start_offset == 0
+
+        // Produce 2 records in batch 2 (offsets 3, 4) with acks = 0 via dispatch_request -> NoReply, still persisted!
+        let b2: Vec<u8> = make_test_batch(["delta", "epsilon"], 1_700_000_001_000)?
+        let d2: DispatchOutcome = broker.dispatch_request(nomak.protocol.DecodedRequest {
+            header: make_req_header(nomak.protocol.ApiKey.Produce, 9i16, 42),
+            api_key: nomak.protocol.ApiKey.Produce,
+            body: nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                acks: 0i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "logs",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b2) }],
+                }],
+            }),
+        })
+        assert d2 is .NoReply
+
+        // Produce 1 record in batch 3 (offset 5) with acks = -1 (sync)
+        let b3: Vec<u8> = make_test_batch(["zeta"], 1_700_000_002_000)?
+        let p3: nomak.protocol.ProduceResponse = broker.handle_produce(
+            nomak.protocol.ProduceRequest {
+                acks: -1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "logs",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b3) }],
+                }],
+            },
+            9i16,
+        )
+        assert p3.responses[0].partition_responses[0].error_code == 0i16
+        assert p3.responses[0].partition_responses[0].base_offset == 5
+
+        // Invalid acks rejected
+        let bad_acks: nomak.protocol.ProduceResponse = broker.handle_produce(
+            nomak.protocol.ProduceRequest {
+                acks: 2i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "logs",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .None }],
+                }],
+            },
+            9i16,
+        )
+        assert bad_acks.responses[0].partition_responses[0].error_code == nomak.protocol.ErrorCode.InvalidRequiredAcks.code()
+
+        // Corrupt CRC-32C batch rejected with CorruptMessage and does not advance offset
+        let tampered: Vec<u8> = make_test_batch(["bad"], 1_700_000_003_000)?
+        tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0xffu8
+        let p_bad: nomak.protocol.ProduceResponse = broker.handle_produce(
+            nomak.protocol.ProduceRequest {
+                acks: 1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "logs",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(tampered) }],
+                }],
+            },
+            9i16,
+        )
+        assert p_bad.responses[0].partition_responses[0].error_code == nomak.protocol.ErrorCode.CorruptMessage.code()
+        assert broker.partition_offsets("logs", 0) == .Some((0, 6))
+
+        // ListOffsets earliest (-2), latest (-1), and timestamp lookup
+        let lo_resp: nomak.protocol.ListOffsetsResponse = broker.handle_list_offsets(
+            nomak.protocol.ListOffsetsRequest {
+                topics: [nomak.protocol.ListOffsetsTopic {
+                    name: "logs",
+                    partitions: [
+                        nomak.protocol.ListOffsetsPartition { partition_index: 0, timestamp: nomak.protocol.LIST_OFFSETS_EARLIEST_TIMESTAMP },
+                        nomak.protocol.ListOffsetsPartition { partition_index: 0, timestamp: nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP },
+                        nomak.protocol.ListOffsetsPartition { partition_index: 0, timestamp: 1_700_000_001_000 },
+                    ],
+                }],
+            },
+            7i16,
+        )
+        assert lo_resp.topics[0].partitions[0].offset == 0
+        assert lo_resp.topics[0].partitions[1].offset == 6
+        assert lo_resp.topics[0].partitions[2].offset == 3
+
+        // Fetch v13 by topic_id from offset 0 returns all 3 batches with patched base offsets 0, 3, 5
+        let f_all: nomak.protocol.FetchResponse = broker.handle_fetch(
+            nomak.protocol.FetchRequest {
+                topics: [nomak.protocol.FetchTopic {
+                    topic_id: tid,
+                    partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+                }],
+            },
+            13i16,
+        )
+        let fp0: nomak.protocol.FetchPartitionResponse = f_all.responses[0].partitions[0]
+        assert fp0.error_code == 0i16
+        assert fp0.high_watermark == 6
+        assert fp0.log_start_offset == 0
+        let .Some(raw_batches) = fp0.records else { assert false; return }
+        let decoded: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(raw_batches.view_of())?
+        assert decoded.len() == 3
+        assert decoded[0].base_offset == 0
+        assert decoded[0].records.len() == 3
+        assert decoded[1].base_offset == 3
+        assert decoded[1].records.len() == 2
+        assert decoded[2].base_offset == 5
+        assert decoded[2].records.len() == 1
+        assert decoded[2].records[0].value == .Some(std.bytes.of_str("zeta"))
+
+        // Mid-batch fetch offset (4) returns batch starting at 3 + batch at 5
+        let f_mid: nomak.protocol.FetchResponse = broker.handle_fetch(
+            nomak.protocol.FetchRequest {
+                topics: [nomak.protocol.FetchTopic {
+                    topic: "logs",
+                    partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 4, partition_max_bytes: 1_048_576 }],
+                }],
+            },
+            12i16,
+        )
+        let .Some(mid_raw) = f_mid.responses[0].partitions[0].records else { assert false; return }
+        let mid_batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(mid_raw.view_of())?
+        assert mid_batches.len() == 2
+        assert mid_batches[0].base_offset == 3
+        assert mid_batches[1].base_offset == 5
+
+        // Fetch at HW (6) returns empty records with ErrorCode.None; fetch at 7 fails OffsetOutOfRange
+        let f_hw: nomak.protocol.FetchResponse = broker.handle_fetch(
+            nomak.protocol.FetchRequest {
+                topics: [nomak.protocol.FetchTopic {
+                    topic: "logs",
+                    partitions: [
+                        nomak.protocol.FetchPartition { partition: 0, fetch_offset: 6, partition_max_bytes: 1024 },
+                        nomak.protocol.FetchPartition { partition: 0, fetch_offset: 7, partition_max_bytes: 1024 },
+                    ],
+                }],
+            },
+            12i16,
+        )
+        assert f_hw.responses[0].partitions[0].error_code == 0i16
+        assert f_hw.responses[0].partitions[0].records == .Some([])
+        assert f_hw.responses[0].partitions[1].error_code == nomak.protocol.ErrorCode.OffsetOutOfRange.code()
+    }
+}
+
+test "broker persists topic metadata, UUIDs, and rolled commit logs across real-disk restarts" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-broker-restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg: Config = Config.default()
+            .with_data_dir(tmp.path().clone())
+            .with_broker_id(3)
+            .with_storage(nomak.storage.Config.default().with_segment_max_bytes(128).with_index_interval_bytes(64))
+
+        let expected_tid: nomak.protocol.Uuid = topic_uuid("orders")
+        {
+            let b1: Broker = Broker.open(cfg)?
+            defer Broker.close_quiet(move b1)
+            let ct: nomak.protocol.CreateTopicsResponse = b1.handle_create_topics(
+                nomak.protocol.CreateTopicsRequest {
+                    topics: [nomak.protocol.CreatableTopic { name: "orders", num_partitions: 2, replication_factor: 1i16 }],
+                },
+                7i16,
+            )
+            assert ct.topics[0].error_code == 0i16
+            assert ct.topics[0].topic_id == expected_tid
+
+            for n in 0..4u64 {
+                let batch: Vec<u8> = make_test_batch(["order-${n}-a", "order-${n}-b"], 1_700_000_000_000 + n.to_i64())?
+                let part_idx: i32 = (n % 2).to_i32()
+                let pr: nomak.protocol.ProduceResponse = b1.handle_produce(
+                    nomak.protocol.ProduceRequest {
+                        acks: -1i16,
+                        topic_data: [nomak.protocol.TopicProduceData {
+                            name: "orders",
+                            partition_data: [nomak.protocol.PartitionProduceData { index: part_idx, records: .Some(batch) }],
+                        }],
+                    },
+                    9i16,
+                )
+                assert pr.responses[0].partition_responses[0].error_code == 0i16
+            }
+        }
+
+        // Reopen fresh broker instance from the same real disk directory
+        let b2: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move b2)
+        assert b2.topic_count() == 1
+        assert b2.topic_id("orders") == .Some(expected_tid)
+        assert b2.partition_count("orders") == .Some(2)
+        assert b2.partition_offsets("orders", 0) == .Some((0, 4))
+        assert b2.partition_offsets("orders", 1) == .Some((0, 4))
+
+        // Fetch existing batches on partition 0
+        let fr: nomak.protocol.FetchResponse = b2.handle_fetch(
+            nomak.protocol.FetchRequest {
+                topics: [nomak.protocol.FetchTopic {
+                    topic_id: expected_tid,
+                    partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+                }],
+            },
+            13i16,
+        )
+        let .Some(raw) = fr.responses[0].partitions[0].records else { assert false; return }
+        let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(raw.view_of())?
+        assert batches.len() == 2
+        assert batches[0].base_offset == 0
+        assert batches[1].base_offset == 2
+        assert batches[1].records[1].value == .Some(std.bytes.of_str("order-2-b"))
+
+        // Producing after restart continues at offset 4
+        let next_batch: Vec<u8> = make_test_batch(["after-restart"], 1_700_000_010_000)?
+        let pr2: nomak.protocol.ProduceResponse = b2.handle_produce(
+            nomak.protocol.ProduceRequest {
+                acks: 1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "orders",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(next_batch) }],
+                }],
+            },
+            9i16,
+        )
+        assert pr2.responses[0].partition_responses[0].error_code == 0i16
+        assert pr2.responses[0].partition_responses[0].base_offset == 4
+    }
+}

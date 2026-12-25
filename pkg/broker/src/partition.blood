@@ -1,0 +1,406 @@
+namespace nomak.broker
+
+/// In-memory index entry mapping one stored `CommitLog` record (one Kafka RecordBatch v2)
+/// to its logical Kafka offset range `[base_offset, last_offset]`.
+@derive(Copy, Eq)
+pub struct BatchIndexEntry {
+    pub storage_offset: u64
+    pub base_offset: i64
+    pub last_offset: i64
+    pub base_timestamp: i64
+    pub max_timestamp: i64
+    pub size_bytes: u64
+}
+
+/// Outcome of appending Kafka RecordBatch v2 payload bytes to a [[Partition]].
+@derive(Copy, Eq)
+pub enum PartitionAppendOutcome {
+    Ok { base_offset: i64, log_start_offset: i64 }
+    Err { error_code: nomak.protocol.ErrorCode }
+}
+
+/// Outcome of fetching Kafka RecordBatch v2 payload bytes from a [[Partition]].
+@derive(Eq)
+pub struct PartitionFetchOutcome {
+    pub error_code: nomak.protocol.ErrorCode
+    pub high_watermark: i64
+    pub log_start_offset: i64
+    pub records: Option<Vec<u8>>
+}
+
+/// Outcome of a `ListOffsets` lookup against a [[Partition]].
+@derive(Copy, Eq)
+pub struct PartitionOffsetOutcome {
+    pub timestamp: i64
+    pub offset: i64
+    pub leader_epoch: i32
+}
+
+/// A single topic-partition backed by a linear [[nomak.storage.CommitLog]].
+///
+/// Each `CommitLog` entry stores one validated Kafka RecordBatch v2 whose `base_offset`
+/// and `partition_leader_epoch` have been patched in place before persistence. On open,
+/// the partition scans existing `CommitLog` entries to rebuild its batch-to-offset index
+/// and verify CRC-32C integrity and offset continuity.
+pub linear struct Partition {
+    pub topic: str
+    pub partition_index: i32
+    priv log: nomak.storage.CommitLog
+    priv log_start_offset: i64
+    priv next_offset: i64
+    priv batches: Vec<BatchIndexEntry>
+}
+
+/// Opens or recovers a partition's `CommitLog` under `<data_dir>/topics/<topic>/<partition>`.
+pub fn Partition.open(
+    data_dir: str,
+    topic: str,
+    partition_index: i32,
+    storage_cfg: nomak.storage.Config,
+) -> Partition needs { std.sys.Fs } fails { Error } {
+    let dir: str = partition_dir(data_dir, topic, partition_index)
+    let log: nomak.storage.CommitLog = try {
+        nomak.storage.CommitLog.open(dir, storage_cfg)?
+    } catch {
+        e => fail wrap_storage(e)
+    }
+    errdefer nomak.storage.CommitLog.close_quiet(move log)
+
+    let earliest_slot: u64 = log.earliest_offset()
+    let next_slot: u64 = log.next_offset()
+    let batches: Vec<BatchIndexEntry> = Vec.with_capacity<BatchIndexEntry>(next_slot - earliest_slot)
+    let log_start_offset: i64 = 0
+    let next_offset: i64 = 0
+
+    for slot in earliest_slot..next_slot {
+        let rec: nomak.storage.Record = try {
+            log.read(slot)?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+        let payload: [u8] = rec.payload.view_of()
+        let hdr: nomak.protocol.RecordBatchHeader = try {
+            nomak.protocol.decode_record_batch_header(payload, 0, true)?
+        } catch {
+            e => fail wrap_protocol(e)
+        }
+        if hdr.total_len() != payload.len() {
+            fail Error.CorruptMetadata {
+                path: dir,
+                reason: "stored record batch length mismatch at storage offset $slot",
+            }
+        }
+        if hdr.base_offset < 0 {
+            fail Error.CorruptMetadata {
+                path: dir,
+                reason: "negative base_offset ${hdr.base_offset} at storage offset $slot",
+            }
+        }
+        if batches.is_empty() {
+            log_start_offset = hdr.base_offset
+        } else if hdr.base_offset != next_offset {
+            fail Error.CorruptMetadata {
+                path: dir,
+                reason: "non-contiguous Kafka offset at storage offset $slot: expected $next_offset, got ${hdr.base_offset}",
+            }
+        }
+        let last_offset: i64 = hdr.last_offset()
+        batches.push(BatchIndexEntry {
+            storage_offset: slot,
+            base_offset: hdr.base_offset,
+            last_offset,
+            base_timestamp: hdr.base_timestamp,
+            max_timestamp: hdr.max_timestamp,
+            size_bytes: payload.len(),
+        })
+        next_offset = hdr.next_offset()
+    }
+
+    Partition {
+        topic: topic.clone(),
+        partition_index,
+        log,
+        log_start_offset,
+        next_offset,
+        batches,
+    }
+}
+
+/// First logical Kafka offset stored in this partition.
+pub fn Partition.log_start_offset(p: Partition) -> i64 {
+    p.log_start_offset
+}
+
+/// Next logical Kafka offset to be assigned (Log End Offset / High Watermark on a single broker).
+pub fn Partition.next_offset(p: Partition) -> i64 {
+    p.next_offset
+}
+
+/// Number of RecordBatch v2 entries persisted in this partition.
+pub fn Partition.batch_count(p: Partition) -> u64 {
+    p.batches.len()
+}
+
+priv fn map_batch_protocol_error(e: nomak.protocol.Error) -> nomak.protocol.ErrorCode {
+    match e {
+        .CrcMismatch { .. }
+        | .InvalidMagic { .. }
+        | .UnexpectedEof { .. } => nomak.protocol.ErrorCode.CorruptMessage
+        _ => nomak.protocol.ErrorCode.InvalidRecord
+    }
+}
+
+/// Validates, assigns contiguous Kafka base offsets, patches in place, and persists one or more
+/// concatenated RecordBatch v2 frames into this partition's `CommitLog`.
+pub fn Partition.append_batches(
+    mut p: Partition,
+    raw: [u8],
+    leader_epoch: i32,
+    sync: bool,
+) -> PartitionAppendOutcome needs { std.sys.Fs } {
+    if raw.is_empty() {
+        return PartitionAppendOutcome.Ok {
+            base_offset: p.next_offset,
+            log_start_offset: p.log_start_offset,
+        }
+    }
+
+    let headers: Vec<nomak.protocol.RecordBatchHeader> = try {
+        nomak.protocol.validate_record_batches(raw)?
+    } catch {
+        e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
+    }
+
+    let max_rec: u64 = p.log.config().max_record_bytes
+    for i in 0..headers.len() {
+        if headers[i].records_count <= 0 {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.InvalidRecord }
+        }
+        if headers[i].total_len() > max_rec {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.MessageTooLarge }
+        }
+    }
+
+    let first_base: i64 = p.next_offset
+    let pos: u64 = 0
+    for i in 0..headers.len() {
+        let hdr: nomak.protocol.RecordBatchHeader = headers[i]
+        let blen: u64 = hdr.total_len()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen)
+        buf.push_bytes(raw[pos..(pos + blen)])
+        let assign_offset: i64 = p.next_offset
+        let patch_res: Result<(), nomak.protocol.Error> = try {
+            nomak.protocol.patch_record_batch_base_offset(mut buf, 0, assign_offset, leader_epoch)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if patch_res is .Err(e) {
+            return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
+        }
+
+        let append_res: Result<u64, nomak.storage.Error> = try {
+            .Ok(p.log.append(buf.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        let storage_offset: u64 = match append_res {
+            .Ok(off) => off
+            .Err(nomak.storage.Error.RecordTooLarge { .. }) => {
+                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.MessageTooLarge }
+            }
+            .Err(_) => {
+                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+            }
+        }
+
+        let last_offset: i64 = assign_offset + hdr.last_offset_delta.to_i64()
+        p.batches.push(BatchIndexEntry {
+            storage_offset,
+            base_offset: assign_offset,
+            last_offset,
+            base_timestamp: hdr.base_timestamp,
+            max_timestamp: hdr.max_timestamp,
+            size_bytes: blen,
+        })
+        p.next_offset = last_offset + 1
+        pos += blen
+    }
+
+    if sync {
+        let sync_res: Result<(), nomak.storage.Error> = try {
+            p.log.sync()?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if sync_res is .Err(_) {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+        }
+    }
+
+    PartitionAppendOutcome.Ok {
+        base_offset: first_base,
+        log_start_offset: p.log_start_offset,
+    }
+}
+
+/// Binary-searches for the first batch index whose `last_offset >= fetch_offset`.
+priv fn Partition.find_first_batch(p: Partition, fetch_offset: i64) -> Option<u64> {
+    if p.batches.is_empty() {
+        return .None
+    }
+    let last_idx: u64 = p.batches.len() - 1
+    if fetch_offset > p.batches[last_idx].last_offset {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = last_idx
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if p.batches[mid].last_offset < fetch_offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .Some(lo)
+}
+
+/// Fetches raw RecordBatch v2 bytes starting at the batch covering `fetch_offset`, bounded by
+/// `max_bytes`. Per Kafka Fetch v3+ semantics, when `max_bytes > 0` and at least one batch is
+/// available, at least the first batch is always returned so consumers never stall on a large batch.
+pub fn Partition.fetch_batches(
+    p: Partition,
+    fetch_offset: i64,
+    max_bytes: u64,
+) -> PartitionFetchOutcome needs { std.sys.Fs } {
+    if fetch_offset < p.log_start_offset || fetch_offset > p.next_offset {
+        return PartitionFetchOutcome {
+            error_code: nomak.protocol.ErrorCode.OffsetOutOfRange,
+            high_watermark: p.next_offset,
+            log_start_offset: p.log_start_offset,
+            records: .None,
+        }
+    }
+    if fetch_offset == p.next_offset || max_bytes == 0 {
+        return PartitionFetchOutcome {
+            error_code: nomak.protocol.ErrorCode.None,
+            high_watermark: p.next_offset,
+            log_start_offset: p.log_start_offset,
+            records: .Some([]),
+        }
+    }
+
+    let .Some(start_idx) = p.find_first_batch(fetch_offset) else {
+        return PartitionFetchOutcome {
+            error_code: nomak.protocol.ErrorCode.None,
+            high_watermark: p.next_offset,
+            log_start_offset: p.log_start_offset,
+            records: .Some([]),
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in start_idx..p.batches.len() {
+        let entry: BatchIndexEntry = p.batches[idx]
+        if idx > start_idx && out.len() + entry.size_bytes > max_bytes {
+            break
+        }
+        let read_res: Result<nomak.storage.Record, nomak.storage.Error> = try {
+            .Ok(p.log.read(entry.storage_offset)?)
+        } catch {
+            e => .Err(e)
+        }
+        match read_res {
+            .Ok(rec) => out.push_bytes(rec.payload.view_of())
+            .Err(_) => {
+                return PartitionFetchOutcome {
+                    error_code: nomak.protocol.ErrorCode.KafkaStorageError,
+                    high_watermark: p.next_offset,
+                    log_start_offset: p.log_start_offset,
+                    records: .None,
+                }
+            }
+        }
+    }
+
+    PartitionFetchOutcome {
+        error_code: nomak.protocol.ErrorCode.None,
+        high_watermark: p.next_offset,
+        log_start_offset: p.log_start_offset,
+        records: .Some(std.bytes.Bytes.into_vec(move out)),
+    }
+}
+
+/// Resolves a Kafka `ListOffsets` timestamp query against this partition.
+pub fn Partition.list_offset(p: Partition, timestamp: i64) -> PartitionOffsetOutcome {
+    if timestamp == nomak.protocol.LIST_OFFSETS_EARLIEST_TIMESTAMP {
+        return PartitionOffsetOutcome {
+            timestamp: -1,
+            offset: p.log_start_offset,
+            leader_epoch: 0,
+        }
+    }
+    if timestamp == nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP {
+        return PartitionOffsetOutcome {
+            timestamp: -1,
+            offset: p.next_offset,
+            leader_epoch: 0,
+        }
+    }
+    if timestamp == nomak.protocol.LIST_OFFSETS_MAX_TIMESTAMP {
+        if p.batches.is_empty() {
+            return PartitionOffsetOutcome { timestamp: -1, offset: -1, leader_epoch: -1 }
+        }
+        let best_ts: i64 = p.batches[0].max_timestamp
+        let best_off: i64 = p.batches[0].base_offset
+        for i in 1..p.batches.len() {
+            if p.batches[i].max_timestamp >= best_ts {
+                best_ts = p.batches[i].max_timestamp
+                best_off = p.batches[i].base_offset
+            }
+        }
+        return PartitionOffsetOutcome {
+            timestamp: best_ts,
+            offset: best_off,
+            leader_epoch: 0,
+        }
+    }
+    // Non-negative timestamp: first batch whose max_timestamp >= target timestamp.
+    for i in 0..p.batches.len() {
+        if p.batches[i].max_timestamp >= timestamp {
+            return PartitionOffsetOutcome {
+                timestamp: p.batches[i].base_timestamp,
+                offset: p.batches[i].base_offset,
+                leader_epoch: 0,
+            }
+        }
+    }
+    PartitionOffsetOutcome { timestamp: -1, offset: -1, leader_epoch: -1 }
+}
+
+/// Flushes and fsyncs the partition's underlying `CommitLog`.
+pub fn Partition.sync(p: Partition) needs { std.sys.Fs } fails { Error } {
+    try {
+        p.log.sync()?
+    } catch {
+        e => fail wrap_storage(e)
+    }
+}
+
+/// Consumes the partition handle and closes its underlying `CommitLog`.
+pub fn Partition.close(move p: Partition) needs { std.sys.Fs } fails { Error } {
+    let Partition { log, .. } = move p
+    try {
+        nomak.storage.CommitLog.close(move log)?
+    } catch {
+        e => fail wrap_storage(e)
+    }
+}
+
+/// Consumes the partition handle and closes its underlying `CommitLog`, ignoring I/O errors.
+pub fn Partition.close_quiet(move p: Partition) needs { std.sys.Fs } {
+    let Partition { log, .. } = move p
+    nomak.storage.CommitLog.close_quiet(move log)
+}

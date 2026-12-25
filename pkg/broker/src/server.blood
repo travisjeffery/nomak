@@ -1,0 +1,585 @@
+namespace nomak.broker
+
+priv const LISTENER_TOKEN: u64 = 1u64
+priv const WAKER_TOKEN: u64 = 2u64
+priv const EXTRA_WAKE_TOKEN: u64 = 3u64
+priv const FIRST_CONN_TOKEN: u64 = 16u64
+priv const POLL_SLICE_NS: u64 = 25_000_000u64
+priv const READ_CHUNK_BYTES: u64 = 65_536u64
+
+/// Per-client non-blocking TCP connection state owned linearly by the server reactor.
+priv linear struct Conn {
+    token: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    wants_write: bool
+    read_eof: bool
+    closed: bool
+}
+
+/// Shareable, `Portable` control handle for a bound [[Server]], enabling cross-task graceful
+/// shutdown and live inspection of bound port, active connections, and processed request count.
+///
+/// Structurally non-`Discard` via `std.sync.Shared` and `std.sys.Waker`: clone with
+/// [[ServerHandle.share]] and release every handle with [[ServerHandle.release]].
+pub struct ServerHandle {
+    priv port: u16
+    priv stopped: std.sync.Shared<std.sync.Atomic<bool>>
+    priv active_conns: std.sync.Shared<std.sync.Atomic<u64>>
+    priv total_requests: std.sync.Shared<std.sync.Atomic<u64>>
+    priv waker: std.sys.Waker
+}
+
+/// Bound single-broker TCP server ready to run its non-blocking `std.sys.Poll` event loop.
+pub linear struct Server {
+    priv broker: Broker
+    priv listener: std.os.Fd
+    priv poller: std.sys.Poller
+    priv port: u16
+    priv stopped: std.sync.Shared<std.sync.Atomic<bool>>
+    priv active_conns: std.sync.Shared<std.sync.Atomic<u64>>
+    priv total_requests: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Returns the actual bound TCP port (useful when binding to port `0`).
+pub fn ServerHandle.port(h: ServerHandle) -> u16 {
+    h.port
+}
+
+/// Signals the server reactor to stop accepting connections, drain cleanly, and close all handles.
+pub fn ServerHandle.shutdown(h: ServerHandle) {
+    h.stopped.with { a => a.store(true, std.sync.Ordering.Release) }
+    h.waker.wake()
+}
+
+/// Returns true once `shutdown` has been requested.
+pub fn ServerHandle.is_stopped(h: ServerHandle) -> bool {
+    h.stopped.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Current number of open client TCP connections.
+pub fn ServerHandle.active_connections(h: ServerHandle) -> u64 {
+    h.active_conns.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Cumulative count of Kafka requests dispatched by this server.
+pub fn ServerHandle.total_requests(h: ServerHandle) -> u64 {
+    h.total_requests.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Clones the control handle (increments atomic reference counts) for another task.
+pub fn ServerHandle.share(h: ServerHandle) -> ServerHandle {
+    ServerHandle {
+        port: h.port,
+        stopped: h.stopped.share(),
+        active_conns: h.active_conns.share(),
+        total_requests: h.total_requests.share(),
+        waker: h.waker.share(),
+    }
+}
+
+/// Releases all shared references held by this control handle.
+pub fn ServerHandle.release(move h: ServerHandle) {
+    let ServerHandle { stopped, active_conns, total_requests, waker, .. } = move h
+    std.sync.Shared.release_atomic(move stopped)
+    std.sync.Shared.release_atomic(move active_conns)
+    std.sync.Shared.release_atomic(move total_requests)
+    std.sys.Waker.release(move waker)
+}
+
+priv fn is_atomic_true(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    flag.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn atomic_inc(counter: std.sync.Shared<std.sync.Atomic<u64>>) {
+    counter.with { a =>
+        let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+}
+
+priv fn atomic_dec(counter: std.sync.Shared<std.sync.Atomic<u64>>) {
+    counter.with { a =>
+        let cur: u64 = a.load(std.sync.Ordering.Acquire)
+        if cur > 0 {
+            let _ = a.compare_exchange(cur, cur - 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        }
+    }
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.close(mut poller)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
+}
+
+priv fn deregister_fd_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.deregister_fd(mut poller, fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
+}
+
+priv fn close_conns(
+    mut poller: std.sys.Poller,
+    move conns: Vec<Conn>,
+    active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    for c in move conns {
+        let Conn { fd, .. } = move c
+        deregister_fd_quiet(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+        atomic_dec(active_conns)
+    }
+}
+
+/// Opens the broker storage/metadata and binds a non-blocking TCP listener at `config.listen_addr`.
+///
+/// When `config.advertised_port == 0`, the broker's advertised port is automatically set to the
+/// bound listener port so ephemeral port `0` works seamlessly with Kafka `Metadata` responses.
+pub fn Server.bind(config: Config) -> (Server, ServerHandle) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    let broker: Broker = Broker.open(config)?
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 128,
+    }
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.listen(config.listen_addr, opts)?)
+    } catch {
+        e => .Err(e)
+    }
+    let listener: std.os.Fd = match move listen_res {
+        .Ok(fd) => fd
+        .Err(e) => {
+            Broker.close_quiet(move broker)
+            fail wrap_io(e)
+        }
+    }
+
+    let port_res: Result<u16, std.sys.IoError> = try {
+        let p: u16 = std.sys.Net.local_port(listener)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Ok(p)
+    } catch {
+        e => .Err(e)
+    }
+    let port: u16 = match port_res {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            Broker.close_quiet(move broker)
+            fail wrap_io(e)
+        }
+    }
+
+    if config.advertised_port == 0 {
+        broker.set_advertised_port(port.to_i32())
+    }
+
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.open()?)
+    } catch {
+        e => .Err(e)
+    }
+    let poller: std.sys.Poller = match poll_res {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            Broker.close_quiet(move broker)
+            fail wrap_io(e)
+        }
+    }
+
+    let reg_res: Result<std.sys.Waker, std.sys.IoError> = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            std.sys.Token { raw: LISTENER_TOKEN },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        .Ok(poller.waker(std.sys.Token { raw: WAKER_TOKEN })?)
+    } catch {
+        e => .Err(e)
+    }
+    let waker: std.sys.Waker = match move reg_res {
+        .Ok(w) => w
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            std.sys.Net.close_quiet(move listener)
+            Broker.close_quiet(move broker)
+            fail wrap_io(e)
+        }
+    }
+
+    let stopped: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let active_conns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let total_requests: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let handle: ServerHandle = ServerHandle {
+        port,
+        stopped: stopped.share(),
+        active_conns: active_conns.share(),
+        total_requests: total_requests.share(),
+        waker,
+    }
+    let server: Server = Server {
+        broker,
+        listener,
+        poller,
+        port,
+        stopped,
+        active_conns,
+        total_requests,
+    }
+    (move server, move handle)
+}
+
+/// Returns the TCP port this server is bound to.
+pub fn Server.port(s: Server) -> u16 {
+    s.port
+}
+
+/// Closes a bound server without entering the accept loop.
+pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let Server { broker, listener, poller, stopped, active_conns, total_requests, .. } = move s
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    Broker.close_quiet(move broker)
+    std.sync.Shared.release_atomic(move stopped)
+    std.sync.Shared.release_atomic(move active_conns)
+    std.sync.Shared.release_atomic(move total_requests)
+}
+
+priv fn find_conn_index(conns: Vec<Conn>, token: u64) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn accept_pending(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<Conn>,
+    mut next_token: u64,
+    active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move acc_res {
+            .Ok(fd) => {
+                let tok: u64 = next_token
+                next_token += 1
+                let reg: Result<(), std.sys.IoError> = try {
+                    std.sys.Poll.register_fd(
+                        mut poller,
+                        fd.borrow(),
+                        std.sys.Token { raw: tok },
+                        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                    )?
+                    .Ok(())
+                } catch {
+                    e => .Err(e)
+                }
+                if reg is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                } else {
+                    atomic_inc(active_conns)
+                    conns.push_linear(Conn {
+                        token: tok,
+                        fd,
+                        rx: std.bytes.Bytes.new(),
+                        tx: std.bytes.Bytes.new(),
+                        wants_write: false,
+                        read_eof: false,
+                        closed: false,
+                    })
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn drain_conn_frames(
+    mut conn: Conn,
+    mut broker: Broker,
+    max_frame_size: u64,
+    total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs } {
+    while !conn.closed && !conn.rx.is_empty() {
+        let status_res: Result<nomak.protocol.FrameStatus, nomak.protocol.Error> = try {
+            .Ok(nomak.protocol.inspect_frame(conn.rx.view_of(), max_frame_size)?)
+        } catch {
+            e => .Err(e)
+        }
+        match status_res {
+            .Ok(.Incomplete { .. }) => break
+            .Ok(.Complete { payload_start, payload_end, next_pos }) => {
+                let outcome: FrameOutcome = broker.process_frame_payload(
+                    conn.rx.view_range(payload_start, payload_end),
+                )
+                conn.rx.consume(next_pos)
+                match outcome {
+                    .SendFrame { bytes } => {
+                        conn.tx.push_bytes(bytes.view_of())
+                        atomic_inc(total_requests)
+                    }
+                    .NoReply => {
+                        atomic_inc(total_requests)
+                    }
+                    .ProtocolError { .. } => {
+                        conn.closed = true
+                        break
+                    }
+                }
+            }
+            .Err(_) => {
+                // Fail closed on negative or oversized frame prefixes without affecting other clients.
+                conn.closed = true
+                break
+            }
+        }
+    }
+}
+
+priv fn flush_conn_tx(mut conn: Conn) needs { std.sys.Net } {
+    while !conn.closed && !conn.tx.is_empty() {
+        let send_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(conn.fd, conn.tx, 0)?)
+        } catch {
+            e => .Err(e)
+        }
+        match send_res {
+            .Ok(sent) => {
+                if sent == 0 {
+                    break
+                }
+                conn.tx.consume(sent)
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => {
+                conn.closed = true
+                break
+            }
+        }
+    }
+}
+
+priv fn service_conn_event(
+    mut conn: Conn,
+    ev: std.sys.PollEvent,
+    mut broker: Broker,
+    mut poller: std.sys.Poller,
+    max_frame_size: u64,
+    total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if ev.error {
+        conn.closed = true
+        return
+    }
+
+    if (ev.readable || ev.hangup) && !conn.read_eof && !conn.closed {
+        loop {
+            let recv_res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(conn.fd, mut conn.rx, READ_CHUNK_BYTES)?)
+            } catch {
+                e => .Err(e)
+            }
+            match recv_res {
+                .Ok(0) => {
+                    conn.read_eof = true
+                    break
+                }
+                .Ok(_) => {
+                    drain_conn_frames(mut conn, mut broker, max_frame_size, total_requests)
+                    if conn.closed {
+                        break
+                    }
+                }
+                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+                .Err(_) => {
+                    conn.closed = true
+                    break
+                }
+            }
+        }
+    }
+
+    if !conn.closed && !conn.tx.is_empty() {
+        flush_conn_tx(mut conn)
+    }
+
+    if !conn.closed && conn.read_eof && conn.tx.is_empty() {
+        conn.closed = true
+    }
+
+    if !conn.closed {
+        let need_write: bool = !conn.tx.is_empty()
+        if need_write != conn.wants_write || conn.read_eof {
+            let interest: std.sys.Interest = if conn.read_eof {
+                std.sys.Interest.of(std.sys.InterestFlag.Writable)
+            } else if need_write {
+                std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+            } else {
+                std.sys.Interest.of(std.sys.InterestFlag.Readable)
+            }
+            let mod_res: Result<(), std.sys.IoError> = try {
+                std.sys.Poll.modify_fd(
+                    mut poller,
+                    conn.fd.borrow(),
+                    std.sys.Token { raw: conn.token },
+                    interest,
+                )?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            if mod_res is .Err(_) {
+                conn.closed = true
+            } else {
+                conn.wants_write = need_write
+            }
+        }
+    }
+}
+
+priv fn sweep_closed_conns(
+    mut poller: std.sys.Poller,
+    move conns: Vec<Conn>,
+    active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Vec<Conn> needs { std.sys.Net, std.sys.Poll } {
+    let kept: Vec<Conn> = Vec.new_linear<Conn>()
+    for c in move conns {
+        if c.closed {
+            let Conn { fd, .. } = move c
+            deregister_fd_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            atomic_dec(active_conns)
+        } else {
+            kept.push_linear(move c)
+        }
+    }
+    kept
+}
+
+/// Runs the non-blocking TCP accept and request-dispatch loop until `ServerHandle.shutdown` is called.
+///
+/// Deterministically closes all client connections, the listener socket, the poller, and every
+/// partition `CommitLog` before returning.
+pub fn Server.run(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    Server.run_until(move s, .None) { false }?
+}
+
+/// Runs the non-blocking TCP accept and request-dispatch loop until either `ServerHandle.shutdown`
+/// is called or `should_stop()` returns true. When `wake_fd` is provided (for example from
+/// `std.sys.Signals.poll_fd`), it is registered with the poller for immediate wakeups.
+pub fn Server.run_until(
+    move s: Server,
+    wake_fd: Option<std.os.BorrowedFd>,
+    should_stop: || -> bool from { should_stop },
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    let Server { broker, listener, poller, stopped, active_conns, total_requests, .. } = move s
+    let max_frame_size: u64 = broker.config().max_frame_size
+    let conns: Vec<Conn> = Vec.new_linear<Conn>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64)
+    let next_token: u64 = FIRST_CONN_TOKEN
+    let fatal_err: Option<Error> = .None
+
+    if wake_fd is .Some(wfd) {
+        let reg_res: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.register_fd(
+                mut poller,
+                wfd,
+                std.sys.Token { raw: EXTRA_WAKE_TOKEN },
+                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            )?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if reg_res is .Err(e) {
+            fatal_err = .Some(wrap_io(e))
+        }
+    }
+
+    while fatal_err is .None && !is_atomic_true(stopped) && !should_stop() {
+        let wait_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(POLL_SLICE_NS))?)
+        } catch {
+            e => .Err(e)
+        }
+        match wait_res {
+            .Ok(_) => ()
+            .Err(e) => {
+                fatal_err = .Some(wrap_io(e))
+                break
+            }
+        }
+
+        let any_closed: bool = false
+        for i in 0..events.len() {
+            let ev: std.sys.PollEvent = events[i]
+            let tok: u64 = ev.token.raw
+            if tok == LISTENER_TOKEN {
+                accept_pending(listener, mut poller, mut conns, mut next_token, active_conns)
+            } else if tok == WAKER_TOKEN || tok == EXTRA_WAKE_TOKEN {
+                // Loop condition re-checks `stopped` and `should_stop()`.
+                ()
+            } else if find_conn_index(conns, tok) is .Some(idx) {
+                service_conn_event(
+                    mut conns[idx],
+                    ev,
+                    mut broker,
+                    mut poller,
+                    max_frame_size,
+                    total_requests,
+                )
+                if conns[idx].closed {
+                    any_closed = true
+                }
+            }
+        }
+
+        if any_closed {
+            conns = sweep_closed_conns(mut poller, move conns, active_conns)
+        }
+    }
+
+    if wake_fd is .Some(wfd) {
+        deregister_fd_quiet(mut poller, wfd)
+    }
+    close_conns(mut poller, move conns, active_conns)
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    let close_res: Result<(), Error> = try {
+        Broker.close(move broker)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    std.sync.Shared.release_atomic(move stopped)
+    std.sync.Shared.release_atomic(move active_conns)
+    std.sync.Shared.release_atomic(move total_requests)
+
+    if fatal_err is .Some(e) {
+        fail e
+    }
+    if close_res is .Err(e) {
+        fail e
+    }
+}

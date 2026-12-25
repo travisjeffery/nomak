@@ -1,0 +1,543 @@
+namespace nomak.broker
+
+priv fn tcp_read_exact(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, count - buf.len())?
+        if got == 0 {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: "unexpected tcp eof" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn tcp_read_frame(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr: Vec<u8> = tcp_read_exact(fd, 4)?
+    let size: u64 = std.bytes.load_u32_be(hdr.view_of(), 0).to_u64()
+    let body: Vec<u8> = if size > 0 { tcp_read_exact(fd, size)? } else { [] }
+    let full: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + size)
+    full.push_bytes(hdr.view_of())
+    full.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move full)
+}
+
+priv fn tcp_rpc(
+    fd: std.os.Fd,
+    api_key: nomak.protocol.ApiKey,
+    version: i16,
+    cid: i32,
+    body: nomak.protocol.RequestBody,
+) -> (nomak.protocol.ResponseHeader, nomak.protocol.ResponseBody) needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let frame: Vec<u8> = nomak.protocol.encode_request_frame(
+        make_req_header(api_key, version, cid),
+        body,
+        nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+    )?
+    std.sys.Net.send(fd, frame.view_of())?
+    let resp_frame: Vec<u8> = tcp_read_frame(fd)?
+    let (hdr, rbody, consumed) = nomak.protocol.decode_response_frame(
+        api_key,
+        version,
+        resp_frame.view_of(),
+        nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+    )?
+    assert consumed == resp_frame.len()
+    assert hdr.correlation_id == cid
+    (hdr, rbody)
+}
+
+priv fn expect_peer_closed(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(fd, mut buf, 64)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(0) => true
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn run_e2e_client_inner(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    // 1. KIP-511 ApiVersions v4 unsupported fallback -> v0 response with error 35
+    let w: nomak.protocol.Writer = nomak.protocol.Writer.new()
+    w.write_i16(nomak.protocol.ApiKey.ApiVersions.code())
+    w.write_i16(4i16)
+    w.write_i32(1)
+    w.write_nullable_string(.Some("tcp-client"))?
+    w.write_tagged_fields([])?
+    w.write_compact_string("nomak-it")?
+    w.write_compact_string("0.1")?
+    w.write_tagged_fields([])?
+    let raw_v4_frame: Vec<u8> = nomak.protocol.encode_frame(
+        nomak.protocol.Writer.into_vec(move w).view_of(),
+        nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+    )?
+    std.sys.Net.send(fd, raw_v4_frame.view_of())?
+    let fb_raw: Vec<u8> = tcp_read_frame(fd)?
+    let (fb_hdr, fb_body, _) = nomak.protocol.decode_response_frame(
+        nomak.protocol.ApiKey.ApiVersions,
+        4i16,
+        fb_raw.view_of(),
+        nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+    )?
+    assert fb_hdr.correlation_id == 1
+    let nomak.protocol.ResponseBody.ApiVersions(fb) = fb_body else { return false }
+    assert fb.error_code == nomak.protocol.ErrorCode.UnsupportedVersion.code()
+    assert fb.api_keys.len() == 6
+
+    // 2. ApiVersions v3
+    let (_, av_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.ApiVersions,
+        3i16,
+        2,
+        nomak.protocol.RequestBody.ApiVersions(nomak.protocol.ApiVersionsRequest {
+            client_software_name: "nomak-it",
+            client_software_version: "0.1",
+        }),
+    )?
+    let nomak.protocol.ResponseBody.ApiVersions(av) = av_body else { return false }
+    assert av.error_code == 0i16
+    assert av.api_keys.len() == 6
+
+    // 3. CreateTopics v7
+    let (_, ct_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.CreateTopics,
+        7i16,
+        3,
+        nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+            topics: [nomak.protocol.CreatableTopic { name: "payments", num_partitions: 2, replication_factor: 1i16 }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.CreateTopics(ct) = ct_body else { return false }
+    assert ct.topics.len() == 1
+    assert ct.topics[0].error_code == 0i16
+    let payments_id: nomak.protocol.Uuid = ct.topics[0].topic_id
+    assert payments_id == topic_uuid("payments")
+
+    // 4. Metadata v12 confirms advertised ephemeral port + partitions
+    let (_, md_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Metadata,
+        12i16,
+        4,
+        nomak.protocol.RequestBody.Metadata(nomak.protocol.MetadataRequest {
+            topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some("payments") }]),
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Metadata(md) = md_body else { return false }
+    assert md.brokers.len() == 1
+    assert md.brokers[0].node_id == 1
+    assert md.brokers[0].port == port.to_i32()
+    assert md.cluster_id == .Some("nomak-tcp-test")
+    assert md.topics[0].topic_id == payments_id
+    assert md.topics[0].partitions.len() == 2
+
+    // 5. Produce v9 (acks=1, 2 records -> offsets 0, 1)
+    let batch1: Vec<u8> = make_test_batch(["pay-0", "pay-1"], 1_700_000_000_000)?
+    let (_, pr1_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Produce,
+        9i16,
+        5,
+        nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+            acks: 1i16,
+            topic_data: [nomak.protocol.TopicProduceData {
+                name: "payments",
+                partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(batch1) }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Produce(pr1) = pr1_body else { return false }
+    assert pr1.responses[0].partition_responses[0].error_code == 0i16
+    assert pr1.responses[0].partition_responses[0].base_offset == 0
+
+    // 6. Produce v9 (acks=0 fire-and-forget, 1 record -> offset 2, no response!)
+    // Followed immediately by pipelined ListOffsets v7 in the same stream!
+    let batch2: Vec<u8> = make_test_batch(["pay-2-async"], 1_700_000_001_000)?
+    let ack0_frame: Vec<u8> = nomak.protocol.encode_request_frame(
+        make_req_header(nomak.protocol.ApiKey.Produce, 9i16, 6),
+        nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+            acks: 0i16,
+            topic_data: [nomak.protocol.TopicProduceData {
+                name: "payments",
+                partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(batch2) }],
+            }],
+        }),
+        nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+    )?
+    let lo_frame: Vec<u8> = nomak.protocol.encode_request_frame(
+        make_req_header(nomak.protocol.ApiKey.ListOffsets, 7i16, 7),
+        nomak.protocol.RequestBody.ListOffsets(nomak.protocol.ListOffsetsRequest {
+            topics: [nomak.protocol.ListOffsetsTopic {
+                name: "payments",
+                partitions: [
+                    nomak.protocol.ListOffsetsPartition { partition_index: 0, timestamp: nomak.protocol.LIST_OFFSETS_EARLIEST_TIMESTAMP },
+                    nomak.protocol.ListOffsetsPartition { partition_index: 0, timestamp: nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP },
+                ],
+            }],
+        }),
+        nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+    )?
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ack0_frame.len() + lo_frame.len())
+    combined.push_bytes(ack0_frame.view_of())
+    combined.push_bytes(lo_frame.view_of())
+    std.sys.Net.send(fd, combined.view_of())?
+
+    let lo_raw: Vec<u8> = tcp_read_frame(fd)?
+    let (lo_hdr, lo_body, _) = nomak.protocol.decode_response_frame(
+        nomak.protocol.ApiKey.ListOffsets,
+        7i16,
+        lo_raw.view_of(),
+        nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+    )?
+    assert lo_hdr.correlation_id == 7
+    let nomak.protocol.ResponseBody.ListOffsets(lo) = lo_body else { return false }
+    assert lo.topics[0].partitions[0].offset == 0
+    assert lo.topics[0].partitions[1].offset == 3
+
+    // 7. Fetch v13 by topic_id UUID returns both batches (offsets 0..=2)
+    let (_, f_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Fetch,
+        13i16,
+        8,
+        nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+            topics: [nomak.protocol.FetchTopic {
+                topic_id: payments_id,
+                partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Fetch(fr) = f_body else { return false }
+    let fp: nomak.protocol.FetchPartitionResponse = fr.responses[0].partitions[0]
+    assert fp.error_code == 0i16
+    assert fp.high_watermark == 3
+    assert fp.log_start_offset == 0
+    let .Some(rec_bytes) = fp.records else { return false }
+    let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(rec_bytes.view_of())?
+    assert batches.len() == 2
+    assert batches[0].base_offset == 0
+    assert batches[0].records[0].value == .Some(std.bytes.of_str("pay-0"))
+    assert batches[0].records[1].value == .Some(std.bytes.of_str("pay-1"))
+    assert batches[1].base_offset == 2
+    assert batches[1].records[0].value == .Some(std.bytes.of_str("pay-2-async"))
+    true
+}
+
+priv fn run_e2e_client(port: u16) -> bool needs { std.sys.Net } fails { Error } {
+    try {
+        run_e2e_client_inner(port)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+}
+
+priv fn run_resilience_clients_inner(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    // Bad peer 1: sends negative length prefix -> server closes connection cleanly
+    {
+        let bad1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move bad1)
+        std.sys.Net.send(bad1, b"\xff\xff\xff\xff")?
+        assert expect_peer_closed(bad1)
+    }
+
+    // Bad peer 2: sends oversized length prefix (> 1024) -> server fails closed immediately
+    {
+        let bad2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move bad2)
+        std.sys.Net.send(bad2, b"\x00\x00\x08\x00")?
+        assert expect_peer_closed(bad2)
+    }
+
+    // Bad peer 3: sends truncated frame and closes (abrupt EOF)
+    {
+        let bad3: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move bad3)
+        std.sys.Net.send(bad3, b"\x00\x00\x00\x20\x00\x12")?
+        std.sys.Net.shutdown_write(bad3)?
+    }
+
+    // Bad peer 4: sends valid-length garbage payload (unknown API key) -> closed cleanly
+    {
+        let bad4: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move bad4)
+        std.sys.Net.send(bad4, b"\x00\x00\x00\x08\x00\x63\x00\x00\x00\x00\x00\x01")?
+        assert expect_peer_closed(bad4)
+    }
+
+    // Healthy concurrent clients: client 1 sends fragmented Metadata (auto-creates topic),
+    // client 2 runs ApiVersions while client 1's frame is half-sent, then c2 produces and c1 fetches.
+    let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move c1)
+    let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move c2)
+
+    let frag_frame: Vec<u8> = nomak.protocol.encode_request_frame(
+        make_req_header(nomak.protocol.ApiKey.Metadata, 9i16, 101),
+        nomak.protocol.RequestBody.Metadata(nomak.protocol.MetadataRequest {
+            topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some("shared-topic") }]),
+            allow_auto_topic_creation: true,
+        }),
+        1024,
+    )?
+    let mid: u64 = frag_frame.len() / 2
+    std.sys.Net.send(c1, frag_frame.view_of()[0..mid])?
+
+    let (_, av_body) = tcp_rpc(
+        c2,
+        nomak.protocol.ApiKey.ApiVersions,
+        3i16,
+        201,
+        nomak.protocol.RequestBody.ApiVersions(nomak.protocol.ApiVersionsRequest {}),
+    )?
+    assert av_body is .ApiVersions(_)
+
+    std.sys.Net.send(c1, frag_frame.view_of()[mid..])?
+    let md_raw: Vec<u8> = tcp_read_frame(c1)?
+    let (md_hdr, md_body, _) = nomak.protocol.decode_response_frame(
+        nomak.protocol.ApiKey.Metadata,
+        9i16,
+        md_raw.view_of(),
+        1024,
+    )?
+    assert md_hdr.correlation_id == 101
+    let nomak.protocol.ResponseBody.Metadata(md) = md_body else { return false }
+    assert md.topics[0].error_code == 0i16
+
+    let batch: Vec<u8> = make_test_batch(["hello-concurrent"], 1_700_000_000_000)?
+    let (_, pr_body) = tcp_rpc(
+        c2,
+        nomak.protocol.ApiKey.Produce,
+        9i16,
+        202,
+        nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+            acks: 1i16,
+            topic_data: [nomak.protocol.TopicProduceData {
+                name: "shared-topic",
+                partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(batch) }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Produce(pr) = pr_body else { return false }
+    assert pr.responses[0].partition_responses[0].base_offset == 0
+
+    let (_, f_body) = tcp_rpc(
+        c1,
+        nomak.protocol.ApiKey.Fetch,
+        12i16,
+        102,
+        nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+            topics: [nomak.protocol.FetchTopic {
+                topic: "shared-topic",
+                partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1024 }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Fetch(fr) = f_body else { return false }
+    let .Some(rec_raw) = fr.responses[0].partitions[0].records else { return false }
+    let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(rec_raw.view_of())?
+    assert batches.len() == 1
+    assert batches[0].records[0].value == .Some(std.bytes.of_str("hello-concurrent"))
+    true
+}
+
+priv fn run_resilience_clients(port: u16) -> bool needs { std.sys.Net } fails { Error } {
+    try {
+        run_resilience_clients_inner(port)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+}
+
+priv fn run_restart_producer_inner(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let (_, ct_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.CreateTopics,
+        7i16,
+        1,
+        nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+            topics: [nomak.protocol.CreatableTopic { name: "durable", num_partitions: 1, replication_factor: 1i16 }],
+        }),
+    )?
+    assert ct_body is .CreateTopics(_)
+
+    let batch: Vec<u8> = make_test_batch(["persisted-0", "persisted-1"], 1_700_000_000_000)?
+    let (_, pr_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Produce,
+        9i16,
+        2,
+        nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+            acks: -1i16,
+            topic_data: [nomak.protocol.TopicProduceData {
+                name: "durable",
+                partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(batch) }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Produce(pr) = pr_body else { return false }
+    pr.responses[0].partition_responses[0].base_offset == 0
+}
+
+priv fn run_restart_producer(port: u16) -> bool needs { std.sys.Net } fails { Error } {
+    try {
+        run_restart_producer_inner(port)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+}
+
+priv fn run_restart_consumer_inner(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let (_, f_body) = tcp_rpc(
+        fd,
+        nomak.protocol.ApiKey.Fetch,
+        12i16,
+        1,
+        nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+            topics: [nomak.protocol.FetchTopic {
+                topic: "durable",
+                partitions: [nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1_048_576 }],
+            }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Fetch(fr) = f_body else { return false }
+    let fp: nomak.protocol.FetchPartitionResponse = fr.responses[0].partitions[0]
+    assert fp.error_code == 0i16
+    assert fp.high_watermark == 2
+    let .Some(raw) = fp.records else { return false }
+    let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(raw.view_of())?
+    assert batches.len() == 1
+    assert batches[0].base_offset == 0
+    assert batches[0].records[0].value == .Some(std.bytes.of_str("persisted-0"))
+    assert batches[0].records[1].value == .Some(std.bytes.of_str("persisted-1"))
+    true
+}
+
+priv fn run_restart_consumer(port: u16) -> bool needs { std.sys.Net } fails { Error } {
+    try {
+        run_restart_consumer_inner(port)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+}
+
+test "loopback TCP end-to-end ApiVersions, CreateTopics, Metadata, Produce, ListOffsets, and Fetch" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_data_dir("/tcp-e2e")
+            .with_broker_id(1)
+            .with_cluster_id("nomak-tcp-test")
+            .with_auto_create_topics(false)
+
+        let (server, handle): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move handle)
+        let port: u16 = handle.port()
+        assert port > 0u16
+
+        let client_ok: bool = scope {
+            let client_task = fork {
+                defer handle.shutdown()
+                run_e2e_client(port)?
+            }
+            let srv_res: Result<(), Error> = try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) }
+            let joined = std.tasks.Task.join(move client_task)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert client_ok
+        assert handle.total_requests() == 8
+    }
+}
+
+test "loopback TCP handles fragmented frames, malformed peers, abrupt EOF, and concurrent clients" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_data_dir("/tcp-resilience")
+            .with_max_frame_size(1024)
+
+        let (server, handle): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move handle)
+        let port: u16 = handle.port()
+
+        let ok: bool = scope {
+            let driver = fork {
+                defer handle.shutdown()
+                run_resilience_clients(port)?
+            }
+            let srv_res: Result<(), Error> = try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) }
+            let joined = std.tasks.Task.join(move driver)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok
+    }
+}
+
+test "loopback TCP server persists produced records across real-disk restart" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-tcp-restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_data_dir(tmp.path().clone())
+
+        // Session 1: create topic and produce over TCP, then shut down cleanly
+        let (s1, h1): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move h1)
+        let port1: u16 = h1.port()
+        let ok1: bool = scope {
+            let client = fork {
+                defer h1.shutdown()
+                run_restart_producer(port1)?
+            }
+            let srv_res: Result<(), Error> = try { Server.run(move s1)?; .Ok(()) } catch { e => .Err(e) }
+            let joined = std.tasks.Task.join(move client)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok1
+
+        // Session 2: restart server against same data_dir and fetch persisted batches over TCP
+        let (s2, h2): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move h2)
+        let port2: u16 = h2.port()
+        let ok2: bool = scope {
+            let client = fork {
+                defer h2.shutdown()
+                run_restart_consumer(port2)?
+            }
+            let srv_res: Result<(), Error> = try { Server.run(move s2)?; .Ok(()) } catch { e => .Err(e) }
+            let joined = std.tasks.Task.join(move client)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok2
+    }
+}
