@@ -5,7 +5,8 @@ priv const WAKER_TOKEN: u64 = 2u64
 priv const EXTRA_WAKE_TOKEN: u64 = 3u64
 priv const FIRST_CONN_TOKEN: u64 = 16u64
 priv const POLL_SLICE_NS: u64 = 25_000_000u64
-priv const READ_CHUNK_BYTES: u64 = 65_536u64
+priv const READ_CHUNK_BYTES: u64 = 262_144u64
+priv const GROUP_EXPIRE_INTERVAL_MS: i64 = 25
 
 /// Per-client non-blocking TCP connection state owned linearly by the server reactor.
 priv linear struct Conn {
@@ -352,7 +353,9 @@ priv fn drain_conn_frames(
             .Ok(.Incomplete { .. }) => break
             .Ok(.Complete { payload_start, payload_end, next_pos }) => {
                 let outcome: StreamFrameOutcome = broker.process_frame_payload_stream(
-                    conn.rx.view_range(rx_base + payload_start, rx_base + payload_end),
+                    mut conn.rx,
+                    rx_base + payload_start,
+                    rx_base + payload_end,
                     now_ms,
                     mut conn.tx_buf,
                     mut conn.tx_items,
@@ -500,9 +503,12 @@ priv fn service_conn_event(
                     conn.read_eof = true
                     break
                 }
-                .Ok(_) => {
+                .Ok(got) => {
                     drain_conn_frames(mut conn, mut broker, max_frame_size, now_ms, total_requests)
-                    if conn.closed {
+                    if !conn.closed && conn_has_pending_tx(conn) {
+                        flush_conn_tx(mut conn, broker)
+                    }
+                    if conn.closed || got < READ_CHUNK_BYTES {
                         break
                     }
                 }
@@ -593,6 +599,7 @@ pub fn Server.run_until(
     let conns: Vec<Conn> = Vec.new_linear<Conn>()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64)
     let next_token: u64 = FIRST_CONN_TOKEN
+    let next_expire_ms: i64 = 0
     let fatal_err: Option<Error> = .None
 
     if wake_fd is .Some(wfd) {
@@ -627,7 +634,10 @@ pub fn Server.run_until(
         }
 
         let now_ms: i64 = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-        let _ = broker.expire_group_members(now_ms)
+        if now_ms >= next_expire_ms {
+            let _ = broker.expire_group_members(now_ms)
+            next_expire_ms = now_ms + GROUP_EXPIRE_INTERVAL_MS
+        }
 
         let any_closed: bool = false
         for i in 0..events.len() {

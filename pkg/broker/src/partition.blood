@@ -431,15 +431,18 @@ priv fn map_batch_protocol_error(e: nomak.protocol.Error) -> nomak.protocol.Erro
     }
 }
 
-/// Validates, assigns contiguous Kafka base offsets, patches in place, and persists one or more
-/// concatenated RecordBatch v2 frames into this partition's active segment log.
-pub fn Partition.append_batches(
+/// Validates, assigns contiguous Kafka base offsets, patches in place inside `raw_buf[start..end]`,
+/// and persists one or more concatenated RecordBatch v2 frames into this partition's active segment
+/// log without allocating or copying payload bytes.
+pub fn Partition.append_batches_in_place(
     mut p: Partition,
-    raw: [u8],
+    mut raw_buf: std.bytes.Bytes,
+    start: u64,
+    end: u64,
     leader_epoch: i32,
     sync: bool,
 ) -> PartitionAppendOutcome needs { std.sys.Fs } {
-    if raw.is_empty() {
+    if end <= start {
         return PartitionAppendOutcome.Ok {
             base_offset: p.next_offset,
             log_start_offset: p.log_start_offset,
@@ -447,7 +450,7 @@ pub fn Partition.append_batches(
     }
 
     let headers: Vec<nomak.protocol.RecordBatchHeader> = try {
-        nomak.protocol.validate_record_batches(raw)?
+        nomak.protocol.validate_record_batches(raw_buf.view_range(start, end))?
     } catch {
         e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
     }
@@ -462,23 +465,21 @@ pub fn Partition.append_batches(
         }
     }
 
-    // Copy once and patch every batch's base_offset and partition_leader_epoch in place.
+    // Patch every batch's base_offset and partition_leader_epoch directly in place inside `raw_buf`.
     // Both fields precede byte 21 (the CRC-32C covered region), so each batch CRC remains valid.
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
-    buf.push_bytes(raw)
     let first_base: i64 = p.next_offset
     let cur_assign: i64 = first_base
-    let patch_pos: u64 = 0
+    let patch_pos: u64 = start
     for i in 0..headers.len() {
         let hdr: nomak.protocol.RecordBatchHeader = headers[i]
         let blen: u64 = hdr.total_len()
-        buf.put_u64_be(patch_pos, cur_assign.to_u64())
-        buf.put_u32_be(patch_pos + 12, leader_epoch.to_u32())
+        raw_buf.put_u64_be(patch_pos, cur_assign.to_u64())
+        raw_buf.put_u32_be(patch_pos + 12, leader_epoch.to_u32())
         cur_assign = cur_assign + hdr.last_offset_delta.to_i64() + 1
         patch_pos += blen
     }
 
-    let data: [u8] = buf.view_of()
+    let data: [u8] = raw_buf.view_range(start, end)
     let seg_max: u64 = p.storage_cfg.segment_max_bytes
     let idx_interval: u64 = p.storage_cfg.index_interval_bytes
     let batch_idx: u64 = 0
@@ -590,6 +591,25 @@ pub fn Partition.append_batches(
         base_offset: first_base,
         log_start_offset: p.log_start_offset,
     }
+}
+
+/// Validates, assigns contiguous Kafka base offsets, patches in place, and persists one or more
+/// concatenated RecordBatch v2 frames into this partition's active segment log.
+pub fn Partition.append_batches(
+    mut p: Partition,
+    raw: [u8],
+    leader_epoch: i32,
+    sync: bool,
+) -> PartitionAppendOutcome needs { std.sys.Fs } {
+    if raw.is_empty() {
+        return PartitionAppendOutcome.Ok {
+            base_offset: p.next_offset,
+            log_start_offset: p.log_start_offset,
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    buf.push_bytes(raw)
+    p.append_batches_in_place(mut buf, 0, raw.len(), leader_epoch, sync)
 }
 
 /// Binary-searches for the first batch index whose `last_offset >= fetch_offset`.

@@ -136,11 +136,18 @@ pub fn OffsetIndex.append(mut idx: OffsetIndex, offset: u64, position: u64) need
             return
         }
     }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(OFFSET_INDEX_ENTRY_LEN)
-    buf.push_u32_be(rel)
-    buf.push_u32_be(pos)
+    let buf: [u8; 8] = [
+        ((rel >> 24) & 0xff).to_u8(),
+        ((rel >> 16) & 0xff).to_u8(),
+        ((rel >> 8) & 0xff).to_u8(),
+        (rel & 0xff).to_u8(),
+        ((pos >> 24) & 0xff).to_u8(),
+        ((pos >> 16) & 0xff).to_u8(),
+        ((pos >> 8) & 0xff).to_u8(),
+        (pos & 0xff).to_u8(),
+    ]
     let write_pos: u64 = idx.entries.len() * OFFSET_INDEX_ENTRY_LEN
-    write_all_at(idx.fd, write_pos, buf.view_of())?
+    write_all_at(idx.fd, write_pos, buf)?
     idx.entries.push(IndexEntry { relative_offset: rel, position: pos })
 }
 
