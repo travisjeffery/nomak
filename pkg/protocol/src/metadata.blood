@@ -1,0 +1,328 @@
+namespace nomak.protocol
+
+/// Supported `Metadata` (key 3) version bounds.
+pub const METADATA_MIN_VERSION: i16 = 0
+pub const METADATA_MAX_VERSION: i16 = 12
+pub const METADATA_FLEXIBLE_VERSION: i16 = 9
+pub const AUTHORIZED_OPERATIONS_UNSET: i32 = -2147483648
+
+/// One topic selector inside `MetadataRequest`.
+@derive(Eq)
+pub struct MetadataRequestTopic {
+    pub topic_id: Uuid = Uuid.zero()
+    pub name: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `MetadataRequest` (API key 3, versions 0–12).
+///
+/// `topics = .None` requests metadata for all topics in the cluster.
+@derive(Eq)
+pub struct MetadataRequest {
+    pub topics: Option<Vec<MetadataRequestTopic>> = .None
+    pub allow_auto_topic_creation: bool = true
+    pub include_cluster_authorized_operations: bool = false
+    pub include_topic_authorized_operations: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Broker descriptor inside `MetadataResponse`.
+@derive(Eq)
+pub struct MetadataBroker {
+    pub node_id: i32
+    pub host: str
+    pub port: i32
+    pub rack: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Partition metadata entry inside `MetadataTopic`.
+@derive(Eq)
+pub struct MetadataPartition {
+    pub error_code: i16 = 0
+    pub partition_index: i32
+    pub leader_id: i32
+    pub leader_epoch: i32 = -1
+    pub replica_nodes: Vec<i32> = []
+    pub isr_nodes: Vec<i32> = []
+    pub offline_replicas: Vec<i32> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Topic metadata entry inside `MetadataResponse`.
+@derive(Eq)
+pub struct MetadataTopic {
+    pub error_code: i16 = 0
+    pub name: Option<str> = .None
+    pub topic_id: Uuid = Uuid.zero()
+    pub is_internal: bool = false
+    pub partitions: Vec<MetadataPartition> = []
+    pub topic_authorized_operations: i32 = AUTHORIZED_OPERATIONS_UNSET
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `MetadataResponse` (API key 3, versions 0–12).
+@derive(Eq)
+pub struct MetadataResponse {
+    pub throttle_time_ms: i32 = 0
+    pub brokers: Vec<MetadataBroker> = []
+    pub cluster_id: Option<str> = .None
+    pub controller_id: i32 = -1
+    pub topics: Vec<MetadataTopic> = []
+    pub cluster_authorized_operations: i32 = AUTHORIZED_OPERATIONS_UNSET
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_metadata_version(version: i16) fails { Error } {
+    if version < METADATA_MIN_VERSION || version > METADATA_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.Metadata.code(),
+            version,
+            min: METADATA_MIN_VERSION,
+            max: METADATA_MAX_VERSION,
+        }
+    }
+}
+
+priv fn write_i32_array(mut w: Writer, xs: Vec<i32>, flex: bool) fails { Error } {
+    w.write_flex_array_len(xs.len(), flex)?
+    for i in 0..xs.len() {
+        w.write_i32(xs[i])
+    }
+}
+
+priv fn read_i32_array(src: [u8], mut cur: Cursor, flex: bool) -> Vec<i32> fails { Error } {
+    let count: u64 = cur.read_flex_array_len(src, flex)?
+    let out: Vec<i32> = Vec.with_capacity<i32>(safe_array_cap(count, 4, cur.remaining(src)))
+    for _ in 0..count {
+        out.push(cur.read_i32(src)?)
+    }
+    out
+}
+
+/// Encodes `MetadataRequest` for `version` (0–12).
+pub fn MetadataRequest.encode(req: MetadataRequest, version: i16, mut w: Writer) fails { Error } {
+    check_metadata_version(version)?
+    let flex: bool = version >= METADATA_FLEXIBLE_VERSION
+    match req.topics {
+        .None => w.write_flex_nullable_array_len(.None, flex)?
+        .Some(ts) => {
+            w.write_flex_nullable_array_len(.Some(ts.len()), flex)?
+            for i in 0..ts.len() {
+                if version >= 10 {
+                    w.write_uuid(ts[i].topic_id)
+                    w.write_compact_nullable_string(ts[i].name)?
+                } else {
+                    match ts[i].name {
+                        .Some(name) => w.write_flex_string(name, flex)?
+                        .None => fail Error.InvalidLength { length: -1, context: "metadata request topic name" }
+                    }
+                }
+                if flex {
+                    w.write_tagged_fields(ts[i].tagged_fields)?
+                }
+            }
+        }
+    }
+    if version >= 4 {
+        w.write_bool(req.allow_auto_topic_creation)
+    }
+    if version >= 8 && version <= 10 {
+        w.write_bool(req.include_cluster_authorized_operations)
+    }
+    if version >= 8 {
+        w.write_bool(req.include_topic_authorized_operations)
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `MetadataRequest` for `version` (0–12).
+pub fn MetadataRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> MetadataRequest fails { Error } {
+    check_metadata_version(version)?
+    let flex: bool = version >= METADATA_FLEXIBLE_VERSION
+    let topics: Option<Vec<MetadataRequestTopic>> = match cur.read_flex_nullable_array_len(src, flex)? {
+        .None => .None
+        .Some(count) => {
+            let min_sz: u64 = if version >= 10 { 17 } else { 1 }
+            let list: Vec<MetadataRequestTopic> = Vec.with_capacity<MetadataRequestTopic>(safe_array_cap(count, min_sz, cur.remaining(src)))
+            for _ in 0..count {
+                let topic_id: Uuid = if version >= 10 { cur.read_uuid(src)? } else { Uuid.zero() }
+                let name: Option<str> = if version >= 10 {
+                    cur.read_compact_nullable_string(src)?
+                } else {
+                    .Some(cur.read_flex_string(src, flex)?)
+                }
+                let item_tags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+                list.push(MetadataRequestTopic { topic_id, name, tagged_fields: item_tags })
+            }
+            .Some(list)
+        }
+    }
+    let allow_auto_topic_creation: bool = if version >= 4 { cur.read_bool(src)? } else { true }
+    let include_cluster_authorized_operations: bool = if version >= 8 && version <= 10 { cur.read_bool(src)? } else { false }
+    let include_topic_authorized_operations: bool = if version >= 8 { cur.read_bool(src)? } else { false }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    MetadataRequest {
+        topics,
+        allow_auto_topic_creation,
+        include_cluster_authorized_operations,
+        include_topic_authorized_operations,
+        tagged_fields,
+    }
+}
+
+/// Encodes `MetadataResponse` for `version` (0–12).
+pub fn MetadataResponse.encode(resp: MetadataResponse, version: i16, mut w: Writer) fails { Error } {
+    check_metadata_version(version)?
+    let flex: bool = version >= METADATA_FLEXIBLE_VERSION
+    if version >= 3 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_flex_array_len(resp.brokers.len(), flex)?
+    for i in 0..resp.brokers.len() {
+        w.write_i32(resp.brokers[i].node_id)
+        w.write_flex_string(resp.brokers[i].host, flex)?
+        w.write_i32(resp.brokers[i].port)
+        if version >= 1 {
+            w.write_flex_nullable_string(resp.brokers[i].rack, flex)?
+        }
+        if flex {
+            w.write_tagged_fields(resp.brokers[i].tagged_fields)?
+        }
+    }
+    if version >= 2 {
+        w.write_flex_nullable_string(resp.cluster_id, flex)?
+    }
+    if version >= 1 {
+        w.write_i32(resp.controller_id)
+    }
+    w.write_flex_array_len(resp.topics.len(), flex)?
+    for i in 0..resp.topics.len() {
+        w.write_i16(resp.topics[i].error_code)
+        if version >= 12 {
+            w.write_compact_nullable_string(resp.topics[i].name)?
+        } else {
+            match resp.topics[i].name {
+                .Some(name) => w.write_flex_string(name, flex)?
+                .None => fail Error.InvalidLength { length: -1, context: "metadata response topic name" }
+            }
+        }
+        if version >= 10 {
+            w.write_uuid(resp.topics[i].topic_id)
+        }
+        if version >= 1 {
+            w.write_bool(resp.topics[i].is_internal)
+        }
+        w.write_flex_array_len(resp.topics[i].partitions.len(), flex)?
+        for j in 0..resp.topics[i].partitions.len() {
+            w.write_i16(resp.topics[i].partitions[j].error_code)
+            w.write_i32(resp.topics[i].partitions[j].partition_index)
+            w.write_i32(resp.topics[i].partitions[j].leader_id)
+            if version >= 7 {
+                w.write_i32(resp.topics[i].partitions[j].leader_epoch)
+            }
+            write_i32_array(mut w, resp.topics[i].partitions[j].replica_nodes, flex)?
+            write_i32_array(mut w, resp.topics[i].partitions[j].isr_nodes, flex)?
+            if version >= 5 {
+                write_i32_array(mut w, resp.topics[i].partitions[j].offline_replicas, flex)?
+            }
+            if flex {
+                w.write_tagged_fields(resp.topics[i].partitions[j].tagged_fields)?
+            }
+        }
+        if version >= 8 {
+            w.write_i32(resp.topics[i].topic_authorized_operations)
+        }
+        if flex {
+            w.write_tagged_fields(resp.topics[i].tagged_fields)?
+        }
+    }
+    if version >= 8 && version <= 10 {
+        w.write_i32(resp.cluster_authorized_operations)
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `MetadataResponse` for `version` (0–12).
+pub fn MetadataResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> MetadataResponse fails { Error } {
+    check_metadata_version(version)?
+    let flex: bool = version >= METADATA_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 3 { cur.read_i32(src)? } else { 0 }
+    let broker_count: u64 = cur.read_flex_array_len(src, flex)?
+    let brokers: Vec<MetadataBroker> = Vec.with_capacity<MetadataBroker>(safe_array_cap(broker_count, 10, cur.remaining(src)))
+    for _ in 0..broker_count {
+        let node_id: i32 = cur.read_i32(src)?
+        let host: str = cur.read_flex_string(src, flex)?
+        let port: i32 = cur.read_i32(src)?
+        let rack: Option<str> = if version >= 1 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+        let btags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        brokers.push(MetadataBroker { node_id, host, port, rack, tagged_fields: btags })
+    }
+    let cluster_id: Option<str> = if version >= 2 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+    let controller_id: i32 = if version >= 1 { cur.read_i32(src)? } else { -1 }
+
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<MetadataTopic> = Vec.with_capacity<MetadataTopic>(safe_array_cap(topic_count, 6, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let error_code: i16 = cur.read_i16(src)?
+        let name: Option<str> = if version >= 12 {
+            cur.read_compact_nullable_string(src)?
+        } else {
+            .Some(cur.read_flex_string(src, flex)?)
+        }
+        let topic_id: Uuid = if version >= 10 { cur.read_uuid(src)? } else { Uuid.zero() }
+        let is_internal: bool = if version >= 1 { cur.read_bool(src)? } else { false }
+        let part_count: u64 = cur.read_flex_array_len(src, flex)?
+        let partitions: Vec<MetadataPartition> = Vec.with_capacity<MetadataPartition>(safe_array_cap(part_count, 14, cur.remaining(src)))
+        for _ in 0..part_count {
+            let p_err: i16 = cur.read_i16(src)?
+            let partition_index: i32 = cur.read_i32(src)?
+            let leader_id: i32 = cur.read_i32(src)?
+            let leader_epoch: i32 = if version >= 7 { cur.read_i32(src)? } else { -1 }
+            let replica_nodes: Vec<i32> = read_i32_array(src, mut cur, flex)?
+            let isr_nodes: Vec<i32> = read_i32_array(src, mut cur, flex)?
+            let offline_replicas: Vec<i32> = if version >= 5 { read_i32_array(src, mut cur, flex)? } else { [] }
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partitions.push(MetadataPartition {
+                error_code: p_err,
+                partition_index,
+                leader_id,
+                leader_epoch,
+                replica_nodes,
+                isr_nodes,
+                offline_replicas,
+                tagged_fields: ptags,
+            })
+        }
+        let topic_authorized_operations: i32 = if version >= 8 { cur.read_i32(src)? } else { AUTHORIZED_OPERATIONS_UNSET }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(MetadataTopic {
+            error_code,
+            name,
+            topic_id,
+            is_internal,
+            partitions,
+            topic_authorized_operations,
+            tagged_fields: ttags,
+        })
+    }
+    let cluster_authorized_operations: i32 = if version >= 8 && version <= 10 {
+        cur.read_i32(src)?
+    } else {
+        AUTHORIZED_OPERATIONS_UNSET
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    MetadataResponse {
+        throttle_time_ms,
+        brokers,
+        cluster_id,
+        controller_id,
+        topics,
+        cluster_authorized_operations,
+        tagged_fields,
+    }
+}

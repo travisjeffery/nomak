@@ -1,0 +1,461 @@
+namespace nomak.protocol
+
+/// Fixed 61-byte header length of a Kafka RecordBatch v2 frame (bytes `0..61`).
+pub const RECORD_BATCH_HEADER_LEN: u64 = 61
+/// Prefix size (`baseOffset: i64` + `batchLength: i32`) excluded from `batchLength`.
+pub const RECORD_BATCH_PREFIX_LEN: u64 = 12
+/// Minimum valid `batchLength` (`61 - 12 = 49` bytes for an empty header-only batch).
+pub const RECORD_BATCH_MIN_LENGTH: i32 = 49
+/// Offset of the `magic` byte inside a RecordBatch v2 frame.
+pub const RECORD_BATCH_MAGIC_OFFSET: u64 = 16
+/// Offset of the `crc` field inside a RecordBatch v2 frame.
+pub const RECORD_BATCH_CRC_OFFSET: u64 = 17
+/// Start offset of the CRC-32C covered region (`attributes` onwards).
+pub const RECORD_BATCH_ATTRIBUTES_OFFSET: u64 = 21
+/// Kafka RecordBatch v2 magic byte.
+pub const RECORD_BATCH_MAGIC: i8 = 2
+
+/// Kafka sentinel values for unset RecordBatch metadata fields.
+pub const NO_PRODUCER_ID: i64 = -1
+pub const NO_PRODUCER_EPOCH: i16 = -1
+pub const NO_SEQUENCE: i32 = -1
+pub const NO_LEADER_EPOCH: i32 = -1
+
+/// RecordBatch v2 compression codec (bits 0..=2 of `attributes`).
+@derive(Copy, Eq, Hash)
+pub enum Compression {
+    None
+    Gzip
+    Snappy
+    Lz4
+    Zstd
+}
+
+pub fn Compression.code(c: Compression) -> i16 {
+    match c {
+        .None => 0
+        .Gzip => 1
+        .Snappy => 2
+        .Lz4 => 3
+        .Zstd => 4
+    }
+}
+
+pub fn Compression.from_attributes(attributes: i16) -> Compression fails { Error } {
+    match attributes & 0x07 {
+        0 => Compression.None
+        1 => Compression.Gzip
+        2 => Compression.Snappy
+        3 => Compression.Lz4
+        4 => Compression.Zstd
+        _ => fail Error.InvalidRecordBatch { reason: "unknown compression codec in attributes" }
+    }
+}
+
+/// RecordBatch v2 timestamp type (bit 3 of `attributes`).
+@derive(Copy, Eq, Hash)
+pub enum TimestampType {
+    CreateTime
+    LogAppendTime
+}
+
+/// Key/value header attached to an individual Record v2 entry.
+@derive(Eq)
+pub struct RecordHeader {
+    pub key: str
+    pub value: Option<Vec<u8>> = .None
+}
+
+/// An individual Kafka Record v2 entry inside a `RecordBatch`.
+@derive(Eq)
+pub struct Record {
+    pub attributes: i8 = 0
+    pub timestamp_delta: i64 = 0
+    pub offset_delta: i32 = 0
+    pub key: Option<Vec<u8>> = .None
+    pub value: Option<Vec<u8>> = .None
+    pub headers: Vec<RecordHeader> = []
+}
+
+/// Parsed 61-byte header of a Kafka RecordBatch v2 frame.
+@derive(Copy, Eq)
+pub struct RecordBatchHeader {
+    pub base_offset: i64
+    pub batch_length: i32
+    pub partition_leader_epoch: i32
+    pub magic: i8
+    pub crc: u32
+    pub attributes: i16
+    pub last_offset_delta: i32
+    pub base_timestamp: i64
+    pub max_timestamp: i64
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub base_sequence: i32
+    pub records_count: i32
+}
+
+/// Total wire length of this RecordBatch v2 frame (`12 + batch_length`).
+pub fn RecordBatchHeader.total_len(h: RecordBatchHeader) -> u64 {
+    RECORD_BATCH_PREFIX_LEN + h.batch_length.to_u64()
+}
+
+/// Last logical offset covered by this batch (`base_offset + last_offset_delta`).
+pub fn RecordBatchHeader.last_offset(h: RecordBatchHeader) -> i64 {
+    h.base_offset + h.last_offset_delta.to_i64()
+}
+
+/// Next offset immediately following this batch.
+pub fn RecordBatchHeader.next_offset(h: RecordBatchHeader) -> i64 {
+    h.last_offset() + 1
+}
+
+/// Compression codec encoded in bits 0..=2 of `attributes`.
+pub fn RecordBatchHeader.compression(h: RecordBatchHeader) -> Compression fails { Error } {
+    Compression.from_attributes(h.attributes)?
+}
+
+/// Timestamp semantics encoded in bit 3 of `attributes`.
+pub fn RecordBatchHeader.timestamp_type(h: RecordBatchHeader) -> TimestampType {
+    if (h.attributes & 0x08) != 0 { TimestampType.LogAppendTime } else { TimestampType.CreateTime }
+}
+
+/// True when bit 4 (`isTransactional`) of `attributes` is set.
+pub fn RecordBatchHeader.is_transactional(h: RecordBatchHeader) -> bool {
+    (h.attributes & 0x10) != 0
+}
+
+/// True when bit 5 (`isControl`) of `attributes` is set.
+pub fn RecordBatchHeader.is_control_batch(h: RecordBatchHeader) -> bool {
+    (h.attributes & 0x20) != 0
+}
+
+/// A decoded Kafka RecordBatch v2 with its uncompressed records.
+@derive(Eq)
+pub struct RecordBatch {
+    pub base_offset: i64 = 0
+    pub partition_leader_epoch: i32 = NO_LEADER_EPOCH
+    pub attributes: i16 = 0
+    pub last_offset_delta: i32 = 0
+    pub base_timestamp: i64 = 0
+    pub max_timestamp: i64 = 0
+    pub producer_id: i64 = NO_PRODUCER_ID
+    pub producer_epoch: i16 = NO_PRODUCER_EPOCH
+    pub base_sequence: i32 = NO_SEQUENCE
+    pub records: Vec<Record> = []
+}
+
+/// Encodes one Kafka Record v2 entry (`[length: varint][body]`) into `w`.
+pub fn Record.encode_into(r: Record, mut w: Writer) fails { Error } {
+    let body: Writer = Writer.with_capacity(32)
+    body.write_i8(r.attributes)
+    body.write_varlong(r.timestamp_delta)
+    body.write_varint(r.offset_delta)
+    match r.key {
+        .None => body.write_varint(-1)
+        .Some(k) => {
+            if k.len() > 2_147_483_647 {
+                fail Error.EncodeOverflow { value: k.len(), max: 2_147_483_647, context: "record key" }
+            }
+            body.write_varint(k.len().to_i32())
+            body.write_raw_bytes(k.view_of())
+        }
+    }
+    match r.value {
+        .None => body.write_varint(-1)
+        .Some(v) => {
+            if v.len() > 2_147_483_647 {
+                fail Error.EncodeOverflow { value: v.len(), max: 2_147_483_647, context: "record value" }
+            }
+            body.write_varint(v.len().to_i32())
+            body.write_raw_bytes(v.view_of())
+        }
+    }
+    if r.headers.len() > 2_147_483_647 {
+        fail Error.EncodeOverflow { value: r.headers.len(), max: 2_147_483_647, context: "record headers" }
+    }
+    body.write_varint(r.headers.len().to_i32())
+    for i in 0..r.headers.len() {
+        let hk: str = r.headers[i].key
+        if hk.len() > 2_147_483_647 {
+            fail Error.EncodeOverflow { value: hk.len(), max: 2_147_483_647, context: "record header key" }
+        }
+        body.write_varint(hk.len().to_i32())
+        if hk.len() > 0 {
+            body.buf.push_str(hk)
+        }
+        match r.headers[i].value {
+            .None => body.write_varint(-1)
+            .Some(hv) => {
+                if hv.len() > 2_147_483_647 {
+                    fail Error.EncodeOverflow { value: hv.len(), max: 2_147_483_647, context: "record header value" }
+                }
+                body.write_varint(hv.len().to_i32())
+                body.write_raw_bytes(hv.view_of())
+            }
+        }
+    }
+    if body.len() > 2_147_483_647 {
+        fail Error.EncodeOverflow { value: body.len(), max: 2_147_483_647, context: "record" }
+    }
+    w.write_varint(body.len().to_i32())
+    w.write_raw_bytes(body.view_of())
+}
+
+/// Decodes one Kafka Record v2 entry from `src` at `cur`.
+pub fn Record.decode(src: [u8], mut cur: Cursor) -> Record fails { Error } {
+    let size: i32 = cur.read_varint(src)?
+    if size < 0 {
+        fail Error.InvalidLength { length: size.to_i64(), context: "record" }
+    }
+    let size_u64: u64 = size.to_u64()
+    if cur.remaining(src) < size_u64 {
+        fail Error.UnexpectedEof { needed: size_u64, remaining: cur.remaining(src), context: "record" }
+    }
+    let record_end: u64 = cur.pos + size_u64
+    let rec_slice: [u8] = src[cur.pos..record_end]
+    cur.pos = record_end
+
+    let rcur: Cursor = Cursor.new()
+    let attributes: i8 = rcur.read_i8(rec_slice)?
+    let timestamp_delta: i64 = rcur.read_varlong(rec_slice)?
+    let offset_delta: i32 = rcur.read_varint(rec_slice)?
+
+    let key_len: i32 = rcur.read_varint(rec_slice)?
+    let key: Option<Vec<u8>> = if key_len == -1 {
+        .None
+    } else if key_len < -1 {
+        fail Error.InvalidLength { length: key_len.to_i64(), context: "record key" }
+    } else {
+        .Some(rcur.read_raw_bytes(rec_slice, key_len.to_u64(), "record key")?)
+    }
+
+    let val_len: i32 = rcur.read_varint(rec_slice)?
+    let value: Option<Vec<u8>> = if val_len == -1 {
+        .None
+    } else if val_len < -1 {
+        fail Error.InvalidLength { length: val_len.to_i64(), context: "record value" }
+    } else {
+        .Some(rcur.read_raw_bytes(rec_slice, val_len.to_u64(), "record value")?)
+    }
+
+    let header_count: i32 = rcur.read_varint(rec_slice)?
+    if header_count < 0 {
+        fail Error.InvalidLength { length: header_count.to_i64(), context: "record headers" }
+    }
+    let hc: u64 = header_count.to_u64()
+    let headers: Vec<RecordHeader> = Vec.with_capacity<RecordHeader>(safe_array_cap(hc, 2, rcur.remaining(rec_slice)))
+    for _ in 0..hc {
+        let hk_len: i32 = rcur.read_varint(rec_slice)?
+        if hk_len < 0 {
+            fail Error.InvalidLength { length: hk_len.to_i64(), context: "record header key" }
+        }
+        let hk_raw: Vec<u8> = rcur.read_raw_bytes(rec_slice, hk_len.to_u64(), "record header key")?
+        let hk: str = try {
+            std.text.from_utf8(hk_raw)?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidUtf8 { context: "record header key" }
+        }
+        let hv_len: i32 = rcur.read_varint(rec_slice)?
+        let hv: Option<Vec<u8>> = if hv_len == -1 {
+            .None
+        } else if hv_len < -1 {
+            fail Error.InvalidLength { length: hv_len.to_i64(), context: "record header value" }
+        } else {
+            .Some(rcur.read_raw_bytes(rec_slice, hv_len.to_u64(), "record header value")?)
+        }
+        headers.push(RecordHeader { key: hk, value: hv })
+    }
+    rcur.expect_eof(rec_slice, "record")?
+
+    Record { attributes, timestamp_delta, offset_delta, key, value, headers }
+}
+
+/// Encodes an uncompressed Kafka RecordBatch v2 into `w` with computed `batchLength` and CRC-32C.
+pub fn RecordBatch.encode_into(b: RecordBatch, mut w: Writer) fails { Error } {
+    let comp: Compression = Compression.from_attributes(b.attributes)?
+    if !(comp is .None) {
+        fail Error.InvalidRecordBatch { reason: "compressed record batch encoding is not supported" }
+    }
+    if b.last_offset_delta < 0 {
+        fail Error.InvalidRecordBatch { reason: "negative last_offset_delta" }
+    }
+    if b.records.len() > 2_147_483_647 {
+        fail Error.EncodeOverflow { value: b.records.len(), max: 2_147_483_647, context: "record batch records" }
+    }
+
+    // Build CRC-covered tail (`attributes` through end of encoded records).
+    let tail: Writer = Writer.with_capacity(40 + b.records.len() * 16)
+    tail.write_i16(b.attributes)
+    tail.write_i32(b.last_offset_delta)
+    tail.write_i64(b.base_timestamp)
+    tail.write_i64(b.max_timestamp)
+    tail.write_i64(b.producer_id)
+    tail.write_i16(b.producer_epoch)
+    tail.write_i32(b.base_sequence)
+    tail.write_i32(b.records.len().to_i32())
+    for i in 0..b.records.len() {
+        b.records[i].encode_into(mut tail)?
+    }
+
+    // `batchLength` covers partitionLeaderEpoch (4) + magic (1) + crc (4) + tail.
+    let batch_len_u64: u64 = 9 + tail.len()
+    if batch_len_u64 > 2_147_483_647 {
+        fail Error.EncodeOverflow { value: batch_len_u64, max: 2_147_483_647, context: "record batch" }
+    }
+    let crc: u32 = std.hash.crc32c(tail.view_of())
+
+    w.write_i64(b.base_offset)
+    w.write_i32(batch_len_u64.to_i32())
+    w.write_i32(b.partition_leader_epoch)
+    w.write_i8(RECORD_BATCH_MAGIC)
+    w.write_u32_be(crc)
+    w.write_raw_bytes(tail.view_of())
+}
+
+/// Encodes a Kafka RecordBatch v2 into a newly allocated `Vec<u8>`.
+pub fn RecordBatch.encode(b: RecordBatch) -> Vec<u8> fails { Error } {
+    let w: Writer = Writer.with_capacity(RECORD_BATCH_HEADER_LEN + b.records.len() * 16)
+    b.encode_into(mut w)?
+    Writer.into_vec(move w)
+}
+
+/// Decodes and validates a Kafka RecordBatch v2 header starting at byte `at` in `src`.
+///
+/// Always checks magic == 2, `batch_length >= 49`, non-negative `last_offset_delta` and
+/// `records_count`, valid compression codec bits, and complete frame bounds. When `verify_crc`
+/// is true, validates the Castagnoli CRC-32C over `[at + 21 .. at + 12 + batch_length]`.
+pub fn decode_record_batch_header(src: [u8], at: u64, verify_crc: bool) -> RecordBatchHeader fails { Error } {
+    if at > src.len() || src.len() - at < RECORD_BATCH_HEADER_LEN {
+        let rem: u64 = if at >= src.len() { 0 } else { src.len() - at }
+        fail Error.UnexpectedEof { needed: RECORD_BATCH_HEADER_LEN, remaining: rem, context: "record batch header" }
+    }
+    let base_offset: i64 = std.bytes.load_u64_be(src, at).to_i64()
+    let batch_length: i32 = std.bytes.load_u32_be(src, at + 8).to_i32()
+    if batch_length < RECORD_BATCH_MIN_LENGTH {
+        fail Error.InvalidRecordBatch { reason: "batch_length smaller than 49-byte minimum" }
+    }
+    let partition_leader_epoch: i32 = std.bytes.load_u32_be(src, at + 12).to_i32()
+    let magic: i8 = src[at + RECORD_BATCH_MAGIC_OFFSET].to_i8()
+    if magic != RECORD_BATCH_MAGIC {
+        fail Error.InvalidMagic { expected: RECORD_BATCH_MAGIC, actual: magic }
+    }
+    let crc: u32 = std.bytes.load_u32_be(src, at + RECORD_BATCH_CRC_OFFSET)
+    let attributes: i16 = std.bytes.load_u16_be(src, at + 21).to_i16()
+    let last_offset_delta: i32 = std.bytes.load_u32_be(src, at + 23).to_i32()
+    let base_timestamp: i64 = std.bytes.load_u64_be(src, at + 27).to_i64()
+    let max_timestamp: i64 = std.bytes.load_u64_be(src, at + 35).to_i64()
+    let producer_id: i64 = std.bytes.load_u64_be(src, at + 43).to_i64()
+    let producer_epoch: i16 = std.bytes.load_u16_be(src, at + 51).to_i16()
+    let base_sequence: i32 = std.bytes.load_u32_be(src, at + 53).to_i32()
+    let records_count: i32 = std.bytes.load_u32_be(src, at + 57).to_i32()
+
+    let _ = Compression.from_attributes(attributes)?
+    if last_offset_delta < 0 {
+        fail Error.InvalidRecordBatch { reason: "negative last_offset_delta" }
+    }
+    if records_count < 0 {
+        fail Error.InvalidRecordBatch { reason: "negative records_count" }
+    }
+
+    let total_len: u64 = RECORD_BATCH_PREFIX_LEN + batch_length.to_u64()
+    if src.len() - at < total_len {
+        fail Error.UnexpectedEof { needed: total_len, remaining: src.len() - at, context: "record batch body" }
+    }
+    if verify_crc {
+        let crc_start: u64 = at + RECORD_BATCH_ATTRIBUTES_OFFSET
+        let crc_end: u64 = at + total_len
+        let computed: u32 = std.hash.crc32c(src[crc_start..crc_end])
+        if computed != crc {
+            fail Error.CrcMismatch { expected: crc, actual: computed }
+        }
+    }
+
+    RecordBatchHeader {
+        base_offset,
+        batch_length,
+        partition_leader_epoch,
+        magic,
+        crc,
+        attributes,
+        last_offset_delta,
+        base_timestamp,
+        max_timestamp,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        records_count,
+    }
+}
+
+/// Validates every RecordBatch v2 header and CRC-32C checksum in a contiguous `records` byte buffer
+/// without decompressing or decoding individual records.
+pub fn validate_record_batches(src: [u8]) -> Vec<RecordBatchHeader> fails { Error } {
+    let out: Vec<RecordBatchHeader> = []
+    let pos: u64 = 0
+    while pos < src.len() {
+        let hdr: RecordBatchHeader = decode_record_batch_header(src, pos, true)?
+        let total: u64 = hdr.total_len()
+        out.push(hdr)
+        pos += total
+    }
+    out
+}
+
+/// Decodes one uncompressed Kafka RecordBatch v2 from `src` at `cur`, verifying CRC-32C.
+pub fn RecordBatch.decode(src: [u8], mut cur: Cursor) -> RecordBatch fails { Error } {
+    let start: u64 = cur.pos
+    let hdr: RecordBatchHeader = decode_record_batch_header(src, start, true)?
+    let comp: Compression = hdr.compression()?
+    if !(comp is .None) {
+        fail Error.InvalidRecordBatch { reason: "compressed record batch decoding is not supported" }
+    }
+    let batch_end: u64 = start + hdr.total_len()
+    let records_slice: [u8] = src[(start + RECORD_BATCH_HEADER_LEN)..batch_end]
+    let rcur: Cursor = Cursor.new()
+    let rc: u64 = hdr.records_count.to_u64()
+    let records: Vec<Record> = Vec.with_capacity<Record>(safe_array_cap(rc, 6, records_slice.len()))
+    for _ in 0..rc {
+        records.push(Record.decode(records_slice, mut rcur)?)
+    }
+    rcur.expect_eof(records_slice, "record batch records")?
+    cur.pos = batch_end
+
+    RecordBatch {
+        base_offset: hdr.base_offset,
+        partition_leader_epoch: hdr.partition_leader_epoch,
+        attributes: hdr.attributes,
+        last_offset_delta: hdr.last_offset_delta,
+        base_timestamp: hdr.base_timestamp,
+        max_timestamp: hdr.max_timestamp,
+        producer_id: hdr.producer_id,
+        producer_epoch: hdr.producer_epoch,
+        base_sequence: hdr.base_sequence,
+        records,
+    }
+}
+
+/// Decodes all contiguous uncompressed Kafka RecordBatch v2 frames from `src`, verifying CRC-32C.
+pub fn decode_record_batches(src: [u8]) -> Vec<RecordBatch> fails { Error } {
+    let cur: Cursor = Cursor.new()
+    let out: Vec<RecordBatch> = []
+    while !cur.is_eof(src) {
+        out.push(RecordBatch.decode(src, mut cur)?)
+    }
+    out
+}
+
+/// Patches `base_offset` and `partition_leader_epoch` in place inside an encoded RecordBatch v2.
+///
+/// Both fields precede the CRC-32C covered region (`attributes` onwards), so the batch CRC remains
+/// valid without recomputation.
+pub fn patch_record_batch_base_offset(
+    mut buf: std.bytes.Bytes,
+    at: u64,
+    base_offset: i64,
+    partition_leader_epoch: i32,
+) fails { Error } {
+    let _ = decode_record_batch_header(buf.view_of(), at, false)?
+    buf.put_u64_be(at, base_offset.to_u64())
+    buf.put_u32_be(at + 12, partition_leader_epoch.to_u32())
+}

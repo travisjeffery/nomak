@@ -1,0 +1,149 @@
+namespace nomak.protocol
+
+/// Supported `ApiVersions` (key 18) version bounds.
+pub const API_VERSIONS_MIN_VERSION: i16 = 0
+pub const API_VERSIONS_MAX_VERSION: i16 = 3
+pub const API_VERSIONS_FLEXIBLE_VERSION: i16 = 3
+
+/// Kafka `ApiVersionsRequest` (API key 18, versions 0–3).
+@derive(Eq)
+pub struct ApiVersionsRequest {
+    pub client_software_name: str = ""
+    pub client_software_version: str = ""
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One advertised `(api_key, min_version, max_version)` entry in `ApiVersionsResponse`.
+@derive(Eq)
+pub struct ApiVersionRange {
+    pub api_key: i16
+    pub min_version: i16
+    pub max_version: i16
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `ApiVersionsResponse` (API key 18, versions 0–3).
+///
+/// Note: per KIP-482 and KIP-511, `ApiVersionsResponse` ALWAYS uses `ResponseHeader` v0, and when
+/// returning `ErrorCode.UnsupportedVersion` (35) the body falls back to v0 wire format.
+@derive(Eq)
+pub struct ApiVersionsResponse {
+    pub error_code: i16 = 0
+    pub api_keys: Vec<ApiVersionRange> = []
+    pub throttle_time_ms: i32 = 0
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Builds an `UNSUPPORTED_VERSION` (35) `ApiVersionsResponse` advertising `supported` APIs.
+pub fn ApiVersionsResponse.unsupported_version(move supported: Vec<ApiVersionRange>) -> ApiVersionsResponse {
+    ApiVersionsResponse {
+        error_code: ErrorCode.UnsupportedVersion.code(),
+        api_keys: supported,
+        throttle_time_ms: 0,
+        tagged_fields: [],
+    }
+}
+
+/// Effective wire version used to encode `ApiVersionsResponse` for `requested_version`.
+///
+/// Falls back to v0 whenever `error_code == UNSUPPORTED_VERSION` or `requested_version` is
+/// outside `[0, 3]` per KIP-511.
+pub fn api_versions_effective_response_version(resp: ApiVersionsResponse, requested_version: i16) -> i16 {
+    if resp.error_code == ErrorCode.UnsupportedVersion.code()
+        || requested_version < API_VERSIONS_MIN_VERSION
+        || requested_version > API_VERSIONS_MAX_VERSION
+    {
+        return 0
+    }
+    requested_version
+}
+
+/// Encodes `ApiVersionsRequest` for `version` (0–3).
+pub fn ApiVersionsRequest.encode(req: ApiVersionsRequest, version: i16, mut w: Writer) fails { Error } {
+    if version < API_VERSIONS_MIN_VERSION || version > API_VERSIONS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.ApiVersions.code(),
+            version,
+            min: API_VERSIONS_MIN_VERSION,
+            max: API_VERSIONS_MAX_VERSION,
+        }
+    }
+    if version >= API_VERSIONS_FLEXIBLE_VERSION {
+        w.write_compact_string(req.client_software_name)?
+        w.write_compact_string(req.client_software_version)?
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `ApiVersionsRequest` for `version` (0–3).
+pub fn ApiVersionsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> ApiVersionsRequest fails { Error } {
+    if version < API_VERSIONS_MIN_VERSION || version > API_VERSIONS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.ApiVersions.code(),
+            version,
+            min: API_VERSIONS_MIN_VERSION,
+            max: API_VERSIONS_MAX_VERSION,
+        }
+    }
+    if version >= API_VERSIONS_FLEXIBLE_VERSION {
+        let client_software_name: str = cur.read_compact_string(src)?
+        let client_software_version: str = cur.read_compact_string(src)?
+        let tagged_fields: Vec<TaggedField> = cur.read_tagged_fields(src)?
+        return ApiVersionsRequest {
+            client_software_name,
+            client_software_version,
+            tagged_fields,
+        }
+    }
+    ApiVersionsRequest {}
+}
+
+/// Encodes `ApiVersionsResponse` for `requested_version` (applying KIP-511 v0 fallback on
+/// `UNSUPPORTED_VERSION` or out-of-range requested versions).
+pub fn ApiVersionsResponse.encode(resp: ApiVersionsResponse, requested_version: i16, mut w: Writer) fails { Error } {
+    let version: i16 = api_versions_effective_response_version(resp, requested_version)
+    let flex: bool = version >= API_VERSIONS_FLEXIBLE_VERSION
+    w.write_i16(resp.error_code)
+    w.write_flex_array_len(resp.api_keys.len(), flex)?
+    for i in 0..resp.api_keys.len() {
+        w.write_i16(resp.api_keys[i].api_key)
+        w.write_i16(resp.api_keys[i].min_version)
+        w.write_i16(resp.api_keys[i].max_version)
+        if flex {
+            w.write_tagged_fields(resp.api_keys[i].tagged_fields)?
+        }
+    }
+    if version >= 1 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `ApiVersionsResponse` for `requested_version` (automatically decoding v0 format if the
+/// response starts with `error_code == UNSUPPORTED_VERSION` or `requested_version` is out of range).
+pub fn ApiVersionsResponse.decode(src: [u8], mut cur: Cursor, requested_version: i16) -> ApiVersionsResponse fails { Error } {
+    let error_code: i16 = cur.read_i16(src)?
+    let version: i16 = if error_code == ErrorCode.UnsupportedVersion.code()
+        || requested_version < API_VERSIONS_MIN_VERSION
+        || requested_version > API_VERSIONS_MAX_VERSION
+    {
+        0
+    } else {
+        requested_version
+    }
+    let flex: bool = version >= API_VERSIONS_FLEXIBLE_VERSION
+    let count: u64 = cur.read_flex_array_len(src, flex)?
+    let api_keys: Vec<ApiVersionRange> = Vec.with_capacity<ApiVersionRange>(safe_array_cap(count, 6, cur.remaining(src)))
+    for _ in 0..count {
+        let api_key: i16 = cur.read_i16(src)?
+        let min_version: i16 = cur.read_i16(src)?
+        let max_version: i16 = cur.read_i16(src)?
+        let item_tags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        api_keys.push(ApiVersionRange { api_key, min_version, max_version, tagged_fields: item_tags })
+    }
+    let throttle_time_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { 0 }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    ApiVersionsResponse { error_code, api_keys, throttle_time_ms, tagged_fields }
+}

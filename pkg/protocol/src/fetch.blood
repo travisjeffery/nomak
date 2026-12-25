@@ -1,0 +1,359 @@
+namespace nomak.protocol
+
+/// Supported `Fetch` (key 1) version bounds.
+pub const FETCH_MIN_VERSION: i16 = 4
+pub const FETCH_MAX_VERSION: i16 = 13
+pub const FETCH_FLEXIBLE_VERSION: i16 = 12
+
+/// Partition fetch request entry inside `FetchTopic`.
+@derive(Eq)
+pub struct FetchPartition {
+    pub partition: i32
+    pub current_leader_epoch: i32 = -1
+    pub fetch_offset: i64 = 0
+    pub last_fetched_epoch: i32 = -1
+    pub log_start_offset: i64 = -1
+    pub partition_max_bytes: i32 = 1_048_576
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Topic fetch request entry inside `FetchRequest`.
+@derive(Eq)
+pub struct FetchTopic {
+    pub topic: str = ""
+    pub topic_id: Uuid = Uuid.zero()
+    pub partitions: Vec<FetchPartition> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Topic/partition entry dropped from an incremental fetch session (v7+).
+@derive(Eq)
+pub struct ForgottenTopic {
+    pub topic: str = ""
+    pub topic_id: Uuid = Uuid.zero()
+    pub partitions: Vec<i32> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `FetchRequest` (API key 1, versions 4–13).
+@derive(Eq)
+pub struct FetchRequest {
+    pub replica_id: i32 = -1
+    pub max_wait_ms: i32 = 500
+    pub min_bytes: i32 = 1
+    pub max_bytes: i32 = 52_428_800
+    pub isolation_level: i8 = 0
+    pub session_id: i32 = 0
+    pub session_epoch: i32 = -1
+    pub topics: Vec<FetchTopic> = []
+    pub forgotten_topics_data: Vec<ForgottenTopic> = []
+    pub rack_id: str = ""
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Aborted transaction marker range in `FetchPartitionResponse`.
+@derive(Eq)
+pub struct AbortedTransaction {
+    pub producer_id: i64
+    pub first_offset: i64
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-partition data in `FetchResponse`.
+@derive(Eq)
+pub struct FetchPartitionResponse {
+    pub partition_index: i32
+    pub error_code: i16 = 0
+    pub high_watermark: i64 = -1
+    pub last_stable_offset: i64 = -1
+    pub log_start_offset: i64 = -1
+    pub aborted_transactions: Option<Vec<AbortedTransaction>> = .None
+    pub preferred_read_replica: i32 = -1
+    pub records: Option<Vec<u8>> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-topic data in `FetchResponse`.
+@derive(Eq)
+pub struct FetchTopicResponse {
+    pub topic: str = ""
+    pub topic_id: Uuid = Uuid.zero()
+    pub partitions: Vec<FetchPartitionResponse> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `FetchResponse` (API key 1, versions 4–13).
+@derive(Eq)
+pub struct FetchResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub session_id: i32 = 0
+    pub responses: Vec<FetchTopicResponse> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_fetch_version(version: i16) fails { Error } {
+    if version < FETCH_MIN_VERSION || version > FETCH_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.Fetch.code(),
+            version,
+            min: FETCH_MIN_VERSION,
+            max: FETCH_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `FetchRequest` for `version` (4–13).
+pub fn FetchRequest.encode(req: FetchRequest, version: i16, mut w: Writer) fails { Error } {
+    check_fetch_version(version)?
+    let flex: bool = version >= FETCH_FLEXIBLE_VERSION
+    w.write_i32(req.replica_id)
+    w.write_i32(req.max_wait_ms)
+    w.write_i32(req.min_bytes)
+    w.write_i32(req.max_bytes)
+    w.write_i8(req.isolation_level)
+    if version >= 7 {
+        w.write_i32(req.session_id)
+        w.write_i32(req.session_epoch)
+    }
+    w.write_flex_array_len(req.topics.len(), flex)?
+    for i in 0..req.topics.len() {
+        if version <= 12 {
+            w.write_flex_string(req.topics[i].topic, flex)?
+        } else {
+            w.write_uuid(req.topics[i].topic_id)
+        }
+        w.write_flex_array_len(req.topics[i].partitions.len(), flex)?
+        for j in 0..req.topics[i].partitions.len() {
+            w.write_i32(req.topics[i].partitions[j].partition)
+            if version >= 9 {
+                w.write_i32(req.topics[i].partitions[j].current_leader_epoch)
+            }
+            w.write_i64(req.topics[i].partitions[j].fetch_offset)
+            if version >= 12 {
+                w.write_i32(req.topics[i].partitions[j].last_fetched_epoch)
+            }
+            if version >= 5 {
+                w.write_i64(req.topics[i].partitions[j].log_start_offset)
+            }
+            w.write_i32(req.topics[i].partitions[j].partition_max_bytes)
+            if flex {
+                w.write_tagged_fields(req.topics[i].partitions[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(req.topics[i].tagged_fields)?
+        }
+    }
+    if version >= 7 {
+        w.write_flex_array_len(req.forgotten_topics_data.len(), flex)?
+        for i in 0..req.forgotten_topics_data.len() {
+            if version <= 12 {
+                w.write_flex_string(req.forgotten_topics_data[i].topic, flex)?
+            } else {
+                w.write_uuid(req.forgotten_topics_data[i].topic_id)
+            }
+            w.write_flex_array_len(req.forgotten_topics_data[i].partitions.len(), flex)?
+            for j in 0..req.forgotten_topics_data[i].partitions.len() {
+                w.write_i32(req.forgotten_topics_data[i].partitions[j])
+            }
+            if flex {
+                w.write_tagged_fields(req.forgotten_topics_data[i].tagged_fields)?
+            }
+        }
+    }
+    if version >= 11 {
+        w.write_flex_string(req.rack_id, flex)?
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `FetchRequest` for `version` (4–13).
+pub fn FetchRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> FetchRequest fails { Error } {
+    check_fetch_version(version)?
+    let flex: bool = version >= FETCH_FLEXIBLE_VERSION
+    let replica_id: i32 = cur.read_i32(src)?
+    let max_wait_ms: i32 = cur.read_i32(src)?
+    let min_bytes: i32 = cur.read_i32(src)?
+    let max_bytes: i32 = cur.read_i32(src)?
+    let isolation_level: i8 = cur.read_i8(src)?
+    let session_id: i32 = if version >= 7 { cur.read_i32(src)? } else { 0 }
+    let session_epoch: i32 = if version >= 7 { cur.read_i32(src)? } else { -1 }
+
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<FetchTopic> = Vec.with_capacity<FetchTopic>(safe_array_cap(topic_count, 4, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let topic: str = if version <= 12 { cur.read_flex_string(src, flex)? } else { "" }
+        let topic_id: Uuid = if version >= 13 { cur.read_uuid(src)? } else { Uuid.zero() }
+        let part_count: u64 = cur.read_flex_array_len(src, flex)?
+        let partitions: Vec<FetchPartition> = Vec.with_capacity<FetchPartition>(safe_array_cap(part_count, 16, cur.remaining(src)))
+        for _ in 0..part_count {
+            let partition: i32 = cur.read_i32(src)?
+            let current_leader_epoch: i32 = if version >= 9 { cur.read_i32(src)? } else { -1 }
+            let fetch_offset: i64 = cur.read_i64(src)?
+            let last_fetched_epoch: i32 = if version >= 12 { cur.read_i32(src)? } else { -1 }
+            let log_start_offset: i64 = if version >= 5 { cur.read_i64(src)? } else { -1 }
+            let partition_max_bytes: i32 = cur.read_i32(src)?
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partitions.push(FetchPartition {
+                partition,
+                current_leader_epoch,
+                fetch_offset,
+                last_fetched_epoch,
+                log_start_offset,
+                partition_max_bytes,
+                tagged_fields: ptags,
+            })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(FetchTopic { topic, topic_id, partitions, tagged_fields: ttags })
+    }
+
+    let forgotten_topics_data: Vec<ForgottenTopic> = if version >= 7 {
+        let fcount: u64 = cur.read_flex_array_len(src, flex)?
+        let list: Vec<ForgottenTopic> = Vec.with_capacity<ForgottenTopic>(safe_array_cap(fcount, 4, cur.remaining(src)))
+        for _ in 0..fcount {
+            let ftopic: str = if version <= 12 { cur.read_flex_string(src, flex)? } else { "" }
+            let ftopic_id: Uuid = if version >= 13 { cur.read_uuid(src)? } else { Uuid.zero() }
+            let fparts_count: u64 = cur.read_flex_array_len(src, flex)?
+            let fparts: Vec<i32> = Vec.with_capacity<i32>(safe_array_cap(fparts_count, 4, cur.remaining(src)))
+            for _ in 0..fparts_count {
+                fparts.push(cur.read_i32(src)?)
+            }
+            let ftags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            list.push(ForgottenTopic { topic: ftopic, topic_id: ftopic_id, partitions: fparts, tagged_fields: ftags })
+        }
+        list
+    } else {
+        []
+    }
+
+    let rack_id: str = if version >= 11 { cur.read_flex_string(src, flex)? } else { "" }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    FetchRequest {
+        replica_id,
+        max_wait_ms,
+        min_bytes,
+        max_bytes,
+        isolation_level,
+        session_id,
+        session_epoch,
+        topics,
+        forgotten_topics_data,
+        rack_id,
+        tagged_fields,
+    }
+}
+
+/// Encodes `FetchResponse` for `version` (4–13).
+pub fn FetchResponse.encode(resp: FetchResponse, version: i16, mut w: Writer) fails { Error } {
+    check_fetch_version(version)?
+    let flex: bool = version >= FETCH_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    if version >= 7 {
+        w.write_i16(resp.error_code)
+        w.write_i32(resp.session_id)
+    }
+    w.write_flex_array_len(resp.responses.len(), flex)?
+    for i in 0..resp.responses.len() {
+        if version <= 12 {
+            w.write_flex_string(resp.responses[i].topic, flex)?
+        } else {
+            w.write_uuid(resp.responses[i].topic_id)
+        }
+        w.write_flex_array_len(resp.responses[i].partitions.len(), flex)?
+        for j in 0..resp.responses[i].partitions.len() {
+            w.write_i32(resp.responses[i].partitions[j].partition_index)
+            w.write_i16(resp.responses[i].partitions[j].error_code)
+            w.write_i64(resp.responses[i].partitions[j].high_watermark)
+            w.write_i64(resp.responses[i].partitions[j].last_stable_offset)
+            if version >= 5 {
+                w.write_i64(resp.responses[i].partitions[j].log_start_offset)
+            }
+            match resp.responses[i].partitions[j].aborted_transactions {
+                .None => w.write_flex_nullable_array_len(.None, flex)?
+                .Some(aborted) => {
+                    w.write_flex_nullable_array_len(.Some(aborted.len()), flex)?
+                    for k in 0..aborted.len() {
+                        w.write_i64(aborted[k].producer_id)
+                        w.write_i64(aborted[k].first_offset)
+                        if flex {
+                            w.write_tagged_fields(aborted[k].tagged_fields)?
+                        }
+                    }
+                }
+            }
+            if version >= 11 {
+                w.write_i32(resp.responses[i].partitions[j].preferred_read_replica)
+            }
+            w.write_flex_nullable_bytes(resp.responses[i].partitions[j].records, flex)?
+            if flex {
+                w.write_tagged_fields(resp.responses[i].partitions[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(resp.responses[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `FetchResponse` for `version` (4–13).
+pub fn FetchResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> FetchResponse fails { Error } {
+    check_fetch_version(version)?
+    let flex: bool = version >= FETCH_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let error_code: i16 = if version >= 7 { cur.read_i16(src)? } else { 0 }
+    let session_id: i32 = if version >= 7 { cur.read_i32(src)? } else { 0 }
+
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let responses: Vec<FetchTopicResponse> = Vec.with_capacity<FetchTopicResponse>(safe_array_cap(topic_count, 4, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let topic: str = if version <= 12 { cur.read_flex_string(src, flex)? } else { "" }
+        let topic_id: Uuid = if version >= 13 { cur.read_uuid(src)? } else { Uuid.zero() }
+        let part_count: u64 = cur.read_flex_array_len(src, flex)?
+        let partitions: Vec<FetchPartitionResponse> = Vec.with_capacity<FetchPartitionResponse>(safe_array_cap(part_count, 24, cur.remaining(src)))
+        for _ in 0..part_count {
+            let partition_index: i32 = cur.read_i32(src)?
+            let p_err: i16 = cur.read_i16(src)?
+            let high_watermark: i64 = cur.read_i64(src)?
+            let last_stable_offset: i64 = cur.read_i64(src)?
+            let log_start_offset: i64 = if version >= 5 { cur.read_i64(src)? } else { -1 }
+            let aborted_transactions: Option<Vec<AbortedTransaction>> = match cur.read_flex_nullable_array_len(src, flex)? {
+                .None => .None
+                .Some(ac) => {
+                    let list: Vec<AbortedTransaction> = Vec.with_capacity<AbortedTransaction>(safe_array_cap(ac, 16, cur.remaining(src)))
+                    for _ in 0..ac {
+                        let producer_id: i64 = cur.read_i64(src)?
+                        let first_offset: i64 = cur.read_i64(src)?
+                        let atags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+                        list.push(AbortedTransaction { producer_id, first_offset, tagged_fields: atags })
+                    }
+                    .Some(list)
+                }
+            }
+            let preferred_read_replica: i32 = if version >= 11 { cur.read_i32(src)? } else { -1 }
+            let records: Option<Vec<u8>> = cur.read_flex_nullable_bytes(src, flex)?
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partitions.push(FetchPartitionResponse {
+                partition_index,
+                error_code: p_err,
+                high_watermark,
+                last_stable_offset,
+                log_start_offset,
+                aborted_transactions,
+                preferred_read_replica,
+                records,
+                tagged_fields: ptags,
+            })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        responses.push(FetchTopicResponse { topic, topic_id, partitions, tagged_fields: ttags })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    FetchResponse { throttle_time_ms, error_code, session_id, responses, tagged_fields }
+}

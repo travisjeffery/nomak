@@ -1,0 +1,465 @@
+namespace nomak.protocol
+
+/// Standard Kafka protocol API keys.
+@derive(Copy, Eq, Hash)
+pub enum ApiKey {
+    Produce
+    Fetch
+    ListOffsets
+    Metadata
+    OffsetCommit
+    OffsetFetch
+    FindCoordinator
+    JoinGroup
+    Heartbeat
+    LeaveGroup
+    SyncGroup
+    DescribeGroups
+    ListGroups
+    SaslHandshake
+    ApiVersions
+    CreateTopics
+    DeleteTopics
+    InitProducerId
+    SaslAuthenticate
+    Unknown { code: i16 }
+}
+
+/// Converts a raw big-endian wire API key (`i16`) into an `ApiKey`.
+pub fn ApiKey.from_i16(code: i16) -> ApiKey {
+    match code {
+        0 => ApiKey.Produce
+        1 => ApiKey.Fetch
+        2 => ApiKey.ListOffsets
+        3 => ApiKey.Metadata
+        8 => ApiKey.OffsetCommit
+        9 => ApiKey.OffsetFetch
+        10 => ApiKey.FindCoordinator
+        11 => ApiKey.JoinGroup
+        12 => ApiKey.Heartbeat
+        13 => ApiKey.LeaveGroup
+        14 => ApiKey.SyncGroup
+        15 => ApiKey.DescribeGroups
+        16 => ApiKey.ListGroups
+        17 => ApiKey.SaslHandshake
+        18 => ApiKey.ApiVersions
+        19 => ApiKey.CreateTopics
+        20 => ApiKey.DeleteTopics
+        22 => ApiKey.InitProducerId
+        36 => ApiKey.SaslAuthenticate
+        _ => ApiKey.Unknown { code }
+    }
+}
+
+/// Converts an `ApiKey` back to its wire `i16` code.
+pub fn ApiKey.code(k: ApiKey) -> i16 {
+    match k {
+        .Produce => 0
+        .Fetch => 1
+        .ListOffsets => 2
+        .Metadata => 3
+        .OffsetCommit => 8
+        .OffsetFetch => 9
+        .FindCoordinator => 10
+        .JoinGroup => 11
+        .Heartbeat => 12
+        .LeaveGroup => 13
+        .SyncGroup => 14
+        .DescribeGroups => 15
+        .ListGroups => 16
+        .SaslHandshake => 17
+        .ApiVersions => 18
+        .CreateTopics => 19
+        .DeleteTopics => 20
+        .InitProducerId => 22
+        .SaslAuthenticate => 36
+        .Unknown { code } => code
+    }
+}
+
+/// Returns true if `(api_key, api_version)` uses Kafka flexible versions (KIP-482: compact
+/// strings/arrays/bytes and `TAG_BUFFER`).
+pub fn is_flexible(api_key: ApiKey, api_version: i16) -> bool {
+    match api_key {
+        .Produce => api_version >= 9
+        .Fetch => api_version >= 12
+        .ListOffsets => api_version >= 6
+        .Metadata => api_version >= 9
+        .ApiVersions => api_version >= 3
+        .CreateTopics => api_version >= 5
+        _ => false
+    }
+}
+
+/// Returns the Kafka `RequestHeader` version (1 or 2) used for `(api_key, api_version)`.
+pub fn request_header_version(api_key: ApiKey, api_version: i16) -> i16 {
+    if is_flexible(api_key, api_version) { 2 } else { 1 }
+}
+
+/// Returns the Kafka `ResponseHeader` version (0 or 1) used for `(api_key, api_version)`.
+///
+/// Per KIP-482 and Apache Kafka's schema, `ApiVersionsResponse` ALWAYS uses response header v0
+/// even for flexible versions (v3+) so clients can always decode an `UNSUPPORTED_VERSION` fallback.
+pub fn response_header_version(api_key: ApiKey, api_version: i16) -> i16 {
+    match api_key {
+        .ApiVersions => 0
+        _ => if is_flexible(api_key, api_version) { 1 } else { 0 }
+    }
+}
+
+/// Inclusive `(min_version, max_version)` supported by `nomak.protocol` for each core API.
+pub fn supported_version_range(api_key: ApiKey) -> Option<(i16, i16)> {
+    match api_key {
+        .Produce => .Some((0, 9))
+        .Fetch => .Some((4, 13))
+        .ListOffsets => .Some((1, 7))
+        .Metadata => .Some((0, 12))
+        .ApiVersions => .Some((0, 3))
+        .CreateTopics => .Some((2, 7))
+        _ => .None
+    }
+}
+
+/// Standard Kafka protocol response error codes (`i16`).
+@derive(Copy, Eq, Hash)
+pub enum ErrorCode {
+    UnknownServerError
+    None
+    OffsetOutOfRange
+    CorruptMessage
+    UnknownTopicOrPartition
+    InvalidFetchSize
+    LeaderNotAvailable
+    NotLeaderOrFollower
+    RequestTimedOut
+    BrokerNotAvailable
+    ReplicaNotAvailable
+    MessageTooLarge
+    StaleControllerEpoch
+    OffsetMetadataTooLarge
+    NetworkException
+    CoordinatorLoadInProgress
+    CoordinatorNotAvailable
+    NotCoordinator
+    InvalidTopicException
+    RecordListTooLarge
+    NotEnoughReplicas
+    NotEnoughReplicasAfterAppend
+    InvalidRequiredAcks
+    IllegalGeneration
+    InconsistentGroupProtocol
+    InvalidGroupId
+    UnknownMemberId
+    InvalidSessionTimeout
+    RebalanceInProgress
+    InvalidCommitOffsetSize
+    TopicAuthorizationFailed
+    GroupAuthorizationFailed
+    ClusterAuthorizationFailed
+    InvalidTimestamp
+    UnsupportedSaslMechanism
+    IllegalSaslState
+    UnsupportedVersion
+    TopicAlreadyExists
+    InvalidPartitions
+    InvalidReplicationFactor
+    InvalidReplicaAssignment
+    InvalidConfig
+    NotController
+    InvalidRequest
+    UnsupportedForMessageFormat
+    PolicyViolation
+    OutOfOrderSequenceNumber
+    DuplicateSequenceNumber
+    InvalidProducerEpoch
+    InvalidTxnState
+    KafkaStorageError
+    SaslAuthenticationFailed
+    UnknownProducerId
+    FetchSessionIdNotFound
+    InvalidFetchSessionEpoch
+    FencedLeaderEpoch
+    UnknownLeaderEpoch
+    UnsupportedCompressionType
+    OffsetNotAvailable
+    InvalidRecord
+    ThrottlingQuotaExceeded
+    UnknownTopicId
+    Unknown { code: i16 }
+}
+
+/// Converts a wire `i16` error code into an `ErrorCode`.
+pub fn ErrorCode.from_i16(code: i16) -> ErrorCode {
+    match code {
+        -1 => ErrorCode.UnknownServerError
+        0 => ErrorCode.None
+        1 => ErrorCode.OffsetOutOfRange
+        2 => ErrorCode.CorruptMessage
+        3 => ErrorCode.UnknownTopicOrPartition
+        4 => ErrorCode.InvalidFetchSize
+        5 => ErrorCode.LeaderNotAvailable
+        6 => ErrorCode.NotLeaderOrFollower
+        7 => ErrorCode.RequestTimedOut
+        8 => ErrorCode.BrokerNotAvailable
+        9 => ErrorCode.ReplicaNotAvailable
+        10 => ErrorCode.MessageTooLarge
+        11 => ErrorCode.StaleControllerEpoch
+        12 => ErrorCode.OffsetMetadataTooLarge
+        13 => ErrorCode.NetworkException
+        14 => ErrorCode.CoordinatorLoadInProgress
+        15 => ErrorCode.CoordinatorNotAvailable
+        16 => ErrorCode.NotCoordinator
+        17 => ErrorCode.InvalidTopicException
+        18 => ErrorCode.RecordListTooLarge
+        19 => ErrorCode.NotEnoughReplicas
+        20 => ErrorCode.NotEnoughReplicasAfterAppend
+        21 => ErrorCode.InvalidRequiredAcks
+        22 => ErrorCode.IllegalGeneration
+        23 => ErrorCode.InconsistentGroupProtocol
+        24 => ErrorCode.InvalidGroupId
+        25 => ErrorCode.UnknownMemberId
+        26 => ErrorCode.InvalidSessionTimeout
+        27 => ErrorCode.RebalanceInProgress
+        28 => ErrorCode.InvalidCommitOffsetSize
+        29 => ErrorCode.TopicAuthorizationFailed
+        30 => ErrorCode.GroupAuthorizationFailed
+        31 => ErrorCode.ClusterAuthorizationFailed
+        32 => ErrorCode.InvalidTimestamp
+        33 => ErrorCode.UnsupportedSaslMechanism
+        34 => ErrorCode.IllegalSaslState
+        35 => ErrorCode.UnsupportedVersion
+        36 => ErrorCode.TopicAlreadyExists
+        37 => ErrorCode.InvalidPartitions
+        38 => ErrorCode.InvalidReplicationFactor
+        39 => ErrorCode.InvalidReplicaAssignment
+        40 => ErrorCode.InvalidConfig
+        41 => ErrorCode.NotController
+        42 => ErrorCode.InvalidRequest
+        43 => ErrorCode.UnsupportedForMessageFormat
+        44 => ErrorCode.PolicyViolation
+        45 => ErrorCode.OutOfOrderSequenceNumber
+        46 => ErrorCode.DuplicateSequenceNumber
+        47 => ErrorCode.InvalidProducerEpoch
+        48 => ErrorCode.InvalidTxnState
+        56 => ErrorCode.KafkaStorageError
+        58 => ErrorCode.SaslAuthenticationFailed
+        59 => ErrorCode.UnknownProducerId
+        70 => ErrorCode.FetchSessionIdNotFound
+        71 => ErrorCode.InvalidFetchSessionEpoch
+        74 => ErrorCode.FencedLeaderEpoch
+        75 => ErrorCode.UnknownLeaderEpoch
+        76 => ErrorCode.UnsupportedCompressionType
+        78 => ErrorCode.OffsetNotAvailable
+        87 => ErrorCode.InvalidRecord
+        89 => ErrorCode.ThrottlingQuotaExceeded
+        100 => ErrorCode.UnknownTopicId
+        _ => ErrorCode.Unknown { code }
+    }
+}
+
+/// Converts an `ErrorCode` to its wire `i16` value.
+pub fn ErrorCode.code(e: ErrorCode) -> i16 {
+    match e {
+        .UnknownServerError => -1
+        .None => 0
+        .OffsetOutOfRange => 1
+        .CorruptMessage => 2
+        .UnknownTopicOrPartition => 3
+        .InvalidFetchSize => 4
+        .LeaderNotAvailable => 5
+        .NotLeaderOrFollower => 6
+        .RequestTimedOut => 7
+        .BrokerNotAvailable => 8
+        .ReplicaNotAvailable => 9
+        .MessageTooLarge => 10
+        .StaleControllerEpoch => 11
+        .OffsetMetadataTooLarge => 12
+        .NetworkException => 13
+        .CoordinatorLoadInProgress => 14
+        .CoordinatorNotAvailable => 15
+        .NotCoordinator => 16
+        .InvalidTopicException => 17
+        .RecordListTooLarge => 18
+        .NotEnoughReplicas => 19
+        .NotEnoughReplicasAfterAppend => 20
+        .InvalidRequiredAcks => 21
+        .IllegalGeneration => 22
+        .InconsistentGroupProtocol => 23
+        .InvalidGroupId => 24
+        .UnknownMemberId => 25
+        .InvalidSessionTimeout => 26
+        .RebalanceInProgress => 27
+        .InvalidCommitOffsetSize => 28
+        .TopicAuthorizationFailed => 29
+        .GroupAuthorizationFailed => 30
+        .ClusterAuthorizationFailed => 31
+        .InvalidTimestamp => 32
+        .UnsupportedSaslMechanism => 33
+        .IllegalSaslState => 34
+        .UnsupportedVersion => 35
+        .TopicAlreadyExists => 36
+        .InvalidPartitions => 37
+        .InvalidReplicationFactor => 38
+        .InvalidReplicaAssignment => 39
+        .InvalidConfig => 40
+        .NotController => 41
+        .InvalidRequest => 42
+        .UnsupportedForMessageFormat => 43
+        .PolicyViolation => 44
+        .OutOfOrderSequenceNumber => 45
+        .DuplicateSequenceNumber => 46
+        .InvalidProducerEpoch => 47
+        .InvalidTxnState => 48
+        .KafkaStorageError => 56
+        .SaslAuthenticationFailed => 58
+        .UnknownProducerId => 59
+        .FetchSessionIdNotFound => 70
+        .InvalidFetchSessionEpoch => 71
+        .FencedLeaderEpoch => 74
+        .UnknownLeaderEpoch => 75
+        .UnsupportedCompressionType => 76
+        .OffsetNotAvailable => 78
+        .InvalidRecord => 87
+        .ThrottlingQuotaExceeded => 89
+        .UnknownTopicId => 100
+        .Unknown { code } => code
+    }
+}
+
+/// Returns true when the error code is `ErrorCode.None` (`0`).
+pub fn ErrorCode.is_ok(e: ErrorCode) -> bool {
+    e is .None
+}
+
+/// Returns true when the Kafka protocol marks this error code as retriable.
+pub fn ErrorCode.is_retriable(e: ErrorCode) -> bool {
+    match e {
+        .CorruptMessage
+        | .UnknownTopicOrPartition
+        | .LeaderNotAvailable
+        | .NotLeaderOrFollower
+        | .RequestTimedOut
+        | .ReplicaNotAvailable
+        | .NetworkException
+        | .CoordinatorLoadInProgress
+        | .CoordinatorNotAvailable
+        | .NotCoordinator
+        | .NotEnoughReplicas
+        | .NotEnoughReplicasAfterAppend
+        | .NotController
+        | .KafkaStorageError
+        | .FetchSessionIdNotFound
+        | .InvalidFetchSessionEpoch
+        | .FencedLeaderEpoch
+        | .UnknownLeaderEpoch
+        | .OffsetNotAvailable
+        | .ThrottlingQuotaExceeded
+        | .UnknownTopicId => true
+        _ => false
+    }
+}
+
+/// Kafka RequestHeader (supports v0, v1, and v2 flexible).
+///
+/// Wire layout:
+/// - v0: `request_api_key: i16`, `request_api_version: i16`, `correlation_id: i32`
+/// - v1: v0 + `client_id: NULLABLE_STRING` (i16 length prefix)
+/// - v2: v1 + `TAG_BUFFER` (note: `client_id` stays non-compact i16-prefixed per KIP-482)
+@derive(Eq)
+pub struct RequestHeader {
+    pub request_api_key: i16
+    pub request_api_version: i16
+    pub correlation_id: i32
+    pub client_id: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Peeks `(request_api_key, request_api_version)` from the first 4 bytes of a request payload.
+pub fn peek_request_api_and_version(payload: [u8]) -> (i16, i16) fails { Error } {
+    if payload.len() < 4 {
+        fail Error.UnexpectedEof { needed: 4, remaining: payload.len(), context: "request header prefix" }
+    }
+    let api_key: i16 = std.bytes.load_u16_be(payload, 0).to_i16()
+    let api_version: i16 = std.bytes.load_u16_be(payload, 2).to_i16()
+    (api_key, api_version)
+}
+
+/// Encodes `RequestHeader` using `header_version` (0, 1, or 2).
+pub fn RequestHeader.encode(h: RequestHeader, header_version: i16, mut w: Writer) fails { Error } {
+    if header_version < 0 || header_version > 2 {
+        fail Error.InvalidHeaderVersion { version: header_version }
+    }
+    w.write_i16(h.request_api_key)
+    w.write_i16(h.request_api_version)
+    w.write_i32(h.correlation_id)
+    if header_version >= 1 {
+        // Per KIP-482, RequestHeader.client_id is ALWAYS standard NULLABLE_STRING even in v2.
+        w.write_nullable_string(h.client_id)?
+    }
+    if header_version >= 2 {
+        w.write_tagged_fields(h.tagged_fields)?
+    }
+}
+
+/// Decodes `RequestHeader` at `cur` using `header_version` (0, 1, or 2).
+pub fn RequestHeader.decode(src: [u8], mut cur: Cursor, header_version: i16) -> RequestHeader fails { Error } {
+    if header_version < 0 || header_version > 2 {
+        fail Error.InvalidHeaderVersion { version: header_version }
+    }
+    let request_api_key: i16 = cur.read_i16(src)?
+    let request_api_version: i16 = cur.read_i16(src)?
+    let correlation_id: i32 = cur.read_i32(src)?
+    let client_id: Option<str> = if header_version >= 1 {
+        cur.read_nullable_string(src)?
+    } else {
+        .None
+    }
+    let tagged_fields: Vec<TaggedField> = if header_version >= 2 {
+        cur.read_tagged_fields(src)?
+    } else {
+        []
+    }
+    RequestHeader {
+        request_api_key,
+        request_api_version,
+        correlation_id,
+        client_id,
+        tagged_fields,
+    }
+}
+
+/// Kafka ResponseHeader (supports v0 and v1 flexible).
+///
+/// Wire layout:
+/// - v0: `correlation_id: i32`
+/// - v1: `correlation_id: i32`, `TAG_BUFFER`
+@derive(Eq)
+pub struct ResponseHeader {
+    pub correlation_id: i32
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Encodes `ResponseHeader` using `header_version` (0 or 1).
+pub fn ResponseHeader.encode(h: ResponseHeader, header_version: i16, mut w: Writer) fails { Error } {
+    if header_version < 0 || header_version > 1 {
+        fail Error.InvalidHeaderVersion { version: header_version }
+    }
+    w.write_i32(h.correlation_id)
+    if header_version >= 1 {
+        w.write_tagged_fields(h.tagged_fields)?
+    }
+}
+
+/// Decodes `ResponseHeader` at `cur` using `header_version` (0 or 1).
+pub fn ResponseHeader.decode(src: [u8], mut cur: Cursor, header_version: i16) -> ResponseHeader fails { Error } {
+    if header_version < 0 || header_version > 1 {
+        fail Error.InvalidHeaderVersion { version: header_version }
+    }
+    let correlation_id: i32 = cur.read_i32(src)?
+    let tagged_fields: Vec<TaggedField> = if header_version >= 1 {
+        cur.read_tagged_fields(src)?
+    } else {
+        []
+    }
+    ResponseHeader { correlation_id, tagged_fields }
+}

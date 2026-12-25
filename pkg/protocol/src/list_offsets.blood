@@ -1,0 +1,203 @@
+namespace nomak.protocol
+
+/// Supported `ListOffsets` (key 2) version bounds.
+pub const LIST_OFFSETS_MIN_VERSION: i16 = 1
+pub const LIST_OFFSETS_MAX_VERSION: i16 = 7
+pub const LIST_OFFSETS_FLEXIBLE_VERSION: i16 = 6
+
+/// Standard Kafka `ListOffsets` sentinel timestamps.
+pub const LIST_OFFSETS_EARLIEST_TIMESTAMP: i64 = -2
+pub const LIST_OFFSETS_LATEST_TIMESTAMP: i64 = -1
+pub const LIST_OFFSETS_MAX_TIMESTAMP: i64 = -3
+
+/// Partition query inside `ListOffsetsTopic`.
+@derive(Eq)
+pub struct ListOffsetsPartition {
+    pub partition_index: i32
+    pub current_leader_epoch: i32 = -1
+    pub timestamp: i64 = LIST_OFFSETS_LATEST_TIMESTAMP
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Topic query inside `ListOffsetsRequest`.
+@derive(Eq)
+pub struct ListOffsetsTopic {
+    pub name: str
+    pub partitions: Vec<ListOffsetsPartition> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `ListOffsetsRequest` (API key 2, versions 1–7).
+@derive(Eq)
+pub struct ListOffsetsRequest {
+    pub replica_id: i32 = -1
+    pub isolation_level: i8 = 0
+    pub topics: Vec<ListOffsetsTopic> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Partition offset outcome inside `ListOffsetsTopicResponse`.
+@derive(Eq)
+pub struct ListOffsetsPartitionResponse {
+    pub partition_index: i32
+    pub error_code: i16 = 0
+    pub timestamp: i64 = -1
+    pub offset: i64 = -1
+    pub leader_epoch: i32 = -1
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Topic offset outcome inside `ListOffsetsResponse`.
+@derive(Eq)
+pub struct ListOffsetsTopicResponse {
+    pub name: str
+    pub partitions: Vec<ListOffsetsPartitionResponse> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `ListOffsetsResponse` (API key 2, versions 1–7).
+@derive(Eq)
+pub struct ListOffsetsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<ListOffsetsTopicResponse> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_list_offsets_version(version: i16) fails { Error } {
+    if version < LIST_OFFSETS_MIN_VERSION || version > LIST_OFFSETS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.ListOffsets.code(),
+            version,
+            min: LIST_OFFSETS_MIN_VERSION,
+            max: LIST_OFFSETS_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `ListOffsetsRequest` for `version` (1–7).
+pub fn ListOffsetsRequest.encode(req: ListOffsetsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_list_offsets_version(version)?
+    let flex: bool = version >= LIST_OFFSETS_FLEXIBLE_VERSION
+    w.write_i32(req.replica_id)
+    if version >= 2 {
+        w.write_i8(req.isolation_level)
+    }
+    w.write_flex_array_len(req.topics.len(), flex)?
+    for i in 0..req.topics.len() {
+        w.write_flex_string(req.topics[i].name, flex)?
+        w.write_flex_array_len(req.topics[i].partitions.len(), flex)?
+        for j in 0..req.topics[i].partitions.len() {
+            w.write_i32(req.topics[i].partitions[j].partition_index)
+            if version >= 4 {
+                w.write_i32(req.topics[i].partitions[j].current_leader_epoch)
+            }
+            w.write_i64(req.topics[i].partitions[j].timestamp)
+            if flex {
+                w.write_tagged_fields(req.topics[i].partitions[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(req.topics[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `ListOffsetsRequest` for `version` (1–7).
+pub fn ListOffsetsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> ListOffsetsRequest fails { Error } {
+    check_list_offsets_version(version)?
+    let flex: bool = version >= LIST_OFFSETS_FLEXIBLE_VERSION
+    let replica_id: i32 = cur.read_i32(src)?
+    let isolation_level: i8 = if version >= 2 { cur.read_i8(src)? } else { 0 }
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<ListOffsetsTopic> = Vec.with_capacity<ListOffsetsTopic>(safe_array_cap(topic_count, 4, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let name: str = cur.read_flex_string(src, flex)?
+        let part_count: u64 = cur.read_flex_array_len(src, flex)?
+        let partitions: Vec<ListOffsetsPartition> = Vec.with_capacity<ListOffsetsPartition>(safe_array_cap(part_count, 12, cur.remaining(src)))
+        for _ in 0..part_count {
+            let partition_index: i32 = cur.read_i32(src)?
+            let current_leader_epoch: i32 = if version >= 4 { cur.read_i32(src)? } else { -1 }
+            let timestamp: i64 = cur.read_i64(src)?
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partitions.push(ListOffsetsPartition {
+                partition_index,
+                current_leader_epoch,
+                timestamp,
+                tagged_fields: ptags,
+            })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(ListOffsetsTopic { name, partitions, tagged_fields: ttags })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    ListOffsetsRequest { replica_id, isolation_level, topics, tagged_fields }
+}
+
+/// Encodes `ListOffsetsResponse` for `version` (1–7).
+pub fn ListOffsetsResponse.encode(resp: ListOffsetsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_list_offsets_version(version)?
+    let flex: bool = version >= LIST_OFFSETS_FLEXIBLE_VERSION
+    if version >= 2 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_flex_array_len(resp.topics.len(), flex)?
+    for i in 0..resp.topics.len() {
+        w.write_flex_string(resp.topics[i].name, flex)?
+        w.write_flex_array_len(resp.topics[i].partitions.len(), flex)?
+        for j in 0..resp.topics[i].partitions.len() {
+            w.write_i32(resp.topics[i].partitions[j].partition_index)
+            w.write_i16(resp.topics[i].partitions[j].error_code)
+            w.write_i64(resp.topics[i].partitions[j].timestamp)
+            w.write_i64(resp.topics[i].partitions[j].offset)
+            if version >= 4 {
+                w.write_i32(resp.topics[i].partitions[j].leader_epoch)
+            }
+            if flex {
+                w.write_tagged_fields(resp.topics[i].partitions[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(resp.topics[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `ListOffsetsResponse` for `version` (1–7).
+pub fn ListOffsetsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> ListOffsetsResponse fails { Error } {
+    check_list_offsets_version(version)?
+    let flex: bool = version >= LIST_OFFSETS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 2 { cur.read_i32(src)? } else { 0 }
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<ListOffsetsTopicResponse> = Vec.with_capacity<ListOffsetsTopicResponse>(safe_array_cap(topic_count, 4, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let name: str = cur.read_flex_string(src, flex)?
+        let part_count: u64 = cur.read_flex_array_len(src, flex)?
+        let partitions: Vec<ListOffsetsPartitionResponse> = Vec.with_capacity<ListOffsetsPartitionResponse>(safe_array_cap(part_count, 22, cur.remaining(src)))
+        for _ in 0..part_count {
+            let partition_index: i32 = cur.read_i32(src)?
+            let error_code: i16 = cur.read_i16(src)?
+            let timestamp: i64 = cur.read_i64(src)?
+            let offset: i64 = cur.read_i64(src)?
+            let leader_epoch: i32 = if version >= 4 { cur.read_i32(src)? } else { -1 }
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partitions.push(ListOffsetsPartitionResponse {
+                partition_index,
+                error_code,
+                timestamp,
+                offset,
+                leader_epoch,
+                tagged_fields: ptags,
+            })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(ListOffsetsTopicResponse { name, partitions, tagged_fields: ttags })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    ListOffsetsResponse { throttle_time_ms, topics, tagged_fields }
+}

@@ -1,0 +1,241 @@
+namespace nomak.protocol
+
+/// Decoded typed Kafka request body across all core APIs supported by `nomak.protocol`.
+@derive(Eq)
+pub enum RequestBody {
+    ApiVersions(ApiVersionsRequest)
+    Metadata(MetadataRequest)
+    Produce(ProduceRequest)
+    Fetch(FetchRequest)
+    ListOffsets(ListOffsetsRequest)
+    CreateTopics(CreateTopicsRequest)
+}
+
+/// Complete decoded Kafka request (wire header + typed API key + typed body).
+@derive(Eq)
+pub struct DecodedRequest {
+    pub header: RequestHeader
+    pub api_key: ApiKey
+    pub body: RequestBody
+}
+
+/// Typed Kafka response body across all core APIs supported by `nomak.protocol`.
+@derive(Eq)
+pub enum ResponseBody {
+    ApiVersions(ApiVersionsResponse)
+    Metadata(MetadataResponse)
+    Produce(ProduceResponse)
+    Fetch(FetchResponse)
+    ListOffsets(ListOffsetsResponse)
+    CreateTopics(CreateTopicsResponse)
+}
+
+/// Returns the `ApiKey` corresponding to a `RequestBody` variant.
+pub fn RequestBody.api_key(body: RequestBody) -> ApiKey {
+    match body {
+        .ApiVersions(_) => ApiKey.ApiVersions
+        .Metadata(_) => ApiKey.Metadata
+        .Produce(_) => ApiKey.Produce
+        .Fetch(_) => ApiKey.Fetch
+        .ListOffsets(_) => ApiKey.ListOffsets
+        .CreateTopics(_) => ApiKey.CreateTopics
+    }
+}
+
+/// Returns the `ApiKey` corresponding to a `ResponseBody` variant.
+pub fn ResponseBody.api_key(body: ResponseBody) -> ApiKey {
+    match body {
+        .ApiVersions(_) => ApiKey.ApiVersions
+        .Metadata(_) => ApiKey.Metadata
+        .Produce(_) => ApiKey.Produce
+        .Fetch(_) => ApiKey.Fetch
+        .ListOffsets(_) => ApiKey.ListOffsets
+        .CreateTopics(_) => ApiKey.CreateTopics
+    }
+}
+
+/// Returns the default advertised `ApiVersionRange` list for all 6 APIs implemented in `nomak.protocol`.
+pub fn default_supported_apis() -> Vec<ApiVersionRange> {
+    [
+        ApiVersionRange { api_key: ApiKey.Produce.code(), min_version: PRODUCE_MIN_VERSION, max_version: PRODUCE_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.Fetch.code(), min_version: FETCH_MIN_VERSION, max_version: FETCH_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.ListOffsets.code(), min_version: LIST_OFFSETS_MIN_VERSION, max_version: LIST_OFFSETS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.Metadata.code(), min_version: METADATA_MIN_VERSION, max_version: METADATA_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.ApiVersions.code(), min_version: API_VERSIONS_MIN_VERSION, max_version: API_VERSIONS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.CreateTopics.code(), min_version: CREATE_TOPICS_MIN_VERSION, max_version: CREATE_TOPICS_MAX_VERSION },
+    ]
+}
+
+/// Peeks `(api_key, api_version, correlation_id)` from the first 8 bytes of a request payload so
+/// a server can build an `UNSUPPORTED_VERSION` reply even when the request header version is unknown.
+pub fn peek_request_envelope(payload: [u8]) -> (i16, i16, i32) fails { Error } {
+    if payload.len() < 8 {
+        fail Error.UnexpectedEof { needed: 8, remaining: payload.len(), context: "request envelope" }
+    }
+    let api_key: i16 = std.bytes.load_u16_be(payload, 0).to_i16()
+    let api_version: i16 = std.bytes.load_u16_be(payload, 2).to_i16()
+    let correlation_id: i32 = std.bytes.load_u32_be(payload, 4).to_i32()
+    (api_key, api_version, correlation_id)
+}
+
+/// Decodes a complete Kafka request payload (`[RequestHeader][RequestBody]`) with strict version
+/// and trailing-byte validation.
+pub fn decode_request_payload(payload: [u8]) -> DecodedRequest fails { Error } {
+    let (raw_key, api_version) = peek_request_api_and_version(payload)?
+    let api_key: ApiKey = ApiKey.from_i16(raw_key)
+    let .Some((min_v, max_v)) = supported_version_range(api_key) else {
+        fail Error.UnsupportedApiKey { api_key: raw_key }
+    }
+    if api_version < min_v || api_version > max_v {
+        fail Error.UnsupportedVersion {
+            api_key: raw_key,
+            version: api_version,
+            min: min_v,
+            max: max_v,
+        }
+    }
+
+    let hdr_ver: i16 = request_header_version(api_key, api_version)
+    let cur: Cursor = Cursor.new()
+    let header: RequestHeader = RequestHeader.decode(payload, mut cur, hdr_ver)?
+    let body: RequestBody = match api_key {
+        .ApiVersions => RequestBody.ApiVersions(ApiVersionsRequest.decode(payload, mut cur, api_version)?)
+        .Metadata => RequestBody.Metadata(MetadataRequest.decode(payload, mut cur, api_version)?)
+        .Produce => RequestBody.Produce(ProduceRequest.decode(payload, mut cur, api_version)?)
+        .Fetch => RequestBody.Fetch(FetchRequest.decode(payload, mut cur, api_version)?)
+        .ListOffsets => RequestBody.ListOffsets(ListOffsetsRequest.decode(payload, mut cur, api_version)?)
+        .CreateTopics => RequestBody.CreateTopics(CreateTopicsRequest.decode(payload, mut cur, api_version)?)
+        _ => fail Error.UnsupportedApiKey { api_key: raw_key }
+    }
+    cur.expect_eof(payload, "request payload")?
+    DecodedRequest { header, api_key, body }
+}
+
+/// Decodes one size-prefixed Kafka request frame from `buf`, returning `(request, bytes_consumed)`.
+pub fn decode_request_frame(buf: [u8], max_frame_size: u64) -> (DecodedRequest, u64) fails { Error } {
+    match inspect_frame(buf, max_frame_size)? {
+        .Incomplete { needed } => {
+            fail Error.UnexpectedEof { needed, remaining: buf.len(), context: "request frame" }
+        }
+        .Complete { payload_start, payload_end, next_pos } => {
+            let req: DecodedRequest = decode_request_payload(buf[payload_start..payload_end])?
+            (req, next_pos)
+        }
+    }
+}
+
+/// Encodes a Kafka request payload (`[RequestHeader][RequestBody]`).
+pub fn encode_request_payload(header: RequestHeader, body: RequestBody) -> Vec<u8> fails { Error } {
+    let api_key: ApiKey = body.api_key()
+    let version: i16 = header.request_api_version
+    let hdr_ver: i16 = request_header_version(api_key, version)
+    let w: Writer = Writer.with_capacity(64)
+    header.encode(hdr_ver, mut w)?
+    match body {
+        .ApiVersions(req) => req.encode(version, mut w)?
+        .Metadata(req) => req.encode(version, mut w)?
+        .Produce(req) => req.encode(version, mut w)?
+        .Fetch(req) => req.encode(version, mut w)?
+        .ListOffsets(req) => req.encode(version, mut w)?
+        .CreateTopics(req) => req.encode(version, mut w)?
+    }
+    Writer.into_vec(move w)
+}
+
+/// Encodes a size-prefixed Kafka request frame (`[size: i32 BE][RequestHeader][RequestBody]`).
+pub fn encode_request_frame(header: RequestHeader, body: RequestBody, max_frame_size: u64) -> Vec<u8> fails { Error } {
+    let payload: Vec<u8> = encode_request_payload(header, body)?
+    encode_frame(payload.view_of(), max_frame_size)?
+}
+
+/// Encodes a Kafka response payload (`[ResponseHeader][ResponseBody]`) using the exact header
+/// version required for `(body.api_key(), api_version)`.
+pub fn encode_response_payload(correlation_id: i32, api_version: i16, body: ResponseBody) -> Vec<u8> fails { Error } {
+    let header: ResponseHeader = ResponseHeader { correlation_id }
+    encode_response_payload_with_header(header, api_version, body)?
+}
+
+/// Encodes a Kafka response payload with an explicit `ResponseHeader` (preserving header tags on v1).
+pub fn encode_response_payload_with_header(
+    header: ResponseHeader,
+    api_version: i16,
+    body: ResponseBody,
+) -> Vec<u8> fails { Error } {
+    let api_key: ApiKey = body.api_key()
+    let hdr_ver: i16 = response_header_version(api_key, api_version)
+    let w: Writer = Writer.with_capacity(64)
+    header.encode(hdr_ver, mut w)?
+    match body {
+        .ApiVersions(resp) => resp.encode(api_version, mut w)?
+        .Metadata(resp) => resp.encode(api_version, mut w)?
+        .Produce(resp) => resp.encode(api_version, mut w)?
+        .Fetch(resp) => resp.encode(api_version, mut w)?
+        .ListOffsets(resp) => resp.encode(api_version, mut w)?
+        .CreateTopics(resp) => resp.encode(api_version, mut w)?
+    }
+    Writer.into_vec(move w)
+}
+
+/// Encodes a size-prefixed Kafka response frame (`[size: i32 BE][ResponseHeader][ResponseBody]`).
+pub fn encode_response_frame(
+    correlation_id: i32,
+    api_version: i16,
+    body: ResponseBody,
+    max_frame_size: u64,
+) -> Vec<u8> fails { Error } {
+    let payload: Vec<u8> = encode_response_payload(correlation_id, api_version, body)?
+    encode_frame(payload.view_of(), max_frame_size)?
+}
+
+/// Encodes a KIP-511 v0 `ApiVersions` `UNSUPPORTED_VERSION` response frame for any unsupported
+/// `ApiVersions` request version.
+pub fn encode_api_versions_unsupported_frame(
+    correlation_id: i32,
+    move supported: Vec<ApiVersionRange>,
+    max_frame_size: u64,
+) -> Vec<u8> fails { Error } {
+    let resp: ApiVersionsResponse = ApiVersionsResponse.unsupported_version(move supported)
+    encode_response_frame(correlation_id, 0, ResponseBody.ApiVersions(resp), max_frame_size)?
+}
+
+/// Decodes a Kafka response payload (`[ResponseHeader][ResponseBody]`) given the matching request's
+/// `(api_key, api_version)`.
+pub fn decode_response_payload(
+    api_key: ApiKey,
+    api_version: i16,
+    payload: [u8],
+) -> (ResponseHeader, ResponseBody) fails { Error } {
+    let hdr_ver: i16 = response_header_version(api_key, api_version)
+    let cur: Cursor = Cursor.new()
+    let header: ResponseHeader = ResponseHeader.decode(payload, mut cur, hdr_ver)?
+    let body: ResponseBody = match api_key {
+        .ApiVersions => ResponseBody.ApiVersions(ApiVersionsResponse.decode(payload, mut cur, api_version)?)
+        .Metadata => ResponseBody.Metadata(MetadataResponse.decode(payload, mut cur, api_version)?)
+        .Produce => ResponseBody.Produce(ProduceResponse.decode(payload, mut cur, api_version)?)
+        .Fetch => ResponseBody.Fetch(FetchResponse.decode(payload, mut cur, api_version)?)
+        .ListOffsets => ResponseBody.ListOffsets(ListOffsetsResponse.decode(payload, mut cur, api_version)?)
+        .CreateTopics => ResponseBody.CreateTopics(CreateTopicsResponse.decode(payload, mut cur, api_version)?)
+        _ => fail Error.UnsupportedApiKey { api_key: api_key.code() }
+    }
+    cur.expect_eof(payload, "response payload")?
+    (header, body)
+}
+
+/// Decodes one size-prefixed Kafka response frame from `buf`, returning
+/// `(header, body, bytes_consumed)`.
+pub fn decode_response_frame(
+    api_key: ApiKey,
+    api_version: i16,
+    buf: [u8],
+    max_frame_size: u64,
+) -> (ResponseHeader, ResponseBody, u64) fails { Error } {
+    match inspect_frame(buf, max_frame_size)? {
+        .Incomplete { needed } => {
+            fail Error.UnexpectedEof { needed, remaining: buf.len(), context: "response frame" }
+        }
+        .Complete { payload_start, payload_end, next_pos } => {
+            let (header, body) = decode_response_payload(api_key, api_version, buf[payload_start..payload_end])?
+            (header, body, next_pos)
+        }
+    }
+}

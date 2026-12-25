@@ -1,0 +1,73 @@
+namespace nomak.protocol
+
+/// Typed errors raised while encoding or decoding Kafka binary wire protocol frames and messages.
+@derive(Eq)
+pub enum Error {
+    UnexpectedEof { needed: u64, remaining: u64, context: str }
+    FrameTooLarge { size: u64, max: u64 }
+    InvalidFrameSize { size: i32 }
+    VarintOverflow { kind: str }
+    InvalidUtf8 { context: str }
+    InvalidLength { length: i64, context: str }
+    TrailingBytes { remaining: u64, context: str }
+    UnsupportedApiKey { api_key: i16 }
+    UnsupportedVersion { api_key: i16, version: i16, min: i16, max: i16 }
+    InvalidHeaderVersion { version: i16 }
+    InvalidMagic { expected: i8, actual: i8 }
+    CrcMismatch { expected: u32, actual: u32 }
+    InvalidRecordBatch { reason: str }
+    EncodeOverflow { value: u64, max: u64, context: str }
+    InvalidTaggedFields { reason: str }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .UnexpectedEof { needed, remaining, context } => {
+                out.push("unexpected EOF reading $context: needed $needed bytes, $remaining remaining")
+            }
+            .FrameTooLarge { size, max } => {
+                out.push("frame size $size exceeds max_frame_size ($max)")
+            }
+            .InvalidFrameSize { size } => {
+                out.push("invalid negative frame size: $size")
+            }
+            .VarintOverflow { kind } => {
+                out.push("$kind varint overflow")
+            }
+            .InvalidUtf8 { context } => {
+                out.push("invalid UTF-8 in $context")
+            }
+            .InvalidLength { length, context } => {
+                out.push("invalid length $length for $context")
+            }
+            .TrailingBytes { remaining, context } => {
+                out.push("$remaining unexpected trailing bytes after $context")
+            }
+            .UnsupportedApiKey { api_key } => {
+                out.push("unsupported Kafka API key: $api_key")
+            }
+            .UnsupportedVersion { api_key, version, min, max } => {
+                out.push("unsupported version $version for API key $api_key (supported: $min..=$max)")
+            }
+            .InvalidHeaderVersion { version } => {
+                out.push("invalid Kafka header version: $version")
+            }
+            .InvalidMagic { expected, actual } => {
+                out.push("invalid record batch magic byte: expected $expected, got $actual")
+            }
+            .CrcMismatch { expected, actual } => {
+                out.push("record batch CRC-32C mismatch: header=$expected, computed=$actual")
+            }
+            .InvalidRecordBatch { reason } => {
+                out.push("invalid record batch: $reason")
+            }
+            .EncodeOverflow { value, max, context } => {
+                out.push("cannot encode $context of length $value (max $max)")
+            }
+            .InvalidTaggedFields { reason } => {
+                out.push("invalid tagged fields: $reason")
+            }
+        }
+    }
+}

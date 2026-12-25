@@ -1,0 +1,10 @@
+/// `nomak.protocol`: pure Kafka binary wire protocol codec (primitives, framing,
+/// headers, RecordBatch v2, and core request/response APIs).
+Package {
+    name: "nomak.protocol"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

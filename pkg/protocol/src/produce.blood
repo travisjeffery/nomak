@@ -1,0 +1,234 @@
+namespace nomak.protocol
+
+/// Supported `Produce` (key 0) version bounds.
+pub const PRODUCE_MIN_VERSION: i16 = 0
+pub const PRODUCE_MAX_VERSION: i16 = 9
+pub const PRODUCE_FLEXIBLE_VERSION: i16 = 9
+
+/// Per-partition record payload in `ProduceRequest`.
+@derive(Eq)
+pub struct PartitionProduceData {
+    pub index: i32
+    pub records: Option<Vec<u8>> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-topic produce data in `ProduceRequest`.
+@derive(Eq)
+pub struct TopicProduceData {
+    pub name: str
+    pub partition_data: Vec<PartitionProduceData> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `ProduceRequest` (API key 0, versions 0–9).
+@derive(Eq)
+pub struct ProduceRequest {
+    pub transactional_id: Option<str> = .None
+    pub acks: i16 = 1
+    pub timeout_ms: i32 = 30000
+    pub topic_data: Vec<TopicProduceData> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-record error entry in `PartitionProduceResponse` (v8+).
+@derive(Eq)
+pub struct BatchIndexError {
+    pub batch_index: i32
+    pub batch_index_error_message: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-partition outcome in `ProduceResponse`.
+@derive(Eq)
+pub struct PartitionProduceResponse {
+    pub index: i32
+    pub error_code: i16 = 0
+    pub base_offset: i64 = -1
+    pub log_append_time_ms: i64 = -1
+    pub log_start_offset: i64 = -1
+    pub record_errors: Vec<BatchIndexError> = []
+    pub error_message: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-topic outcome in `ProduceResponse`.
+@derive(Eq)
+pub struct TopicProduceResponse {
+    pub name: str
+    pub partition_responses: Vec<PartitionProduceResponse> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `ProduceResponse` (API key 0, versions 0–9).
+@derive(Eq)
+pub struct ProduceResponse {
+    pub responses: Vec<TopicProduceResponse> = []
+    pub throttle_time_ms: i32 = 0
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_produce_version(version: i16) fails { Error } {
+    if version < PRODUCE_MIN_VERSION || version > PRODUCE_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.Produce.code(),
+            version,
+            min: PRODUCE_MIN_VERSION,
+            max: PRODUCE_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `ProduceRequest` for `version` (0–9).
+pub fn ProduceRequest.encode(req: ProduceRequest, version: i16, mut w: Writer) fails { Error } {
+    check_produce_version(version)?
+    let flex: bool = version >= PRODUCE_FLEXIBLE_VERSION
+    if version >= 3 {
+        w.write_flex_nullable_string(req.transactional_id, flex)?
+    }
+    w.write_i16(req.acks)
+    w.write_i32(req.timeout_ms)
+    w.write_flex_array_len(req.topic_data.len(), flex)?
+    for i in 0..req.topic_data.len() {
+        w.write_flex_string(req.topic_data[i].name, flex)?
+        w.write_flex_array_len(req.topic_data[i].partition_data.len(), flex)?
+        for j in 0..req.topic_data[i].partition_data.len() {
+            w.write_i32(req.topic_data[i].partition_data[j].index)
+            w.write_flex_nullable_bytes(req.topic_data[i].partition_data[j].records, flex)?
+            if flex {
+                w.write_tagged_fields(req.topic_data[i].partition_data[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(req.topic_data[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `ProduceRequest` for `version` (0–9).
+pub fn ProduceRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> ProduceRequest fails { Error } {
+    check_produce_version(version)?
+    let flex: bool = version >= PRODUCE_FLEXIBLE_VERSION
+    let transactional_id: Option<str> = if version >= 3 {
+        cur.read_flex_nullable_string(src, flex)?
+    } else {
+        .None
+    }
+    let acks: i16 = cur.read_i16(src)?
+    let timeout_ms: i32 = cur.read_i32(src)?
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let topic_data: Vec<TopicProduceData> = Vec.with_capacity<TopicProduceData>(safe_array_cap(topic_count, 4, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let name: str = cur.read_flex_string(src, flex)?
+        let part_count: u64 = cur.read_flex_array_len(src, flex)?
+        let partition_data: Vec<PartitionProduceData> = Vec.with_capacity<PartitionProduceData>(safe_array_cap(part_count, 5, cur.remaining(src)))
+        for _ in 0..part_count {
+            let index: i32 = cur.read_i32(src)?
+            let records: Option<Vec<u8>> = cur.read_flex_nullable_bytes(src, flex)?
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partition_data.push(PartitionProduceData { index, records, tagged_fields: ptags })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topic_data.push(TopicProduceData { name, partition_data, tagged_fields: ttags })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    ProduceRequest { transactional_id, acks, timeout_ms, topic_data, tagged_fields }
+}
+
+/// Encodes `ProduceResponse` for `version` (0–9).
+pub fn ProduceResponse.encode(resp: ProduceResponse, version: i16, mut w: Writer) fails { Error } {
+    check_produce_version(version)?
+    let flex: bool = version >= PRODUCE_FLEXIBLE_VERSION
+    w.write_flex_array_len(resp.responses.len(), flex)?
+    for i in 0..resp.responses.len() {
+        w.write_flex_string(resp.responses[i].name, flex)?
+        w.write_flex_array_len(resp.responses[i].partition_responses.len(), flex)?
+        for j in 0..resp.responses[i].partition_responses.len() {
+            w.write_i32(resp.responses[i].partition_responses[j].index)
+            w.write_i16(resp.responses[i].partition_responses[j].error_code)
+            w.write_i64(resp.responses[i].partition_responses[j].base_offset)
+            if version >= 2 {
+                w.write_i64(resp.responses[i].partition_responses[j].log_append_time_ms)
+            }
+            if version >= 5 {
+                w.write_i64(resp.responses[i].partition_responses[j].log_start_offset)
+            }
+            if version >= 8 {
+                w.write_flex_array_len(resp.responses[i].partition_responses[j].record_errors.len(), flex)?
+                for k in 0..resp.responses[i].partition_responses[j].record_errors.len() {
+                    w.write_i32(resp.responses[i].partition_responses[j].record_errors[k].batch_index)
+                    w.write_flex_nullable_string(resp.responses[i].partition_responses[j].record_errors[k].batch_index_error_message, flex)?
+                    if flex {
+                        w.write_tagged_fields(resp.responses[i].partition_responses[j].record_errors[k].tagged_fields)?
+                    }
+                }
+                w.write_flex_nullable_string(resp.responses[i].partition_responses[j].error_message, flex)?
+            }
+            if flex {
+                w.write_tagged_fields(resp.responses[i].partition_responses[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(resp.responses[i].tagged_fields)?
+        }
+    }
+    if version >= 1 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `ProduceResponse` for `version` (0–9).
+pub fn ProduceResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> ProduceResponse fails { Error } {
+    check_produce_version(version)?
+    let flex: bool = version >= PRODUCE_FLEXIBLE_VERSION
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let responses: Vec<TopicProduceResponse> = Vec.with_capacity<TopicProduceResponse>(safe_array_cap(topic_count, 4, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let name: str = cur.read_flex_string(src, flex)?
+        let part_count: u64 = cur.read_flex_array_len(src, flex)?
+        let partition_responses: Vec<PartitionProduceResponse> = Vec.with_capacity<PartitionProduceResponse>(safe_array_cap(part_count, 14, cur.remaining(src)))
+        for _ in 0..part_count {
+            let index: i32 = cur.read_i32(src)?
+            let error_code: i16 = cur.read_i16(src)?
+            let base_offset: i64 = cur.read_i64(src)?
+            let log_append_time_ms: i64 = if version >= 2 { cur.read_i64(src)? } else { -1 }
+            let log_start_offset: i64 = if version >= 5 { cur.read_i64(src)? } else { -1 }
+            let record_errors: Vec<BatchIndexError> = if version >= 8 {
+                let rc: u64 = cur.read_flex_array_len(src, flex)?
+                let errs: Vec<BatchIndexError> = Vec.with_capacity<BatchIndexError>(safe_array_cap(rc, 5, cur.remaining(src)))
+                for _ in 0..rc {
+                    let batch_index: i32 = cur.read_i32(src)?
+                    let batch_index_error_message: Option<str> = cur.read_flex_nullable_string(src, flex)?
+                    let etags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+                    errs.push(BatchIndexError { batch_index, batch_index_error_message, tagged_fields: etags })
+                }
+                errs
+            } else {
+                []
+            }
+            let error_message: Option<str> = if version >= 8 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partition_responses.push(PartitionProduceResponse {
+                index,
+                error_code,
+                base_offset,
+                log_append_time_ms,
+                log_start_offset,
+                record_errors,
+                error_message,
+                tagged_fields: ptags,
+            })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        responses.push(TopicProduceResponse { name, partition_responses, tagged_fields: ttags })
+    }
+    let throttle_time_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { 0 }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    ProduceResponse { responses, throttle_time_ms, tagged_fields }
+}
