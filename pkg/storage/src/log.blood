@@ -1,0 +1,320 @@
+namespace nomak.storage
+
+/// Physical location of a record within a [[CommitLog]].
+@derive(Copy, Eq)
+pub struct OffsetLocation {
+    pub segment_base_offset: u64
+    pub position: u64
+}
+
+/// Append-only, disk-backed segmented commit log.
+///
+/// Records are stored across ordered `<base_offset>.log` files paired with sparse
+/// `<base_offset>.index` files. The final segment is the active writable segment;
+/// earlier segments are rolled and immutable (except when removed by truncation).
+pub linear struct CommitLog {
+    priv dir: str
+    priv config: Config
+    priv segments: Vec<Segment>
+}
+
+priv fn close_segments_quiet(move segs: Vec<Segment>) needs { std.sys.Fs } {
+    for seg in move segs {
+        Segment.close_quiet(move seg)
+    }
+}
+
+/// Opens an existing commit log directory or initializes a fresh log starting at offset 0.
+///
+/// Rebuilds sparse offset indexes, truncates torn trailing records on segment files,
+/// and validates offset continuity across all segments.
+pub fn CommitLog.open(dir: str, config: Config) -> CommitLog needs { std.sys.Fs } fails { Error } {
+    config.validate()?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let base_offsets: Vec<u64> = []
+    for entry in entries {
+        if parse_log_filename(entry.name) is .Some(base) {
+            base_offsets.push(base)
+        }
+    }
+    base_offsets.sort()
+
+    let segments: Vec<Segment> = Vec.new_linear<Segment>()
+    if base_offsets.is_empty() {
+        let first_res: Result<Segment, Error> = try {
+            .Ok(Segment.open(dir, 0, config)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move first_res {
+            .Ok(first) => segments.push_linear(move first)
+            .Err(e) => {
+                close_segments_quiet(move segments)
+                fail e
+            }
+        }
+    } else {
+        for i in 0..base_offsets.len() {
+            let base: u64 = base_offsets[i]
+            let open_res: Result<Segment, Error> = try {
+                .Ok(Segment.open(dir, base, config)?)
+            } catch {
+                e => .Err(e)
+            }
+            let seg: Segment = match move open_res {
+                .Ok(s) => s
+                .Err(e) => {
+                    close_segments_quiet(move segments)
+                    fail e
+                }
+            }
+            if segments.len() > 0 {
+                let prev_next: u64 = segments[segments.len() - 1].next_offset()
+                if prev_next != seg.base_offset() {
+                    let expected: u64 = seg.base_offset()
+                    Segment.close_quiet(move seg)
+                    close_segments_quiet(move segments)
+                    fail Error.CorruptRecord {
+                        offset: prev_next,
+                        position: 0,
+                        reason: "segment continuity gap before base offset $expected",
+                    }
+                }
+            }
+            segments.push_linear(move seg)
+        }
+    }
+
+    CommitLog { dir: dir.clone(), config, segments }
+}
+
+pub fn CommitLog.dir(log: CommitLog) -> view str {
+    log.dir
+}
+
+pub fn CommitLog.config(log: CommitLog) -> Config {
+    log.config
+}
+
+/// First offset present in the log (base offset of the earliest segment).
+pub fn CommitLog.earliest_offset(log: CommitLog) -> u64 {
+    log.segments[0].base_offset()
+}
+
+/// Next offset that will be assigned on the next append (log end offset / LEO).
+pub fn CommitLog.next_offset(log: CommitLog) -> u64 {
+    log.segments[log.segments.len() - 1].next_offset()
+}
+
+/// Total number of records currently in the log (`next_offset - earliest_offset`).
+pub fn CommitLog.len(log: CommitLog) -> u64 {
+    log.next_offset() - log.earliest_offset()
+}
+
+pub fn CommitLog.is_empty(log: CommitLog) -> bool {
+    log.len() == 0
+}
+
+pub fn CommitLog.segment_count(log: CommitLog) -> u64 {
+    log.segments.len()
+}
+
+/// Returns the base offset of every segment in ascending order.
+pub fn CommitLog.segment_base_offsets(log: CommitLog) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(log.segments.len())
+    for i in 0..log.segments.len() {
+        out.push(log.segments[i].base_offset())
+    }
+    out
+}
+
+/// Total bytes truncated across all segments during the most recent recovery/open.
+pub fn CommitLog.recovered_truncated_bytes(log: CommitLog) -> u64 {
+    let total: u64 = 0
+    for i in 0..log.segments.len() {
+        total += log.segments[i].recovered_truncated_bytes()
+    }
+    total
+}
+
+/// Appends one payload to the active segment, rolling to a new segment first if the
+/// active segment is non-empty and adding the framed record would exceed `segment_max_bytes`.
+/// Returns the monotonically assigned offset.
+pub fn CommitLog.append(mut log: CommitLog, payload: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    if payload.len() > log.config.max_record_bytes {
+        fail Error.RecordTooLarge { size: payload.len(), max: log.config.max_record_bytes }
+    }
+    let last_idx: u64 = log.segments.len() - 1
+    let needed: u64 = frame_size(payload.len())
+    let active_size: u64 = log.segments[last_idx].size_bytes()
+    if active_size > 0 && active_size + needed > log.config.segment_max_bytes {
+        log.segments[last_idx].sync()?
+        let next_base: u64 = log.segments[last_idx].next_offset()
+        let fresh: Segment = Segment.open(log.dir, next_base, log.config)?
+        log.segments.push_linear(move fresh)
+        last_idx = log.segments.len() - 1
+    }
+    log.segments[last_idx].append(payload, log.config.sync_on_append)?
+}
+
+/// Binary-searches for the index of the segment containing `offset`.
+priv fn CommitLog.find_segment_index(log: CommitLog, offset: u64) -> Option<u64> {
+    if log.segments.is_empty() || offset < log.earliest_offset() || offset >= log.next_offset() {
+        return .None
+    }
+    // Find largest `lo` with `segments[lo].base_offset() <= offset`.
+    let lo: u64 = 0
+    let hi: u64 = log.segments.len()
+    while lo + 1 < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if log.segments[mid].base_offset() <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    if offset >= log.segments[lo].base_offset() && offset < log.segments[lo].next_offset() {
+        .Some(lo)
+    } else {
+        .None
+    }
+}
+
+/// Looks up the segment base offset and byte position of `offset` using the sparse offset index.
+pub fn CommitLog.lookup_offset(log: CommitLog, offset: u64) -> Option<OffsetLocation> needs { std.sys.Fs } fails { Error } {
+    let .Some(seg_idx) = log.find_segment_index(offset) else {
+        return .None
+    }
+    let .Some(pos) = log.segments[seg_idx].lookup_position(offset)? else {
+        return .None
+    }
+    .Some(OffsetLocation {
+        segment_base_offset: log.segments[seg_idx].base_offset(),
+        position: pos,
+    })
+}
+
+/// Reads and CRC-32C verifies the single record at `offset`.
+pub fn CommitLog.read(log: CommitLog, offset: u64) -> Record needs { std.sys.Fs } fails { Error } {
+    let earliest: u64 = log.earliest_offset()
+    let next: u64 = log.next_offset()
+    if offset < earliest || offset >= next {
+        fail Error.OffsetOutOfRange { requested: offset, earliest, next }
+    }
+    let .Some(seg_idx) = log.find_segment_index(offset) else {
+        fail Error.OffsetOutOfRange { requested: offset, earliest, next }
+    }
+    log.segments[seg_idx].read(offset)?
+}
+
+/// Reads up to `max_records` consecutive records starting at `start_offset`, optionally
+/// capping total framed bytes read at `max_bytes` (`0` means unlimited bytes).
+///
+/// Reading at `start_offset == next_offset()` returns an empty vector (at log end).
+/// Reading below `earliest_offset()` or above `next_offset()` fails with `OffsetOutOfRange`.
+pub fn CommitLog.read_range(
+    log: CommitLog,
+    start_offset: u64,
+    max_records: u64,
+    max_bytes: u64,
+) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
+    let earliest: u64 = log.earliest_offset()
+    let next: u64 = log.next_offset()
+    if start_offset < earliest || start_offset > next {
+        fail Error.OffsetOutOfRange { requested: start_offset, earliest, next }
+    }
+    if start_offset == next || max_records == 0 {
+        return []
+    }
+    let .Some(start_seg) = log.find_segment_index(start_offset) else {
+        fail Error.OffsetOutOfRange { requested: start_offset, earliest, next }
+    }
+    let out: Vec<Record> = []
+    let bytes_read: u64 = 0
+    let cur_offset: u64 = start_offset
+    let seg_idx: u64 = start_seg
+    while seg_idx < log.segments.len() && out.len() < max_records {
+        let stopped: bool = log.segments[seg_idx].read_into(
+            cur_offset,
+            max_records,
+            max_bytes,
+            mut out,
+            mut bytes_read,
+        )?
+        if stopped {
+            break
+        }
+        cur_offset = log.segments[seg_idx].next_offset()
+        seg_idx += 1
+    }
+    out
+}
+
+/// Truncates the log so `next_offset()` becomes `target_offset`, removing all records
+/// with `offset >= target_offset` and deleting any rolled segments past `target_offset`.
+pub fn CommitLog.truncate_to(mut log: CommitLog, target_offset: u64) needs { std.sys.Fs } fails { Error } {
+    let earliest: u64 = log.earliest_offset()
+    let next: u64 = log.next_offset()
+    if target_offset < earliest || target_offset > next {
+        fail Error.OffsetOutOfRange { requested: target_offset, earliest, next }
+    }
+    if target_offset == next {
+        return
+    }
+    while log.segments.len() > 1 {
+        let last_idx: u64 = log.segments.len() - 1
+        if log.segments[last_idx].base_offset() < target_offset {
+            break
+        }
+        let popped: Segment = try {
+            log.segments.pop_linear()?
+        } catch {
+            std.NotFound {} => break
+        }
+        Segment.close_and_remove(move popped)?
+    }
+    let active_idx: u64 = log.segments.len() - 1
+    log.segments[active_idx].truncate_to(target_offset)?
+}
+
+/// Flushes and fsyncs the active segment's `.log` and `.index` files.
+pub fn CommitLog.sync(log: CommitLog) needs { std.sys.Fs } fails { Error } {
+    log.segments[log.segments.len() - 1].sync()?
+}
+
+/// Consumes the log handle and closes all open segment file descriptors.
+pub fn CommitLog.close(move log: CommitLog) needs { std.sys.Fs } fails { Error } {
+    let CommitLog { segments, .. } = move log
+    let first_err: Option<Error> = .None
+    for seg in move segments {
+        let res: Result<(), Error> = try {
+            Segment.close(move seg)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if res is .Err(e) && first_err is .None {
+            first_err = .Some(e)
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
+/// Consumes the log handle and closes all file descriptors, ignoring I/O errors.
+pub fn CommitLog.close_quiet(move log: CommitLog) needs { std.sys.Fs } {
+    let CommitLog { segments, .. } = move log
+    close_segments_quiet(move segments)
+}

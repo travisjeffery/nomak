@@ -1,0 +1,55 @@
+namespace nomak.storage
+
+/// Maximum segment file size supported by 32-bit sparse offset index positions (4 GiB - 1).
+pub const MAX_SEGMENT_BYTES: u64 = 4_294_967_295
+
+/// Maximum payload size supported by 32-bit record framing (2 GiB - 1).
+pub const MAX_RECORD_PAYLOAD_BYTES: u64 = 2_147_483_647
+
+/// Configuration for a segmented [[CommitLog]].
+@derive(Copy, Eq)
+pub struct Config {
+    /// Target maximum segment `.log` size in bytes before rolling to a new active segment.
+    /// An empty active segment always accepts at least one valid record even if that single
+    /// record exceeds `segment_max_bytes`.
+    pub segment_max_bytes: u64 = 16_777_216
+    /// Minimum bytes written between sparse offset index entries.
+    /// Setting `0` indexes every record.
+    pub index_interval_bytes: u64 = 4_096
+    /// Maximum allowed payload size for a single record in bytes.
+    pub max_record_bytes: u64 = 1_048_576
+    /// Whether to fsync segment and index files after each append.
+    pub sync_on_append: bool = false
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn Config.with_segment_max_bytes(c: Config, bytes: u64) -> Config {
+    Config { segment_max_bytes: bytes, ..c }
+}
+
+pub fn Config.with_index_interval_bytes(c: Config, bytes: u64) -> Config {
+    Config { index_interval_bytes: bytes, ..c }
+}
+
+pub fn Config.with_max_record_bytes(c: Config, bytes: u64) -> Config {
+    Config { max_record_bytes: bytes, ..c }
+}
+
+pub fn Config.with_sync_on_append(c: Config, sync: bool) -> Config {
+    Config { sync_on_append: sync, ..c }
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.segment_max_bytes == 0 {
+        fail Error.InvalidConfig { reason: "segment_max_bytes must be greater than zero" }
+    }
+    if c.segment_max_bytes > MAX_SEGMENT_BYTES {
+        fail Error.InvalidConfig { reason: "segment_max_bytes exceeds 32-bit index limit" }
+    }
+    if c.max_record_bytes > MAX_RECORD_PAYLOAD_BYTES {
+        fail Error.InvalidConfig { reason: "max_record_bytes exceeds 32-bit framing limit" }
+    }
+}

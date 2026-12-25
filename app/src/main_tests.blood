@@ -1,0 +1,21 @@
+namespace nomak
+
+test "cli demo runs cleanly and reports recovered records" {
+    let summary: str = run_demo()?
+    assert summary.contains("recovered 5 records")
+    assert summary.contains("truncated 9B torn tail")
+    assert summary.contains("read[3]=\"event-3\"")
+    assert summary.contains("next_offset=3")
+}
+
+test "cli dispatch append, info, read, range, and truncate work end-to-end" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert dispatch(["append", "/cli", "hello"])? == 0
+        assert dispatch(["append", "/cli", "world"])? == 0
+        assert dispatch(["info", "/cli"])? == 0
+        assert dispatch(["read", "/cli", "0"])? == 0
+        assert dispatch(["range", "/cli", "0", "10"])? == 0
+        assert dispatch(["truncate", "/cli", "1"])? == 0
+        assert dispatch(["help"])? == 0
+    }
+}

@@ -1,0 +1,454 @@
+namespace nomak.storage
+
+/// Abstract commit-log state for `verify.spec` exhaustive model checking and SUT conformance.
+///
+/// Tracks the ordered sequence of acknowledged payload tags (`records`), their assigned offsets
+/// (`offsets`), `next_offset`, and whether every recovery preserved all acknowledged records.
+@derive(Eq, Hash)
+priv struct LogState {
+    next_offset: u64
+    offsets: Vec<u64>
+    records: Vec<u8>
+    recovery_intact: bool
+}
+
+/// Model actions covering append, suffix truncation, and crash/reopen recovery (clean, torn header,
+/// or torn payload tail).
+@derive(Copy, Eq, Hash)
+priv enum LogAction {
+    Append { tag: u8 }
+    Truncate { target: u64 }
+    Recover { torn_mode: u8 }
+}
+
+/// Bounded commit-log specification model (`max_len` caps the finite state space for exhaustive BFS).
+@derive(Copy)
+priv struct LogModel {
+    max_len: u64
+}
+
+/// Intentionally broken mutant model (fails to drop truncated suffix) used to prove the
+/// invariant suite catches violations via `verify.breaks`.
+@derive(Copy)
+priv struct BrokenTruncateModel {
+    max_len: u64
+}
+
+priv fn log_action_name(a: LogAction) -> str {
+    match a {
+        .Append { tag } => "append($tag)"
+        .Truncate { target } => "truncate($target)"
+        .Recover { torn_mode } => "recover($torn_mode)"
+    }
+}
+
+priv fn log_model_init(mut out: Vec<LogState>) {
+    out.push(LogState { next_offset: 0, offsets: [], records: [], recovery_intact: true })
+}
+
+priv fn log_model_actions(max_len: u64, s: LogState, mut out: Vec<LogAction>) {
+    if s.records.len() < max_len {
+        out.push(LogAction.Append { tag: 1u8 })
+        out.push(LogAction.Append { tag: 2u8 })
+    }
+    if s.records.len() > 0 {
+        out.push(LogAction.Truncate { target: 0 })
+        if s.records.len() > 1 {
+            out.push(LogAction.Truncate { target: s.records.len() - 1 })
+        }
+        // Crash & recover: 0 = clean reopen, 1 = torn header + missing index, 2 = torn payload
+        out.push(LogAction.Recover { torn_mode: 0u8 })
+        out.push(LogAction.Recover { torn_mode: 1u8 })
+        out.push(LogAction.Recover { torn_mode: 2u8 })
+    }
+}
+
+priv fn log_model_step(max_len: u64, s: LogState, a: LogAction) -> Option<LogState> {
+    match a {
+        .Append { tag } => {
+            if s.records.len() >= max_len {
+                return .None
+            }
+            let offsets: Vec<u64> = s.offsets.clone()
+            let records: Vec<u8> = s.records.clone()
+            offsets.push(s.next_offset)
+            records.push(tag)
+            .Some(LogState {
+                next_offset: s.next_offset + 1,
+                offsets,
+                records,
+                recovery_intact: s.recovery_intact,
+            })
+        }
+        .Truncate { target } => {
+            if target > s.next_offset {
+                return .None
+            }
+            let offsets: Vec<u64> = s.offsets.clone()
+            let records: Vec<u8> = s.records.clone()
+            offsets.truncate(target)
+            records.truncate(target)
+            .Some(LogState {
+                next_offset: target,
+                offsets,
+                records,
+                recovery_intact: s.recovery_intact,
+            })
+        }
+        .Recover { .. } => {
+            .Some(s.clone())
+        }
+    }
+}
+
+priv fn log_model_check(s: LogState, mut broken: Vec<verify.FailureId>) {
+    // Invariant 1: length matches next_offset
+    if s.offsets.len() != s.next_offset || s.records.len() != s.next_offset {
+        broken.push(verify.FailureId.invariant("log", verify.FailureKind.Custom("len-next-offset-mismatch")))
+    }
+    // Invariant 2: offsets are strictly contiguous and monotonic 0..next_offset
+    for i in 0..s.offsets.len() {
+        if s.offsets[i] != i {
+            broken.push(verify.FailureId.invariant("log", verify.FailureKind.Custom("non-contiguous-offset")))
+            break
+        }
+    }
+    // Invariant 3: crash recovery preserved all acknowledged appends
+    if !s.recovery_intact {
+        broken.push(verify.FailureId.invariant("log", verify.FailureKind.Custom("recovery-lost-ack")))
+    }
+}
+
+impl verify.Named<LogAction> for LogModel {
+    fn action_name(_m: Self, a: LogAction) -> str { log_action_name(a) }
+}
+
+impl verify.Model<LogState, LogAction> for LogModel {
+    fn init(_m: Self, mut out: Vec<LogState>) { log_model_init(mut out) }
+    fn actions(m: Self, s: LogState, mut out: Vec<LogAction>) { log_model_actions(m.max_len, s, mut out) }
+    fn step(m: Self, s: LogState, a: LogAction) -> Option<LogState> { log_model_step(m.max_len, s, a) }
+    fn check(_m: Self, s: LogState, mut broken: Vec<verify.FailureId>) { log_model_check(s, mut broken) }
+}
+
+impl verify.Named<LogAction> for BrokenTruncateModel {
+    fn action_name(_m: Self, a: LogAction) -> str { log_action_name(a) }
+}
+
+impl verify.Model<LogState, LogAction> for BrokenTruncateModel {
+    fn init(_m: Self, mut out: Vec<LogState>) { log_model_init(mut out) }
+    fn actions(m: Self, s: LogState, mut out: Vec<LogAction>) { log_model_actions(m.max_len, s, mut out) }
+    fn step(m: Self, s: LogState, a: LogAction) -> Option<LogState> {
+        match a {
+            .Truncate { target } => {
+                if target > s.next_offset { return .None }
+                // Planted bug: decrements next_offset without removing suffix from `records`.
+                .Some(LogState {
+                    next_offset: target,
+                    offsets: s.offsets.clone(),
+                    records: s.records.clone(),
+                    recovery_intact: s.recovery_intact,
+                })
+            }
+            _ => log_model_step(m.max_len, s, a)
+        }
+    }
+    fn check(_m: Self, s: LogState, mut broken: Vec<verify.FailureId>) { log_model_check(s, mut broken) }
+}
+
+/// Real `CommitLog` system under test for `verify.spec.conform`.
+///
+/// Replays the action history from reset against a real `CommitLog` on `std.sys.MemFs` with
+/// aggressive segment rolling (`segment_max_bytes: 40`) and sparse indexing, verifying that
+/// every read, range read, offset lookup, truncation, and torn-tail recovery matches the model.
+priv struct CommitLogSut {
+    history: Vec<LogAction>
+    observed: LogState
+}
+
+priv fn tag_payload(tag: u8) -> Vec<u8> {
+    // 10-byte payload -> 26-byte frame; with segment_max_bytes=40 every 2nd append rolls!
+    let out: Vec<u8> = Vec.with_capacity<u8>(10)
+    out.push(tag)
+    for k in 1..10u64 {
+        out.push(((tag.to_u64() * 17 + k) & 255).to_u8())
+    }
+    out
+}
+
+priv fn close_opt_log(move slot: Option<CommitLog>) needs { std.sys.Fs } {
+    match move slot {
+        .Some(l) => CommitLog.close_quiet(move l)
+        .None => ()
+    }
+}
+
+priv fn put_opt_log(mut slot: Option<CommitLog>, move log: CommitLog) needs { std.sys.Fs } {
+    let old: Option<CommitLog> = std.mem.replace(mut slot, .Some(move log))
+    close_opt_log(move old)
+}
+
+priv fn inject_torn_tail(dir: str, active_base: u64, next_off: u64, torn_mode: u8) needs { std.sys.Fs } fails { Error } {
+    let lp: str = segment_log_path(dir, active_base)
+    let ip: str = segment_index_path(dir, active_base)
+    if torn_mode == 1u8 {
+        let raw: Vec<u8> = try { std.sys.Fs.read(lp)? } catch { e => fail wrap_io(e) }
+        raw.push_bytes(b"\x00\x00\x00\x00\x05")
+        try { std.sys.Fs.write(lp, raw)? } catch { e => fail wrap_io(e) }
+        try { std.sys.Fs.remove(ip)? } catch { e => fail wrap_io(e) }
+    } else if torn_mode == 2u8 {
+        let full: Vec<u8> = encode_record(next_off, b"unfinished-payload-bytes")
+        let raw: Vec<u8> = try { std.sys.Fs.read(lp)? } catch { e => fail wrap_io(e) }
+        raw.push_bytes(full.view_of()[0..(RECORD_HEADER_LEN + 4)])
+        try { std.sys.Fs.write(lp, raw)? } catch { e => fail wrap_io(e) }
+    }
+}
+
+priv fn replay_history_in_fs(history: Vec<LogAction>) -> LogState needs { std.sys.Fs } fails { Error } {
+    let dir: str = "/sut"
+    let cfg: Config = Config.default()
+        .with_segment_max_bytes(40)
+        .with_index_interval_bytes(20)
+    let slot: Option<CommitLog> = .Some(CommitLog.open(dir, cfg)?)
+    defer close_opt_log(move slot)
+    let recovery_intact: bool = true
+
+    for i in 0..history.len() {
+        let act: LogAction = history[i]
+        let prev: Option<CommitLog> = std.mem.replace(mut slot, .None)
+        let .Some(log) = move prev else {
+            fail Error.InvalidConfig { reason: "missing log handle" }
+        }
+        match act {
+            .Append { tag } => {
+                let expected_off: u64 = log.next_offset()
+                let p: Vec<u8> = tag_payload(tag)
+                let res: Result<u64, Error> = try { .Ok(log.append(p.view_of())?) } catch { e => .Err(e) }
+                put_opt_log(mut slot, move log)
+                match res {
+                    .Ok(got_off) => {
+                        if got_off != expected_off {
+                            fail Error.InvalidOffset { offset: got_off, reason: "assigned offset mismatch" }
+                        }
+                    }
+                    .Err(e) => fail e
+                }
+            }
+            .Truncate { target } => {
+                let res: Result<(), Error> = try { log.truncate_to(target)?; .Ok(()) } catch { e => .Err(e) }
+                put_opt_log(mut slot, move log)
+                match res {
+                    .Ok(_) => ()
+                    .Err(e) => fail e
+                }
+            }
+            .Recover { torn_mode } => {
+                let before_next: u64 = log.next_offset()
+                let bases: Vec<u64> = log.segment_base_offsets()
+                let active_base: u64 = bases[bases.len() - 1]
+                CommitLog.close(move log)?
+                inject_torn_tail(dir, active_base, before_next, torn_mode)?
+                let reopened: CommitLog = CommitLog.open(dir, cfg)?
+                if reopened.next_offset() != before_next {
+                    recovery_intact = false
+                }
+                put_opt_log(mut slot, move reopened)
+            }
+        }
+    }
+
+    // Observe concrete log state via real reads, range read, and offset lookup
+    let final_opt: Option<CommitLog> = std.mem.replace(mut slot, .None)
+    let .Some(log) = move final_opt else {
+        fail Error.InvalidConfig { reason: "missing final log handle" }
+    }
+    defer CommitLog.close_quiet(move log)
+
+    let next_off: u64 = log.next_offset()
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(next_off)
+    let records: Vec<u8> = Vec.with_capacity<u8>(next_off)
+    let range: Vec<Record> = log.read_range(0, next_off + 1, 0)?
+    if range.len() != next_off {
+        fail Error.CorruptRecord { offset: 0, position: 0, reason: "range read count mismatch" }
+    }
+    for off in 0..next_off {
+        let rec: Record = log.read(off)?
+        let loc: Option<OffsetLocation> = log.lookup_offset(off)?
+        if loc is .None || rec != range[off] || rec.payload.is_empty() {
+            fail Error.CorruptRecord { offset: off, position: 0, reason: "point read or lookup mismatch" }
+        }
+        let tag: u8 = rec.payload[0]
+        if rec.payload != tag_payload(tag) {
+            fail Error.CorruptRecord { offset: off, position: 0, reason: "payload bytes corrupted" }
+        }
+        offsets.push(rec.offset)
+        records.push(tag)
+    }
+    LogState { next_offset: next_off, offsets, records, recovery_intact }
+}
+
+priv fn replay_history_on_commit_log(history: Vec<LogAction>) -> Result<LogState, Error> {
+    provide { std.sys.MemFs } {
+        try {
+            .Ok(replay_history_in_fs(history)?)
+        } catch {
+            e => .Err(e)
+        }
+    }
+}
+
+impl verify.Sut<LogState, LogAction> for CommitLogSut {
+    fn reset(mut sut: Self) {
+        sut.history.clear()
+        sut.observed = LogState { next_offset: 0, offsets: [], records: [], recovery_intact: true }
+    }
+
+    fn apply(mut sut: Self, a: LogAction) fails { verify.Refused } {
+        sut.history.push(a)
+        match replay_history_on_commit_log(sut.history) {
+            .Ok(st) => { sut.observed = st }
+            .Err(_) => {
+                let _ = try sut.history.pop()
+                fail verify.Refused {}
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> LogState {
+        sut.observed.clone()
+    }
+}
+
+priv fn run_property_trial(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error } {
+    let seg_max: u64 = t.uint_span(28, 120)
+    let idx_int: u64 = t.uint_span(0, 64)
+    let steps: u64 = t.uint_span(1, 28)
+    let dir: str = "/prop"
+    let cfg: Config = Config.default()
+        .with_segment_max_bytes(seg_max)
+        .with_index_interval_bytes(idx_int)
+    let slot: Option<CommitLog> = .Some(CommitLog.open(dir, cfg)?)
+    defer close_opt_log(move slot)
+    let oracle: Vec<Vec<u8>> = []
+    let ok: bool = true
+
+    for _ in 0..steps {
+        let op: u64 = t.pick(10)
+        let prev: Option<CommitLog> = std.mem.replace(mut slot, .None)
+        let .Some(log) = move prev else { return false }
+
+        if op < 6 {
+            let payload: Vec<u8> = t.bytes(48)
+            let res: Result<u64, Error> = try { .Ok(log.append(payload.view_of())?) } catch { e => .Err(e) }
+            put_opt_log(mut slot, move log)
+            match res {
+                .Ok(off) => {
+                    if off != oracle.len() { ok = false; break }
+                    oracle.push(payload)
+                }
+                .Err(e) => fail e
+            }
+        } else if op < 8 {
+            let target: u64 = t.uint_span(0, oracle.len())
+            let res: Result<(), Error> = try { log.truncate_to(target)?; .Ok(()) } catch { e => .Err(e) }
+            put_opt_log(mut slot, move log)
+            match res {
+                .Ok(_) => { oracle.truncate(target) }
+                .Err(e) => fail e
+            }
+        } else {
+            let torn: u8 = t.pick(3).to_u8()
+            let bases: Vec<u64> = log.segment_base_offsets()
+            let active_base: u64 = bases[bases.len() - 1]
+            CommitLog.close(move log)?
+            inject_torn_tail(dir, active_base, oracle.len(), torn)?
+            let reopened: CommitLog = CommitLog.open(dir, cfg)?
+            let matches: bool = reopened.next_offset() == oracle.len()
+            put_opt_log(mut slot, move reopened)
+            if !matches { ok = false; break }
+        }
+
+        // Check invariants after every step
+        let cur: Option<CommitLog> = std.mem.replace(mut slot, .None)
+        let .Some(chk) = move cur else { return false }
+        let step_res: Result<bool, Error> = try {
+            let valid: bool = chk.earliest_offset() == 0 && chk.next_offset() == oracle.len() && chk.len() == oracle.len()
+            if valid && oracle.len() > 0 {
+                let probe: u64 = t.pick(oracle.len())
+                let rec: Record = chk.read(probe)?
+                let loc: Option<OffsetLocation> = chk.lookup_offset(probe)?
+                if rec.offset != probe || rec.payload != oracle[probe] || loc is .None {
+                    valid = false
+                }
+            }
+            .Ok(valid)
+        } catch {
+            e => .Err(e)
+        }
+        put_opt_log(mut slot, move chk)
+        match step_res {
+            .Ok(valid) => { if !valid { ok = false; break } }
+            .Err(e) => fail e
+        }
+    }
+
+    if ok {
+        let final_opt: Option<CommitLog> = std.mem.replace(mut slot, .None)
+        let .Some(log) = move final_opt else { return false }
+        defer CommitLog.close_quiet(move log)
+        let all: Vec<Record> = log.read_range(0, oracle.len() + 1, 0)?
+        if all.len() != oracle.len() {
+            ok = false
+        } else {
+            for i in 0..oracle.len() {
+                if all[i].offset != i || all[i].payload != oracle[i] {
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+
+    ok
+}
+
+test "verify.spec explore proves commit log model invariants and mutation gate catches broken truncation" {
+    let sp = verify.spec<LogModel, LogState, LogAction>(LogModel { max_len: 4 })
+    let explored = sp.try_explore(.{ name: "commit_log_model", deadlock: true })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() == 31
+
+    // Mutation gate: broken truncation must violate the len-next-offset-mismatch invariant
+    let mutant = verify.spec<BrokenTruncateModel, LogState, LogAction>(BrokenTruncateModel { max_len: 3 })
+        .try_explore(.{ name: "commit_log_mutant", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "broken_truncate",
+            mutant,
+            op: .Some("log"),
+            kind: .Some(.Custom("len-next-offset-mismatch")),
+        ),
+    ])
+}
+
+test "verify.spec conform proves real CommitLog matches model across every reachable transition" {
+    let sp = verify.spec<LogModel, LogState, LogAction>(LogModel { max_len: 3 })
+    let space = sp.explore(.{ name: "commit_log_conform", deadlock: true })
+    let sut: CommitLogSut = CommitLogSut {
+        history: [],
+        observed: LogState { next_offset: 0, offsets: [], records: [], recovery_intact: true },
+    }
+    sp.conform(space, mut sut, .{ name: "commit_log_conform" })
+}
+
+test "verify.property randomized append, roll, lookup, truncate, and torn-tail recovery match oracle" {
+    verify.property(seed: 2026, trials: 60) { mut t =>
+        let outcome: Result<bool, Error> = provide { std.sys.MemFs } {
+            try {
+                .Ok(run_property_trial(mut t)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        outcome is .Ok(true)
+    }
+}

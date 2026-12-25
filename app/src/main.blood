@@ -1,0 +1,161 @@
+namespace nomak
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))?
+}
+
+priv fn usage_text() -> str {
+    """
+    nomak - Kafka-compatible commit log broker in Blood (Milestone 1: segmented commit log)
+
+    Usage:
+      nomak                                    Run in-memory commit log demo
+      nomak demo                               Run in-memory commit log demo
+      nomak info <dir>                         Open/recover log and print metadata
+      nomak append <dir> <payload>             Append a record and print assigned offset
+      nomak read <dir> <offset>                Read and verify a single record
+      nomak range <dir> <start> <max_records>  Read a range of records
+      nomak truncate <dir> <target_offset>     Truncate log to target_offset
+      nomak help                               Show this help message
+    """
+}
+
+/// Self-contained in-memory demonstration of Milestone 1 commit log capabilities.
+priv fn run_demo() -> str fails { nomak.storage.Error } {
+    provide { std.sys.MemFs } {
+        let dir: str = "/demo"
+        let cfg: nomak.storage.Config = nomak.storage.Config.default()
+            .with_segment_max_bytes(64)
+            .with_index_interval_bytes(32)
+        let active_base: u64 = 0
+        {
+            let log: nomak.storage.CommitLog = nomak.storage.CommitLog.open(dir, cfg)?
+            defer nomak.storage.CommitLog.close_quiet(move log)
+            let _ = log.append(b"event-0")?
+            let _ = log.append(b"event-1")?
+            let _ = log.append(b"event-2")?
+            let _ = log.append(b"event-3")?
+            let _ = log.append(b"event-4")?
+            let bases: Vec<u64> = log.segment_base_offsets()
+            active_base = bases[bases.len() - 1]
+        }
+
+        // Simulate a torn trailing write before reopening
+        let active_lp: str = nomak.storage.segment_log_path(dir, active_base)
+        let raw: Vec<u8> = try { std.sys.Fs.read(active_lp)? } catch {
+            e => fail nomak.storage.Error.Io { kind: e.kind, path: e.path }
+        }
+        raw.push_bytes(b"\x00\x00\x00\x00\x05torn")
+        try { std.sys.Fs.write(active_lp, raw)? } catch {
+            e => fail nomak.storage.Error.Io { kind: e.kind, path: e.path }
+        }
+
+        let log: nomak.storage.CommitLog = nomak.storage.CommitLog.open(dir, cfg)?
+        defer nomak.storage.CommitLog.close_quiet(move log)
+        let truncated: u64 = log.recovered_truncated_bytes()
+        let segs_before: u64 = log.segment_count()
+        let rec3: nomak.storage.Record = log.read(3)?
+        let text3: str = std.text.from_utf8_lossy(rec3.payload.view_of())
+
+        log.truncate_to(3)?
+        let next_after: u64 = log.next_offset()
+        let segs_after: u64 = log.segment_count()
+
+        "nomak M1 commit log demo: recovered 5 records across $segs_before segments (truncated ${truncated}B torn tail), read[3]=\"$text3\", after truncate_to(3): next_offset=$next_after segments=$segs_after"
+    }
+}
+
+priv fn parse_u64_arg(raw: str) -> u64 fails { nomak.storage.Error } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail nomak.storage.Error.InvalidConfig { reason: "invalid integer argument: $raw" }
+        std.Overflow { .. } => fail nomak.storage.Error.InvalidConfig { reason: "integer overflow: $raw" }
+    }
+}
+
+priv fn format_bases(bases: Vec<u64>) -> str {
+    let out: str = "["
+    for i in 0..bases.len() {
+        if i > 0 { out.push(", ") }
+        out.push("${bases[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, nomak.storage.Error } {
+    if args.is_empty() || args[0] == "demo" {
+        print_line(run_demo()?)?
+        return 0
+    }
+    let cmd: str = args[0].clone()
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        print_line(usage_text())?
+        return 0
+    }
+    let cfg: nomak.storage.Config = nomak.storage.Config.default()
+    if cmd == "info" && args.len() == 2 {
+        let log: nomak.storage.CommitLog = nomak.storage.CommitLog.open(args[1], cfg)?
+        defer nomak.storage.CommitLog.close_quiet(move log)
+        let bases: str = format_bases(log.segment_base_offsets())
+        print_line("dir=${args[1]} earliest=${log.earliest_offset()} next=${log.next_offset()} records=${log.len()} segments=${log.segment_count()} bases=$bases")?
+        return 0
+    }
+    if cmd == "append" && args.len() == 3 {
+        let log: nomak.storage.CommitLog = nomak.storage.CommitLog.open(args[1], cfg)?
+        defer nomak.storage.CommitLog.close_quiet(move log)
+        let off: u64 = log.append(std.bytes.of_str(args[2]))?
+        log.sync()?
+        print_line("$off")?
+        return 0
+    }
+    if cmd == "read" && args.len() == 3 {
+        let off: u64 = parse_u64_arg(args[2])?
+        let log: nomak.storage.CommitLog = nomak.storage.CommitLog.open(args[1], cfg)?
+        defer nomak.storage.CommitLog.close_quiet(move log)
+        let rec: nomak.storage.Record = log.read(off)?
+        let text: str = std.text.from_utf8_lossy(rec.payload.view_of())
+        print_line("${rec.offset}: $text")?
+        return 0
+    }
+    if cmd == "range" && args.len() == 4 {
+        let start: u64 = parse_u64_arg(args[2])?
+        let max_records: u64 = parse_u64_arg(args[3])?
+        let log: nomak.storage.CommitLog = nomak.storage.CommitLog.open(args[1], cfg)?
+        defer nomak.storage.CommitLog.close_quiet(move log)
+        let recs: Vec<nomak.storage.Record> = log.read_range(start, max_records, 0)?
+        for rec in recs {
+            let text: str = std.text.from_utf8_lossy(rec.payload.view_of())
+            print_line("${rec.offset}: $text")?
+        }
+        return 0
+    }
+    if cmd == "truncate" && args.len() == 3 {
+        let target: u64 = parse_u64_arg(args[2])?
+        let log: nomak.storage.CommitLog = nomak.storage.CommitLog.open(args[1], cfg)?
+        defer nomak.storage.CommitLog.close_quiet(move log)
+        log.truncate_to(target)?
+        log.sync()?
+        print_line("truncated to $target")?
+        return 0
+    }
+    std.sys.Stdio.eprintln(usage_text())
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    try {
+        dispatch(args)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("nomak io error ($kind) on $path")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("nomak error: $e")
+            1
+        }
+    }
+}

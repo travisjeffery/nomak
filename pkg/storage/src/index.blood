@@ -1,0 +1,253 @@
+namespace nomak.storage
+
+/// Fixed size of a Kafka-compatible sparse offset index entry in bytes:
+/// `[relative_offset: u32 BE (4B)][file_position: u32 BE (4B)]`.
+pub const OFFSET_INDEX_ENTRY_LEN: u64 = 8
+
+/// One entry in a segment's sparse offset index.
+@derive(Copy, Eq)
+pub struct IndexEntry {
+    pub relative_offset: u32
+    pub position: u32
+}
+
+/// Sparse offset index backed by an on-disk `.index` file.
+///
+/// Entries are stored in strictly increasing `relative_offset` order and non-decreasing
+/// `position` order. `lookup` binary-searches for the largest indexed position whose
+/// offset is `<= target_offset`, providing a floor position for sequential scanning in
+/// the corresponding `.log` segment file.
+pub linear struct OffsetIndex {
+    priv path: str
+    priv base_offset: u64
+    priv entries: Vec<IndexEntry>
+    priv fd: std.os.Fd
+}
+
+/// Opens or creates an `.index` file for `base_offset`, truncating any partial trailing
+/// entry and validating entry ordering.
+pub fn OffsetIndex.open(path: str, base_offset: u64) -> OffsetIndex needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read_res: Result<u64, Error> = try {
+        .Ok(read_whole_fd(fd, mut raw)?)
+    } catch {
+        e => .Err(e)
+    }
+    match read_res {
+        .Err(e) => {
+            close_fd_quiet(move fd)
+            fail e
+        }
+        .Ok(_) => ()
+    }
+
+    let raw_len: u64 = raw.len()
+    let valid_len: u64 = (raw_len / OFFSET_INDEX_ENTRY_LEN) * OFFSET_INDEX_ENTRY_LEN
+    let entries: Vec<IndexEntry> = Vec.with_capacity<IndexEntry>(valid_len / OFFSET_INDEX_ENTRY_LEN)
+    let data: [u8] = raw.view_of()
+    let needs_rewrite: bool = valid_len != raw_len
+    let pos: u64 = 0
+    while pos < valid_len {
+        let rel: u32 = std.bytes.load_u32_be(data, pos)
+        let file_pos: u32 = std.bytes.load_u32_be(data, pos + 4)
+        if entries.len() > 0 {
+            let prev: IndexEntry = entries[entries.len() - 1]
+            if rel <= prev.relative_offset || file_pos < prev.position {
+                // Malformed or non-monotonic index tail: stop here and rewrite cleanly.
+                needs_rewrite = true
+                break
+            }
+        }
+        entries.push(IndexEntry { relative_offset: rel, position: file_pos })
+        pos += OFFSET_INDEX_ENTRY_LEN
+    }
+
+    let idx: OffsetIndex = OffsetIndex { path: path.clone(), base_offset, entries, fd }
+    if needs_rewrite {
+        let rw: Result<(), Error> = try {
+            idx.rewrite()?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        match rw {
+            .Ok(_) => ()
+            .Err(e) => {
+                OffsetIndex.close_quiet(move idx)
+                fail e
+            }
+        }
+    }
+    idx
+}
+
+pub fn OffsetIndex.len(idx: OffsetIndex) -> u64 {
+    idx.entries.len()
+}
+
+pub fn OffsetIndex.is_empty(idx: OffsetIndex) -> bool {
+    idx.entries.is_empty()
+}
+
+pub fn OffsetIndex.base_offset(idx: OffsetIndex) -> u64 {
+    idx.base_offset
+}
+
+pub fn OffsetIndex.path(idx: OffsetIndex) -> view str {
+    idx.path
+}
+
+pub fn OffsetIndex.last_entry(idx: OffsetIndex) -> Option<IndexEntry> {
+    if idx.entries.is_empty() {
+        .None
+    } else {
+        .Some(idx.entries[idx.entries.len() - 1])
+    }
+}
+
+pub fn OffsetIndex.entry_at(idx: OffsetIndex, i: u64) -> Option<IndexEntry> {
+    if i < idx.entries.len() {
+        .Some(idx.entries[i])
+    } else {
+        .None
+    }
+}
+
+/// Appends a mapping from absolute `offset` to byte `position` in the segment `.log`.
+/// Ignores non-increasing relative offsets (idempotent for duplicate calls).
+pub fn OffsetIndex.append(mut idx: OffsetIndex, offset: u64, position: u64) needs { std.sys.Fs } fails { Error } {
+    if offset < idx.base_offset {
+        fail Error.InvalidOffset { offset, reason: "offset precedes index base_offset" }
+    }
+    let rel64: u64 = offset - idx.base_offset
+    if rel64 > 4_294_967_295 || position > 4_294_967_295 {
+        fail Error.InvalidOffset { offset, reason: "index entry exceeds 32-bit range" }
+    }
+    let rel: u32 = rel64.to_u32()
+    let pos: u32 = position.to_u32()
+    if idx.entries.len() > 0 {
+        let last: IndexEntry = idx.entries[idx.entries.len() - 1]
+        if rel <= last.relative_offset {
+            return
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(OFFSET_INDEX_ENTRY_LEN)
+    buf.push_u32_be(rel)
+    buf.push_u32_be(pos)
+    let write_pos: u64 = idx.entries.len() * OFFSET_INDEX_ENTRY_LEN
+    write_all_at(idx.fd, write_pos, buf.view_of())?
+    idx.entries.push(IndexEntry { relative_offset: rel, position: pos })
+}
+
+/// Binary-searches for the largest indexed entry whose offset is `<= target_offset`.
+pub fn OffsetIndex.lookup_entry(idx: OffsetIndex, target_offset: u64) -> Option<IndexEntry> {
+    if idx.entries.is_empty() || target_offset < idx.base_offset {
+        return .None
+    }
+    let rel64: u64 = target_offset - idx.base_offset
+    let target_rel: u32 = if rel64 > 4_294_967_295 { 4_294_967_295u32 } else { rel64.to_u32() }
+    if target_rel < idx.entries[0].relative_offset {
+        return .None
+    }
+    // Binary search for largest index `lo` with `entries[lo].relative_offset <= target_rel`.
+    let lo: u64 = 0
+    let hi: u64 = idx.entries.len()
+    while lo + 1 < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if idx.entries[mid].relative_offset <= target_rel {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    .Some(idx.entries[lo])
+}
+
+/// Returns the floor byte position in the `.log` file for `target_offset` (`0` if none precedes it).
+pub fn OffsetIndex.lookup(idx: OffsetIndex, target_offset: u64) -> u64 {
+    match idx.lookup_entry(target_offset) {
+        .Some(e) => e.position.to_u64()
+        .None => 0
+    }
+}
+
+/// Removes all index entries with absolute offset `>= keep_below_offset` and updates the file.
+pub fn OffsetIndex.truncate_from(mut idx: OffsetIndex, keep_below_offset: u64) needs { std.sys.Fs } fails { Error } {
+    if keep_below_offset <= idx.base_offset {
+        idx.clear()?
+        return
+    }
+    let keep_rel64: u64 = keep_below_offset - idx.base_offset
+    let keep_count: u64 = 0
+    while keep_count < idx.entries.len() {
+        if idx.entries[keep_count].relative_offset.to_u64() >= keep_rel64 {
+            break
+        }
+        keep_count += 1
+    }
+    if keep_count == idx.entries.len() {
+        return
+    }
+    idx.entries.truncate(keep_count)
+    let new_byte_len: u64 = keep_count * OFFSET_INDEX_ENTRY_LEN
+    try {
+        std.sys.Fs.truncate(idx.fd, new_byte_len)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Empties the index in memory and truncates the backing `.index` file to zero bytes.
+pub fn OffsetIndex.clear(mut idx: OffsetIndex) needs { std.sys.Fs } fails { Error } {
+    idx.entries.clear()
+    try {
+        std.sys.Fs.truncate(idx.fd, 0)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+priv fn OffsetIndex.rewrite(mut idx: OffsetIndex) needs { std.sys.Fs } fails { Error } {
+    let total_bytes: u64 = idx.entries.len() * OFFSET_INDEX_ENTRY_LEN
+    try {
+        std.sys.Fs.truncate(idx.fd, 0)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if total_bytes > 0 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+        for i in 0..idx.entries.len() {
+            let e: IndexEntry = idx.entries[i]
+            buf.push_u32_be(e.relative_offset)
+            buf.push_u32_be(e.position)
+        }
+        write_all_at(idx.fd, 0, buf.view_of())?
+    }
+}
+
+pub fn OffsetIndex.sync(idx: OffsetIndex) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.sync(idx.fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+pub fn OffsetIndex.close(move idx: OffsetIndex) needs { std.sys.Fs } fails { Error } {
+    let OffsetIndex { fd, .. } = move idx
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+pub fn OffsetIndex.close_quiet(move idx: OffsetIndex) needs { std.sys.Fs } {
+    let OffsetIndex { fd, .. } = move idx
+    close_fd_quiet(move fd)
+}

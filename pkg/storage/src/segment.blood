@@ -1,0 +1,458 @@
+namespace nomak.storage
+
+pub const LOG_SUFFIX: str = ".log"
+pub const INDEX_SUFFIX: str = ".index"
+
+/// Formats a base offset as a 20-digit zero-padded Kafka-style segment filename stem.
+pub fn format_base_offset(offset: u64) -> str {
+    let digits: str = "$offset"
+    if digits.len() >= 20 {
+        return digits
+    }
+    let out: str = ""
+    let pad: u64 = 20 - digits.len()
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(digits)
+    out
+}
+
+/// Returns the `.log` file path for a segment with `base_offset` inside `dir`.
+pub fn segment_log_path(dir: str, base_offset: u64) -> str {
+    std.path.join(dir, "${format_base_offset(base_offset)}$LOG_SUFFIX")
+}
+
+/// Returns the `.index` file path for a segment with `base_offset` inside `dir`.
+pub fn segment_index_path(dir: str, base_offset: u64) -> str {
+    std.path.join(dir, "${format_base_offset(base_offset)}$INDEX_SUFFIX")
+}
+
+/// Parses the base offset from a segment filename like `00000000000000000000.log`.
+pub fn parse_log_filename(name: str) -> Option<u64> {
+    if !name.ends_with(LOG_SUFFIX) {
+        return .None
+    }
+    let stem_len: u64 = name.len() - LOG_SUFFIX.len()
+    if stem_len == 0 {
+        return .None
+    }
+    for i in 0..stem_len {
+        let b: u8 = name.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let stem: view str = name[0..stem_len]
+    try {
+        .Some(std.num.parse_u64(stem)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// A single append-only commit log segment (`<base_offset>.log`) paired with its
+/// sparse offset index (`<base_offset>.index`).
+pub linear struct Segment {
+    pub base_offset: u64
+    priv next_offset: u64
+    priv size_bytes: u64
+    priv bytes_since_last_index: u64
+    priv index_interval_bytes: u64
+    priv max_record_bytes: u64
+    priv recovered_truncated_bytes: u64
+    priv log_path: str
+    priv index_path: str
+    priv log_fd: std.os.Fd
+    priv index: OffsetIndex
+}
+
+/// Opens or creates a segment for `base_offset` in `dir`, scanning the `.log` file
+/// to rebuild the sparse `.index` and truncating any torn or corrupt trailing record.
+pub fn Segment.open(dir: str, base_offset: u64, config: Config) -> Segment needs { std.sys.Fs } fails { Error } {
+    config.validate()?
+    let log_path: str = segment_log_path(dir, base_offset)
+    let index_path: str = segment_index_path(dir, base_offset)
+
+    let log_fd: std.os.Fd = try {
+        std.sys.Fs.open(log_path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let idx_res: Result<OffsetIndex, Error> = try {
+        .Ok(OffsetIndex.open(index_path, base_offset)?)
+    } catch {
+        e => .Err(e)
+    }
+    let index: OffsetIndex = match move idx_res {
+        .Ok(v) => v
+        .Err(e) => {
+            close_fd_quiet(move log_fd)
+            fail e
+        }
+    }
+
+    let seg: Segment = Segment {
+        base_offset,
+        next_offset: base_offset,
+        size_bytes: 0,
+        bytes_since_last_index: 0,
+        index_interval_bytes: config.index_interval_bytes,
+        max_record_bytes: config.max_record_bytes,
+        recovered_truncated_bytes: 0,
+        log_path,
+        index_path,
+        log_fd,
+        index,
+    }
+
+    let rec_res: Result<(), Error> = try {
+        seg.recover()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match rec_res {
+        .Ok(_) => seg
+        .Err(e) => {
+            Segment.close_quiet(move seg)
+            fail e
+        }
+    }
+}
+
+/// Scans the `.log` file from byte 0, rebuilding the sparse offset index and
+/// truncating any torn or corrupt trailing bytes.
+priv fn Segment.recover(mut seg: Segment) needs { std.sys.Fs } fails { Error } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let file_len: u64 = read_whole_fd(seg.log_fd, mut raw)?
+    seg.index.clear()?
+
+    let data: [u8] = raw.view_of()
+    let pos: u64 = 0
+    let next_off: u64 = seg.base_offset
+    let since_idx: u64 = 0
+    let had_torn_tail: bool = false
+
+    while pos < file_len {
+        if file_len - pos < RECORD_HEADER_LEN {
+            had_torn_tail = true
+            break
+        }
+        let hdr: RecordHeader = decode_header_at(data, pos)?
+        let plen: u64 = hdr.payload_len.to_u64()
+        let payload_start: u64 = pos + RECORD_HEADER_LEN
+        if plen > seg.max_record_bytes || plen > file_len - payload_start {
+            had_torn_tail = true
+            break
+        }
+        if hdr.offset != next_off {
+            had_torn_tail = true
+            break
+        }
+        let payload_end: u64 = payload_start + plen
+        let actual_crc: u32 = compute_record_crc(hdr.offset, data[payload_start..payload_end])
+        if actual_crc != hdr.crc {
+            had_torn_tail = true
+            break
+        }
+        if pos == 0 || since_idx >= seg.index_interval_bytes {
+            seg.index.append(hdr.offset, pos)?
+            since_idx = 0
+        }
+        let flen: u64 = RECORD_HEADER_LEN + plen
+        pos += flen
+        since_idx += flen
+        next_off += 1
+    }
+
+    if had_torn_tail {
+        try {
+            std.sys.Fs.truncate(seg.log_fd, pos)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        seg.recovered_truncated_bytes = file_len - pos
+        seg.sync()?
+    } else {
+        seg.recovered_truncated_bytes = 0
+    }
+
+    seg.size_bytes = pos
+    seg.next_offset = next_off
+    seg.bytes_since_last_index = since_idx
+}
+
+pub fn Segment.base_offset(seg: Segment) -> u64 {
+    seg.base_offset
+}
+
+pub fn Segment.next_offset(seg: Segment) -> u64 {
+    seg.next_offset
+}
+
+pub fn Segment.size_bytes(seg: Segment) -> u64 {
+    seg.size_bytes
+}
+
+pub fn Segment.is_empty(seg: Segment) -> bool {
+    seg.next_offset == seg.base_offset
+}
+
+pub fn Segment.index_len(seg: Segment) -> u64 {
+    seg.index.len()
+}
+
+pub fn Segment.recovered_truncated_bytes(seg: Segment) -> u64 {
+    seg.recovered_truncated_bytes
+}
+
+pub fn Segment.log_path(seg: Segment) -> view str {
+    seg.log_path
+}
+
+pub fn Segment.index_path(seg: Segment) -> view str {
+    seg.index_path
+}
+
+/// Appends one payload to the segment, returning its assigned offset.
+pub fn Segment.append(mut seg: Segment, payload: [u8], sync_after: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    if payload.len() > seg.max_record_bytes {
+        fail Error.RecordTooLarge { size: payload.len(), max: seg.max_record_bytes }
+    }
+    let offset: u64 = seg.next_offset
+    let pos: u64 = seg.size_bytes
+    let flen: u64 = frame_size(payload.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(flen)
+    encode_record_into(offset, payload, mut buf)
+    write_all_at(seg.log_fd, pos, buf.view_of())?
+
+    if pos == 0 || seg.bytes_since_last_index >= seg.index_interval_bytes {
+        seg.index.append(offset, pos)?
+        seg.bytes_since_last_index = 0
+    }
+
+    seg.size_bytes = pos + flen
+    seg.bytes_since_last_index += flen
+    seg.next_offset = offset + 1
+
+    if sync_after {
+        seg.sync()?
+    }
+    offset
+}
+
+/// Uses the sparse offset index and sequential header scanning to find the exact byte
+/// position of `target_offset` in this segment's `.log` file.
+pub fn Segment.lookup_position(seg: Segment, target_offset: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if target_offset < seg.base_offset || target_offset >= seg.next_offset {
+        return .None
+    }
+    let pos: u64 = seg.index.lookup(target_offset)
+    let hdr_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RECORD_HEADER_LEN)
+    while pos < seg.size_bytes {
+        hdr_buf.clear()
+        let got: u64 = read_up_to_at(seg.log_fd, pos, RECORD_HEADER_LEN, mut hdr_buf)?
+        if got < RECORD_HEADER_LEN {
+            fail Error.CorruptRecord { offset: target_offset, position: pos, reason: "unexpected eof reading record header" }
+        }
+        let hdr: RecordHeader = decode_header_at(hdr_buf.view_of(), 0)?
+        let flen: u64 = frame_size(hdr.payload_len.to_u64())
+        if flen > seg.size_bytes - pos {
+            fail Error.CorruptRecord { offset: hdr.offset, position: pos, reason: "record frame exceeds segment size" }
+        }
+        if hdr.offset == target_offset {
+            return .Some(pos)
+        }
+        if hdr.offset > target_offset {
+            return .None
+        }
+        pos += flen
+    }
+    .None
+}
+
+/// Reads and CRC-32C verifies a single record starting at byte position `pos`.
+priv fn Segment.read_record_at_pos(seg: Segment, pos: u64, expected_offset: u64) -> (Record, u64) needs { std.sys.Fs } fails { Error } {
+    let hdr_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RECORD_HEADER_LEN)
+    let got_hdr: u64 = read_up_to_at(seg.log_fd, pos, RECORD_HEADER_LEN, mut hdr_buf)?
+    if got_hdr < RECORD_HEADER_LEN {
+        fail Error.CorruptRecord { offset: expected_offset, position: pos, reason: "unexpected eof reading record header" }
+    }
+    let hdr: RecordHeader = decode_header_at(hdr_buf.view_of(), 0)?
+    if hdr.offset != expected_offset {
+        fail Error.CorruptRecord { offset: expected_offset, position: pos, reason: "record offset mismatch" }
+    }
+    let plen: u64 = hdr.payload_len.to_u64()
+    let payload_start: u64 = pos + RECORD_HEADER_LEN
+    if plen > seg.size_bytes - payload_start {
+        fail Error.CorruptRecord { offset: expected_offset, position: pos, reason: "record payload exceeds segment size" }
+    }
+    let payload_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plen)
+    let got_body: u64 = read_up_to_at(seg.log_fd, payload_start, plen, mut payload_buf)?
+    if got_body < plen {
+        fail Error.CorruptRecord { offset: expected_offset, position: pos, reason: "unexpected eof reading record payload" }
+    }
+    let actual_crc: u32 = compute_record_crc(hdr.offset, payload_buf.view_of())
+    if actual_crc != hdr.crc {
+        fail Error.CorruptRecord { offset: expected_offset, position: pos, reason: "crc32c mismatch" }
+    }
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move payload_buf)
+    (Record { offset: hdr.offset, payload }, payload_start + plen)
+}
+
+/// Reads and verifies the record at `offset` within this segment.
+pub fn Segment.read(seg: Segment, offset: u64) -> Record needs { std.sys.Fs } fails { Error } {
+    if offset < seg.base_offset || offset >= seg.next_offset {
+        fail Error.OffsetOutOfRange { requested: offset, earliest: seg.base_offset, next: seg.next_offset }
+    }
+    let .Some(pos) = seg.lookup_position(offset)? else {
+        fail Error.CorruptRecord { offset, position: 0, reason: "offset missing from segment" }
+    }
+    let (rec, _) = seg.read_record_at_pos(pos, offset)?
+    rec
+}
+
+/// Appends consecutive verified records starting at `start_offset` into `out` until
+/// `out.len() == max_records`, the segment ends, or `max_bytes` (when > 0) would be
+/// exceeded after at least one record has been collected.
+/// Returns `true` if `max_records` or `max_bytes` stopped the read before segment EOF.
+pub fn Segment.read_into(
+    seg: Segment,
+    start_offset: u64,
+    max_records: u64,
+    max_bytes: u64,
+    mut out: Vec<Record>,
+    mut bytes_read: u64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if start_offset < seg.base_offset || start_offset >= seg.next_offset || out.len() >= max_records {
+        return out.len() >= max_records
+    }
+    let .Some(start_pos) = seg.lookup_position(start_offset)? else {
+        fail Error.CorruptRecord { offset: start_offset, position: 0, reason: "offset missing from segment" }
+    }
+    let pos: u64 = start_pos
+    let cur_offset: u64 = start_offset
+    while pos < seg.size_bytes && cur_offset < seg.next_offset {
+        if out.len() >= max_records {
+            return true
+        }
+        // Peek header to enforce max_bytes before reading a record that would exceed the cap
+        // (always allow the very first record so a consumer can make progress).
+        if max_bytes > 0 && out.len() > 0 {
+            let peek: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RECORD_HEADER_LEN)
+            let got: u64 = read_up_to_at(seg.log_fd, pos, RECORD_HEADER_LEN, mut peek)?
+            if got < RECORD_HEADER_LEN {
+                fail Error.CorruptRecord { offset: cur_offset, position: pos, reason: "unexpected eof reading record header" }
+            }
+            let hdr: RecordHeader = decode_header_at(peek.view_of(), 0)?
+            let flen: u64 = frame_size(hdr.payload_len.to_u64())
+            if bytes_read + flen > max_bytes {
+                return true
+            }
+        }
+        let (rec, next_pos) = seg.read_record_at_pos(pos, cur_offset)?
+        let flen: u64 = next_pos - pos
+        bytes_read += flen
+        out.push(move rec)
+        pos = next_pos
+        cur_offset += 1
+    }
+    false
+}
+
+/// Truncates this segment in place so its `next_offset` becomes `target_offset`,
+/// removing all records with `offset >= target_offset`.
+pub fn Segment.truncate_to(mut seg: Segment, target_offset: u64) needs { std.sys.Fs } fails { Error } {
+    if target_offset < seg.base_offset || target_offset > seg.next_offset {
+        fail Error.OffsetOutOfRange { requested: target_offset, earliest: seg.base_offset, next: seg.next_offset }
+    }
+    if target_offset == seg.next_offset {
+        return
+    }
+    if target_offset == seg.base_offset {
+        try {
+            std.sys.Fs.truncate(seg.log_fd, 0)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        seg.index.clear()?
+        seg.size_bytes = 0
+        seg.next_offset = seg.base_offset
+        seg.bytes_since_last_index = 0
+        return
+    }
+    let .Some(cut_pos) = seg.lookup_position(target_offset)? else {
+        fail Error.CorruptRecord { offset: target_offset, position: 0, reason: "truncation offset missing from segment" }
+    }
+    try {
+        std.sys.Fs.truncate(seg.log_fd, cut_pos)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    seg.index.truncate_from(target_offset)?
+    seg.size_bytes = cut_pos
+    seg.next_offset = target_offset
+    seg.bytes_since_last_index = match seg.index.last_entry() {
+        .Some(e) => cut_pos - e.position.to_u64()
+        .None => cut_pos
+    }
+}
+
+pub fn Segment.sync(seg: Segment) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.sync(seg.log_fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    seg.index.sync()?
+}
+
+pub fn Segment.close(move seg: Segment) needs { std.sys.Fs } fails { Error } {
+    let Segment { log_fd, index, .. } = move seg
+    let log_res: Result<(), Error> = try {
+        std.sys.Fs.close(move log_fd)?
+        .Ok(())
+    } catch {
+        e => .Err(wrap_io(e))
+    }
+    let idx_res: Result<(), Error> = try {
+        OffsetIndex.close(move index)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match log_res {
+        .Err(e) => fail e
+        .Ok(_) => ()
+    }
+    match idx_res {
+        .Err(e) => fail e
+        .Ok(_) => ()
+    }
+}
+
+pub fn Segment.close_quiet(move seg: Segment) needs { std.sys.Fs } {
+    let Segment { log_fd, index, .. } = move seg
+    close_fd_quiet(move log_fd)
+    OffsetIndex.close_quiet(move index)
+}
+
+/// Closes both file descriptors and removes this segment's `.log` and `.index` files.
+pub fn Segment.close_and_remove(move seg: Segment) needs { std.sys.Fs } fails { Error } {
+    let log_path: str = seg.log_path.clone()
+    let index_path: str = seg.index_path.clone()
+    Segment.close(move seg)?
+    try {
+        if std.sys.Fs.exists(log_path)? {
+            std.sys.Fs.remove(log_path)?
+        }
+        if std.sys.Fs.exists(index_path)? {
+            std.sys.Fs.remove(index_path)?
+        }
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
