@@ -76,13 +76,78 @@ python3 compat/kafka-cli/run.py
 
 # Run franz-go end-to-end compatibility tests against a live nomak binary
 (cd compat/franz-go && go test -v -count=1 ./...)
+
+# Run the reproducible 3-way benchmark (Nomak vs Jocko vs Apache Kafka 4.0.2)
+python3 bench/run.py --build-jobs 8
+
+# Run host-side benchmark harness unit tests (no containers)
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s bench/tests -v
 ```
+
+## Performance & Benchmarks
+
+`nomak` includes a reproducible 3-way container benchmark harness (`bench/`) comparing **Nomak (Blood)**, **Jocko (Rust)**, and pinned **Apache Kafka 4.0.2 (Java)** using Apache Kafka 4.0.2's official `kafka-producer-perf-test.sh` and `kafka-consumer-perf-test.sh`. These numbers measure a controlled single-node harness, not production cluster performance — read the caveats below and in **[docs/benchmarks.md](docs/benchmarks.md)** before quoting any figure.
+
+**Test setup (`2026-12-25`):** AMD Ryzen 9 7950X (16 cores / 32 threads, 61 GiB RAM), Omarchy Linux `7.3.6-17-omarchy` `x86_64` (load average ~2.15–3.07), Podman `6.2.1`; release builds for Nomak (`blood 0.0.22`, commit `ab5274f`) and Jocko (`jocko 0.3.0`, `rustc 1.100.1`, commit `9187d7e`) vs pinned `apache/kafka:4.0.2` (OpenJDK `21.0.10` LTS); single-node `RF=1`, 3 partitions, `batch.size=16384`, no compression, `0 ms` initial rebalance delay; one broker at a time on a private network with **4 CPUs**, **4 GiB RAM** (swap disabled), and `tmpfs` storage; median of **3 repeats** of **200,000 records** (by end-to-end `Records/s`) after a discarded **20,000-record** warmup.
+
+### Produce
+
+| Record size | acks | System | Records/s | MB/s | Avg ms | p50 ms | p95 ms | p99 ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 B | 1 | Nomak (Blood) | 595,238 | 56.77 | 0.31 | 0 | 1 | 3 |
+| 100 B | 1 | Jocko (Rust) | 625,000 | 59.60 | 0.39 | 0 | 1 | 8 |
+| 100 B | 1 | Apache Kafka 4.0.2 (Java) | 500,000 | 47.68 | 7.28 | 5 | 16 | 17 |
+| 100 B | all | Nomak (Blood) | 511,509 | 48.78 | 0.34 | 0 | 1 | 2 |
+| 100 B | all | Jocko (Rust) | 481,928 | 45.96 | 0.31 | 0 | 1 | 5 |
+| 100 B | all | Apache Kafka 4.0.2 (Java) | 491,400 | 46.86 | 1.34 | 1 | 3 | 6 |
+| 1024 B | 1 | Nomak (Blood) | 292,826 | 285.96 | 2.76 | 0 | 14 | 20 |
+| 1024 B | 1 | Jocko (Rust) | 273,973 | 267.55 | 0.29 | 0 | 1 | 6 |
+| 1024 B | 1 | Apache Kafka 4.0.2 (Java) | 210,305 | 205.38 | 80.31 | 87 | 122 | 125 |
+| 1024 B | all | Nomak (Blood) | 268,456 | 262.16 | 0.32 | 0 | 1 | 5 |
+| 1024 B | all | Jocko (Rust) | 263,852 | 257.67 | 0.21 | 0 | 1 | 3 |
+| 1024 B | all | Apache Kafka 4.0.2 (Java) | 217,391 | 212.30 | 60.90 | 65 | 91 | 94 |
+
+### Consume
+
+Each consume cell reads 200,000 records from the topic populated by the corresponding `(Record size, acks)` produce cell. `Records/s` and `MB/s` are end-to-end (including group join and rebalance in `Rebal ms`), while `Fetch Rec/s` and `Fetch MB/s` measure steady-state fetch throughput excluding rebalance. `kafka-consumer-perf-test.sh` reports throughput and rebalance/fetch timing only (no latency percentiles).
+
+| Record size | acks | System | Records/s | MB/s | Fetch Rec/s | Fetch MB/s | Rebal ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 B | 1 | Nomak (Blood) | 578,087 | 55.13 | 1,183,538 | 112.87 | 177 |
+| 100 B | 1 | Jocko (Rust) | 623,227 | 59.44 | 1,324,874 | 126.35 | 170 |
+| 100 B | 1 | Apache Kafka 4.0.2 (Java) | 601,529 | 57.37 | 1,251,931 | 119.39 | 173 |
+| 100 B | all | Nomak (Blood) | 574,461 | 54.78 | 1,158,884 | 110.52 | 176 |
+| 100 B | all | Jocko (Rust) | 646,074 | 61.61 | 1,353,264 | 129.06 | 162 |
+| 100 B | all | Apache Kafka 4.0.2 (Java) | 603,048 | 57.51 | 1,283,410 | 122.40 | 176 |
+| 1024 B | 1 | Nomak (Blood) | 372,152 | 363.43 | 533,915 | 521.40 | 163 |
+| 1024 B | 1 | Jocko (Rust) | 496,794 | 485.15 | 859,262 | 839.12 | 170 |
+| 1024 B | 1 | Apache Kafka 4.0.2 (Java) | 447,533 | 437.04 | 734,414 | 717.20 | 175 |
+| 1024 B | all | Nomak (Blood) | 374,809 | 366.02 | 540,941 | 528.26 | 164 |
+| 1024 B | all | Jocko (Rust) | 505,348 | 493.50 | 858,876 | 838.75 | 163 |
+| 1024 B | all | Apache Kafka 4.0.2 (Java) | 456,647 | 445.94 | 753,639 | 735.98 | 173 |
+
+### Key Caveats
+
+- **Single-node, `RF=1`:** Measures a single broker's hot path rather than Raft/KRaft replication, failover, or multi-broker scaling; with one replica, `acks=all` only waits for the leader.
+- **`tmpfs` storage & `fsync`:** Removes physical disk I/O; on `acks=1` all three write to the OS page cache without per-batch `fsync`, while on `acks=all` Nomak still issues `fsync` syscalls (no-op for physical disk on `tmpfs`, unlike real disks where `acks=all` durability cost would dominate).
+- **No consume latency percentiles:** `kafka-consumer-perf-test.sh` reports throughput and rebalance/fetch durations only (no p50/p95/p99 latency).
+- **Userspace fetch path vs `sendfile`:** Nomak reads and CRC-32C-verifies each fetched batch in userspace on a single-threaded `Poll` loop rather than using zero-copy `sendfile`, explaining the 1024 B consume gap (~521–528 MB/s vs ~717–736 MB/s for Kafka and ~839 MB/s for Jocko).
+- **Rebalance overhead & bridge network:** On 200k-record runs, one-time group rebalance (~162–177 ms warm; ~944 ms on Kafka's cold group join) is comparable to fetch time (~114–381 ms), and `loadgen` runs on the same host bridge network.
+
+See **[docs/benchmarks.md](docs/benchmarks.md)** for full methodology, repeat ranges, versions, and caveats.
 
 ## Workspace Layout
 
 ```text
 ├── workspace.blood                 Blood workspace manifest (toolchain 0.0.22)
 ├── package.lock                    Pinned dependency lockfile (pkg/verify)
+├── bench/
+│   ├── compose.yml                 Isolated 3-way container stack (Nomak, Jocko, Apache Kafka 4.0.2, loadgen)
+│   ├── jocko.toml                  Jocko benchmark override (0 ms initial rebalance delay)
+│   ├── run.py                      Reproducible 3-way produce/consume benchmark runner
+│   └── tests/test_parse.py         Host-side unit tests for perf parsers, validation, and config parity
+├── docs/
+│   └── benchmarks.md               3-way benchmark methodology, measured results, and caveats
 ├── compat/
 │   ├── kafka-cli/
 │   │   ├── docker-compose.yml      Live nomak broker + pinned Apache Kafka 4.0.2 CLI tools compose stack
@@ -259,3 +324,4 @@ python3 compat/kafka-cli/run.py
 - [x] **M4 — Multi-broker Raft clustering (`pkg/raft`):** replicated cluster metadata and partition leadership via Raft consensus (`pkg/raft`), `ClusterServer` TCP reactor and cluster CLI flags, multi-node loopback election/failover/rejoin integration tests, and `pkg/verify` model-checked safety, liveness, conformance, and property proofs.
 - [x] **M5 — Kafka parity (consumer groups, offsets, admin, compression passthrough):** RecordBatch v2 zero-decompression passthrough (`gzip`/`snappy`/`lz4`/`zstd`), classic `GroupCoordinator` + persistent offsets (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`, `DescribeGroups`, `ListGroups`, `DeleteGroups`), Admin & Producer parity (`DeleteTopics`, `CreatePartitions`, `DescribeConfigs`, `AlterConfigs`, `IncrementalAlterConfigs`, `InitProducerId`, `DescribeCluster`), 23-API `ApiVersions` advertisement, loopback TCP e2e suites, and `pkg/verify` formal proofs.
 - [x] **M6 — Official Apache Kafka 4.0.2 CLI & real-client e2e compatibility:** `OffsetDelete` (API 47, v0), `broker.id` config reporting, 24-API advertisement, 12-case official Apache Kafka 4.0.2 CLI compatibility suite (`compat/kafka-cli`), and live `franz-go` end-to-end test suite (`compat/franz-go`).
+- [x] **M7 — Reproducible 3-way benchmark (Nomak vs Jocko vs Apache Kafka 4.0.2):** isolated container harness (`bench/`) driving Nomak (Blood), Jocko (Rust), and pinned Apache Kafka 4.0.2 (Java) via official `kafka-producer-perf-test.sh` and `kafka-consumer-perf-test.sh`, with measured throughput (MB/s & records/s), latency percentiles (p50/p95/p99), and caveats documented in `docs/benchmarks.md` and `README.md`.
