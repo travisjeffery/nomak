@@ -1,0 +1,112 @@
+namespace nomak.protocol
+
+/// Fixed 4-byte big-endian signed length prefix of every Kafka TCP wire frame.
+pub const FRAME_LENGTH_PREFIX_LEN: u64 = 4
+
+/// Default maximum Kafka wire frame payload size (100 MiB, matching Kafka's `socket.request.max.bytes`).
+pub const DEFAULT_MAX_FRAME_SIZE: u64 = 104_857_600
+
+/// Maximum frame payload length representable in a signed 32-bit Kafka length prefix (`i32.MAX`).
+pub const MAX_WIRE_FRAME_SIZE: u64 = 2_147_483_647
+
+/// Framing configuration controlling the maximum accepted payload length.
+@derive(Copy, Eq)
+pub struct FrameConfig {
+    pub max_frame_size: u64 = DEFAULT_MAX_FRAME_SIZE
+}
+
+/// Returns a `FrameConfig` with `DEFAULT_MAX_FRAME_SIZE`.
+pub fn FrameConfig.default() -> FrameConfig {
+    FrameConfig { max_frame_size: DEFAULT_MAX_FRAME_SIZE }
+}
+
+/// Result of inspecting a buffered TCP stream for the next size-prefixed Kafka frame.
+@derive(Copy, Eq)
+pub enum FrameStatus {
+    /// Not enough bytes are buffered yet; `needed` is the total frame size required (or 4 for the header).
+    Incomplete { needed: u64 }
+    /// A full frame is available in `buf[payload_start..payload_end]`, ending at `next_pos`.
+    Complete { payload_start: u64, payload_end: u64, next_pos: u64 }
+}
+
+priv fn effective_max_frame(max_frame_size: u64) -> u64 {
+    if max_frame_size > MAX_WIRE_FRAME_SIZE { MAX_WIRE_FRAME_SIZE } else { max_frame_size }
+}
+
+/// Encodes `[size: i32 BE][payload]` into `out`, failing closed if `payload.len() > max_frame_size`.
+pub fn encode_frame_into(payload: [u8], max_frame_size: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let limit: u64 = effective_max_frame(max_frame_size)
+    if payload.len() > limit {
+        fail Error.FrameTooLarge { size: payload.len(), max: limit }
+    }
+    out.push_u32_be(payload.len().to_u32())
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Encodes `[size: i32 BE][payload]` into a newly allocated `Vec<u8>`.
+pub fn encode_frame(payload: [u8], max_frame_size: u64) -> Vec<u8> fails { Error } {
+    let limit: u64 = effective_max_frame(max_frame_size)
+    if payload.len() > limit {
+        fail Error.FrameTooLarge { size: payload.len(), max: limit }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FRAME_LENGTH_PREFIX_LEN + payload.len())
+    encode_frame_into(payload, max_frame_size, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Inspects `buf` starting at byte 0 for a Kafka size-prefixed frame `[size: i32 BE][payload]`.
+///
+/// Fails closed immediately on negative frame sizes (`InvalidFrameSize`) or sizes exceeding
+/// `max_frame_size` (`FrameTooLarge`) as soon as the 4-byte length prefix is available, without
+/// waiting for oversized payload bytes to arrive.
+pub fn inspect_frame(buf: [u8], max_frame_size: u64) -> FrameStatus fails { Error } {
+    if buf.len() < FRAME_LENGTH_PREFIX_LEN {
+        return FrameStatus.Incomplete { needed: FRAME_LENGTH_PREFIX_LEN }
+    }
+    let raw_len: i32 = std.bytes.load_u32_be(buf, 0).to_i32()
+    if raw_len < 0 {
+        fail Error.InvalidFrameSize { size: raw_len }
+    }
+    let payload_len: u64 = raw_len.to_u64()
+    let limit: u64 = effective_max_frame(max_frame_size)
+    if payload_len > limit {
+        fail Error.FrameTooLarge { size: payload_len, max: limit }
+    }
+    let total_len: u64 = FRAME_LENGTH_PREFIX_LEN + payload_len
+    if buf.len() < total_len {
+        return FrameStatus.Incomplete { needed: total_len }
+    }
+    FrameStatus.Complete {
+        payload_start: FRAME_LENGTH_PREFIX_LEN,
+        payload_end: total_len,
+        next_pos: total_len,
+    }
+}
+
+/// Decodes one complete size-prefixed frame from the start of `buf`, returning `(payload, bytes_consumed)`.
+pub fn decode_frame(buf: [u8], max_frame_size: u64) -> (Vec<u8>, u64) fails { Error } {
+    match inspect_frame(buf, max_frame_size)? {
+        .Incomplete { needed } => {
+            fail Error.UnexpectedEof { needed, remaining: buf.len(), context: "frame" }
+        }
+        .Complete { payload_start, payload_end, next_pos } => {
+            let plen: u64 = payload_end - payload_start
+            let out: Vec<u8> = Vec.with_capacity<u8>(plen)
+            if plen > 0 {
+                out.push_bytes(buf[payload_start..payload_end])
+            }
+            (out, next_pos)
+        }
+    }
+}
+
+/// Decodes a single size-prefixed frame that must span the entirety of `buf` (rejecting trailing bytes).
+pub fn decode_exact_frame(buf: [u8], max_frame_size: u64) -> Vec<u8> fails { Error } {
+    let (payload, consumed) = decode_frame(buf, max_frame_size)?
+    if consumed != buf.len() {
+        fail Error.TrailingBytes { remaining: buf.len() - consumed, context: "frame" }
+    }
+    payload
+}

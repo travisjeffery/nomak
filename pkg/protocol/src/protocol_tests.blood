@@ -1,0 +1,600 @@
+namespace nomak.protocol
+
+test "ApiKey and ErrorCode round-trip and header version rules" {
+    let keys: Vec<ApiKey> = [
+        ApiKey.Produce,
+        ApiKey.Fetch,
+        ApiKey.ListOffsets,
+        ApiKey.Metadata,
+        ApiKey.ApiVersions,
+        ApiKey.CreateTopics,
+        ApiKey.Unknown { code: 999 },
+    ]
+    for i in 0..keys.len() {
+        assert ApiKey.from_i16(keys[i].code()) == keys[i]
+    }
+    assert request_header_version(ApiKey.ApiVersions, 2) == 1
+    assert request_header_version(ApiKey.ApiVersions, 3) == 2
+    // ApiVersionsResponse ALWAYS uses header v0 even at flexible v3
+    assert response_header_version(ApiKey.ApiVersions, 0) == 0
+    assert response_header_version(ApiKey.ApiVersions, 3) == 0
+    assert response_header_version(ApiKey.Metadata, 8) == 0
+    assert response_header_version(ApiKey.Metadata, 9) == 1
+    assert response_header_version(ApiKey.Produce, 8) == 0
+    assert response_header_version(ApiKey.Produce, 9) == 1
+    assert response_header_version(ApiKey.Fetch, 11) == 0
+    assert response_header_version(ApiKey.Fetch, 12) == 1
+    assert response_header_version(ApiKey.ListOffsets, 5) == 0
+    assert response_header_version(ApiKey.ListOffsets, 6) == 1
+    assert response_header_version(ApiKey.CreateTopics, 4) == 0
+    assert response_header_version(ApiKey.CreateTopics, 5) == 1
+
+    assert ErrorCode.None.is_ok()
+    assert !ErrorCode.UnsupportedVersion.is_ok()
+    assert ErrorCode.from_i16(35) == ErrorCode.UnsupportedVersion
+    assert ErrorCode.from_i16(-1) == ErrorCode.UnknownServerError
+    assert ErrorCode.from_i16(3).is_retriable()
+    assert !ErrorCode.UnsupportedVersion.is_retriable()
+    assert ErrorCode.from_i16(1234) == ErrorCode.Unknown { code: 1234 }
+}
+
+test "RequestHeader v0, v1, v2 and ResponseHeader v0, v1 round-trip" {
+    let h0: RequestHeader = RequestHeader {
+        request_api_key: 3,
+        request_api_version: 0,
+        correlation_id: 10,
+    }
+    let w0: Writer = Writer.new()
+    h0.encode(0, mut w0)?
+    let b0: Vec<u8> = Writer.into_vec(move w0)
+    assert b0.len() == 8
+    let c0: Cursor = Cursor.new()
+    assert RequestHeader.decode(b0.view_of(), mut c0, 0)? == h0
+
+    let h1: RequestHeader = RequestHeader {
+        request_api_key: 0,
+        request_api_version: 8,
+        correlation_id: 20,
+        client_id: .Some("nomak-client"),
+    }
+    let w1: Writer = Writer.new()
+    h1.encode(1, mut w1)?
+    let b1: Vec<u8> = Writer.into_vec(move w1)
+    let c1: Cursor = Cursor.new()
+    assert RequestHeader.decode(b1.view_of(), mut c1, 1)? == h1
+
+    // v2 flexible header keeps non-compact i16-prefixed client_id + TAG_BUFFER
+    let h2: RequestHeader = RequestHeader {
+        request_api_key: 18,
+        request_api_version: 3,
+        correlation_id: 30,
+        client_id: .Some("kcat"),
+        tagged_fields: [TaggedField { tag: 7, data: [0x42u8] }],
+    }
+    let w2: Writer = Writer.new()
+    h2.encode(2, mut w2)?
+    let b2: Vec<u8> = Writer.into_vec(move w2)
+    // bytes 8..10 must be i16 length 4 (0x00, 0x04), NOT compact uvarint 5!
+    assert b2[8] == 0x00 && b2[9] == 0x04
+    let c2: Cursor = Cursor.new()
+    assert RequestHeader.decode(b2.view_of(), mut c2, 2)? == h2
+
+    // ResponseHeader v0 and v1
+    let rh0: ResponseHeader = ResponseHeader { correlation_id: 55 }
+    let rw0: Writer = Writer.new()
+    rh0.encode(0, mut rw0)?
+    let rb0: Vec<u8> = Writer.into_vec(move rw0)
+    assert rb0.len() == 4
+    let rc0: Cursor = Cursor.new()
+    assert ResponseHeader.decode(rb0.view_of(), mut rc0, 0)? == rh0
+
+    let rh1: ResponseHeader = ResponseHeader {
+        correlation_id: 56,
+        tagged_fields: [TaggedField { tag: 1, data: [0x99u8] }],
+    }
+    let rw1: Writer = Writer.new()
+    rh1.encode(1, mut rw1)?
+    let rb1: Vec<u8> = Writer.into_vec(move rw1)
+    let rc1: Cursor = Cursor.new()
+    assert ResponseHeader.decode(rb1.view_of(), mut rc1, 1)? == rh1
+}
+
+test "golden Kafka wire vectors match byte-for-byte" {
+    // 1. ApiVersionsRequest v3 frame
+    let av_req_golden: Vec<u8> = hex_bytes("0000001b001200030000000900046b63617400056b63617406312e372e3100")?
+    let (decoded_av, n1) = decode_request_frame(av_req_golden.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+    assert n1 == av_req_golden.len()
+    assert decoded_av.api_key == ApiKey.ApiVersions
+    assert decoded_av.header.correlation_id == 9
+    assert decoded_av.header.client_id == .Some("kcat")
+    assert decoded_av.body == RequestBody.ApiVersions(ApiVersionsRequest {
+        client_software_name: "kcat",
+        client_software_version: "1.7.1",
+    })
+    let reenc_av: Vec<u8> = encode_request_frame(decoded_av.header, decoded_av.body, DEFAULT_MAX_FRAME_SIZE)?
+    assert reenc_av == av_req_golden
+
+    // 2. ApiVersionsResponse v0 UNSUPPORTED_VERSION fallback frame
+    let av_fb_golden: Vec<u8> = hex_bytes("0000001000000009002300000001001200000003")?
+    let fb_frame: Vec<u8> = encode_api_versions_unsupported_frame(
+        9,
+        [ApiVersionRange { api_key: 18, min_version: 0, max_version: 3 }],
+        DEFAULT_MAX_FRAME_SIZE,
+    )?
+    assert fb_frame == av_fb_golden
+    // Even if client requested v3 (or v4), decoder auto-decodes v0 fallback when error_code == 35
+    let (fb_hdr, fb_body, fb_n) = decode_response_frame(ApiKey.ApiVersions, 3, av_fb_golden.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+    assert fb_n == av_fb_golden.len() && fb_hdr.correlation_id == 9
+    assert fb_body == ResponseBody.ApiVersions(ApiVersionsResponse {
+        error_code: 35,
+        api_keys: [ApiVersionRange { api_key: 18, min_version: 0, max_version: 3 }],
+    })
+
+    // 3. MetadataRequest v9 (flexible) all-topics frame
+    let meta_golden: Vec<u8> = hex_bytes("00000010000300090000004dffff000001000000")?
+    let (decoded_meta, n2) = decode_request_frame(meta_golden.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+    assert n2 == meta_golden.len()
+    assert decoded_meta.header.correlation_id == 77 && decoded_meta.header.client_id is .None
+    assert decoded_meta.body == RequestBody.Metadata(MetadataRequest {
+        topics: .None,
+        allow_auto_topic_creation: true,
+        include_cluster_authorized_operations: false,
+        include_topic_authorized_operations: false,
+    })
+    let reenc_meta: Vec<u8> = encode_request_frame(decoded_meta.header, decoded_meta.body, DEFAULT_MAX_FRAME_SIZE)?
+    assert reenc_meta == meta_golden
+
+    // 4. ListOffsetsRequest v1 (non-flexible) frame
+    let lo_golden: Vec<u8> = hex_bytes("0000002c000200010000000500026331ffffffff0000000100066576656e74730000000100000000fffffffffffffffe")?
+    let (decoded_lo, n3) = decode_request_frame(lo_golden.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+    assert n3 == lo_golden.len()
+    assert decoded_lo.header.correlation_id == 5 && decoded_lo.header.client_id == .Some("c1")
+    assert decoded_lo.body == RequestBody.ListOffsets(ListOffsetsRequest {
+        replica_id: -1,
+        topics: [
+            ListOffsetsTopic {
+                name: "events",
+                partitions: [ListOffsetsPartition { partition_index: 0, timestamp: LIST_OFFSETS_EARLIEST_TIMESTAMP }],
+            },
+        ],
+    })
+    let reenc_lo: Vec<u8> = encode_request_frame(decoded_lo.header, decoded_lo.body, DEFAULT_MAX_FRAME_SIZE)?
+    assert reenc_lo == lo_golden
+}
+
+test "ApiVersions v0-v3 request and response round-trips plus v0 fallback on UNSUPPORTED_VERSION" {
+    let versions: Vec<i16> = [0, 1, 2, 3]
+    for i in 0..versions.len() {
+        let v: i16 = versions[i]
+        let req: ApiVersionsRequest = if v >= 3 {
+            ApiVersionsRequest {
+                client_software_name: "franz-go",
+                client_software_version: "1.18.0",
+                tagged_fields: [TaggedField { tag: 5, data: [1u8, 2u8] }],
+            }
+        } else {
+            ApiVersionsRequest {}
+        }
+        let hdr: RequestHeader = RequestHeader {
+            request_api_key: ApiKey.ApiVersions.code(),
+            request_api_version: v,
+            correlation_id: 100 + v.to_i32(),
+            client_id: .Some("cli"),
+        }
+        let req_body: RequestBody = RequestBody.ApiVersions(req)
+        let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (dec, consumed) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert consumed == frame.len() && dec.header == hdr && dec.body == req_body
+
+        let resp: ApiVersionsResponse = ApiVersionsResponse {
+            error_code: 0,
+            api_keys: default_supported_apis(),
+            throttle_time_ms: if v >= 1 { 15 } else { 0 },
+            tagged_fields: if v >= 3 { [TaggedField { tag: 10, data: [0x55u8] }] } else { [] },
+        }
+        let resp_body: ResponseBody = ResponseBody.ApiVersions(resp)
+        let rframe: Vec<u8> = encode_response_frame(hdr.correlation_id, v, resp_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (rhdr, rbody, rcons) = decode_response_frame(ApiKey.ApiVersions, v, rframe.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert rcons == rframe.len() && rhdr.correlation_id == hdr.correlation_id && rbody == resp_body
+    }
+
+    // Passing UNSUPPORTED_VERSION with requested_version=3 encodes as v0 wire format!
+    let unsup: ApiVersionsResponse = ApiVersionsResponse.unsupported_version(default_supported_apis())
+    let w_v3: Writer = Writer.new()
+    unsup.encode(3, mut w_v3)?
+    let w_v0: Writer = Writer.new()
+    unsup.encode(0, mut w_v0)?
+    assert Writer.into_vec(move w_v3) == Writer.into_vec(move w_v0)
+}
+
+test "Metadata v0, v1, v4, v8, v9, v10, v12 request and response round-trips" {
+    let tid: Uuid = Uuid.from_bytes([0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8, 0x90u8, 0xa0u8, 0xb0u8, 0xc0u8, 0xd0u8, 0xe0u8, 0xf0u8, 0x01u8])
+    let versions: Vec<i16> = [0, 1, 4, 8, 9, 10, 12]
+    for i in 0..versions.len() {
+        let v: i16 = versions[i]
+        let req: MetadataRequest = MetadataRequest {
+            topics: .Some([
+                MetadataRequestTopic {
+                    topic_id: if v >= 10 { tid } else { Uuid.zero() },
+                    name: if v >= 10 { .None } else { .Some("orders") },
+                },
+            ]),
+            allow_auto_topic_creation: if v >= 4 { false } else { true },
+            include_cluster_authorized_operations: v >= 8 && v <= 10,
+            include_topic_authorized_operations: v >= 8,
+            tagged_fields: if v >= 9 { [TaggedField { tag: 2, data: [7u8] }] } else { [] },
+        }
+        let hdr: RequestHeader = RequestHeader {
+            request_api_key: ApiKey.Metadata.code(),
+            request_api_version: v,
+            correlation_id: 200 + v.to_i32(),
+            client_id: .Some("meta-test"),
+        }
+        let req_body: RequestBody = RequestBody.Metadata(req)
+        let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (dec, consumed) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert consumed == frame.len() && dec.header == hdr && dec.body == req_body
+
+        let resp: MetadataResponse = MetadataResponse {
+            throttle_time_ms: if v >= 3 { 25 } else { 0 },
+            brokers: [
+                MetadataBroker {
+                    node_id: 1,
+                    host: "127.0.0.1",
+                    port: 9092,
+                    rack: if v >= 1 { .Some("us-east-1a") } else { .None },
+                },
+            ],
+            cluster_id: if v >= 2 { .Some("nomak-cluster") } else { .None },
+            controller_id: if v >= 1 { 1 } else { -1 },
+            topics: [
+                MetadataTopic {
+                    error_code: 0,
+                    name: if v >= 12 { .None } else { .Some("orders") },
+                    topic_id: if v >= 10 { tid } else { Uuid.zero() },
+                    is_internal: false,
+                    partitions: [
+                        MetadataPartition {
+                            error_code: 0,
+                            partition_index: 0,
+                            leader_id: 1,
+                            leader_epoch: if v >= 7 { 5 } else { -1 },
+                            replica_nodes: [1, 2],
+                            isr_nodes: [1, 2],
+                            offline_replicas: if v >= 5 { [3] } else { [] },
+                        },
+                    ],
+                    topic_authorized_operations: if v >= 8 { 0x0f } else { AUTHORIZED_OPERATIONS_UNSET },
+                },
+            ],
+            cluster_authorized_operations: if v >= 8 && v <= 10 { 0x07 } else { AUTHORIZED_OPERATIONS_UNSET },
+        }
+        let resp_body: ResponseBody = ResponseBody.Metadata(resp)
+        let rframe: Vec<u8> = encode_response_frame(hdr.correlation_id, v, resp_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (rhdr, rbody, rcons) = decode_response_frame(ApiKey.Metadata, v, rframe.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert rcons == rframe.len() && rhdr.correlation_id == hdr.correlation_id && rbody == resp_body
+    }
+}
+
+test "Produce v0, v3, v5, v8, v9 request and response round-trips with RecordBatch v2" {
+    let rb: RecordBatch = RecordBatch {
+        base_offset: 0,
+        last_offset_delta: 0,
+        base_timestamp: 1_700_000_000_000,
+        max_timestamp: 1_700_000_000_000,
+        records: [Record { key: .Some([0x6bu8]), value: .Some([0x76u8, 0x31u8]) }],
+    }
+    let rb_bytes: Vec<u8> = rb.encode()?
+
+    let versions: Vec<i16> = [0, 3, 5, 8, 9]
+    for i in 0..versions.len() {
+        let v: i16 = versions[i]
+        let req: ProduceRequest = ProduceRequest {
+            transactional_id: if v >= 3 { .Some("txn-1") } else { .None },
+            acks: -1,
+            timeout_ms: 5000,
+            topic_data: [
+                TopicProduceData {
+                    name: "payments",
+                    partition_data: [
+                        PartitionProduceData { index: 0, records: .Some(rb_bytes.clone()) },
+                        PartitionProduceData { index: 1, records: .None },
+                    ],
+                },
+            ],
+        }
+        let hdr: RequestHeader = RequestHeader {
+            request_api_key: ApiKey.Produce.code(),
+            request_api_version: v,
+            correlation_id: 300 + v.to_i32(),
+            client_id: .Some("producer"),
+        }
+        let req_body: RequestBody = RequestBody.Produce(req)
+        let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (dec, consumed) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert consumed == frame.len() && dec.header == hdr && dec.body == req_body
+        // Verify embedded RecordBatch v2 survives Produce round-trip and passes CRC-32C
+        match dec.body {
+            .Produce(pr) => {
+                let .Some(raw_recs) = pr.topic_data[0].partition_data[0].records else { assert false }
+                let batches: Vec<RecordBatch> = decode_record_batches(raw_recs.view_of())?
+                assert batches.len() == 1 && batches[0] == rb
+            }
+            _ => assert false
+        }
+
+        let resp: ProduceResponse = ProduceResponse {
+            responses: [
+                TopicProduceResponse {
+                    name: "payments",
+                    partition_responses: [
+                        PartitionProduceResponse {
+                            index: 0,
+                            error_code: 0,
+                            base_offset: 120,
+                            log_append_time_ms: if v >= 2 { 1_700_000_000_555 } else { -1 },
+                            log_start_offset: if v >= 5 { 0 } else { -1 },
+                            record_errors: if v >= 8 {
+                                [BatchIndexError { batch_index: 2, batch_index_error_message: .Some("bad key") }]
+                            } else {
+                                []
+                            },
+                            error_message: if v >= 8 { .Some("partial") } else { .None },
+                        },
+                    ],
+                },
+            ],
+            throttle_time_ms: if v >= 1 { 7 } else { 0 },
+        }
+        let resp_body: ResponseBody = ResponseBody.Produce(resp)
+        let rframe: Vec<u8> = encode_response_frame(hdr.correlation_id, v, resp_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (rhdr, rbody, rcons) = decode_response_frame(ApiKey.Produce, v, rframe.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert rcons == rframe.len() && rhdr.correlation_id == hdr.correlation_id && rbody == resp_body
+    }
+}
+
+test "Fetch v4, v7, v11, v12, v13 request and response round-trips with RecordBatch v2" {
+    let rb: RecordBatch = RecordBatch {
+        base_offset: 10,
+        last_offset_delta: 0,
+        records: [Record { value: .Some([0x4fu8, 0x4bu8]) }],
+    }
+    let rb_bytes: Vec<u8> = rb.encode()?
+    let tid: Uuid = Uuid.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+
+    let versions: Vec<i16> = [4, 7, 11, 12, 13]
+    for i in 0..versions.len() {
+        let v: i16 = versions[i]
+        let req: FetchRequest = FetchRequest {
+            replica_id: -1,
+            max_wait_ms: 250,
+            min_bytes: 1,
+            max_bytes: 1_048_576,
+            isolation_level: 1,
+            session_id: if v >= 7 { 42 } else { 0 },
+            session_epoch: if v >= 7 { 3 } else { -1 },
+            topics: [
+                FetchTopic {
+                    topic: if v <= 12 { "logs" } else { "" },
+                    topic_id: if v >= 13 { tid } else { Uuid.zero() },
+                    partitions: [
+                        FetchPartition {
+                            partition: 0,
+                            current_leader_epoch: if v >= 9 { 2 } else { -1 },
+                            fetch_offset: 10,
+                            last_fetched_epoch: if v >= 12 { 1 } else { -1 },
+                            log_start_offset: if v >= 5 { 0 } else { -1 },
+                            partition_max_bytes: 65536,
+                        },
+                    ],
+                },
+            ],
+            forgotten_topics_data: if v >= 7 {
+                [
+                    ForgottenTopic {
+                        topic: if v <= 12 { "old-topic" } else { "" },
+                        topic_id: if v >= 13 { tid } else { Uuid.zero() },
+                        partitions: [0, 1],
+                    },
+                ]
+            } else {
+                []
+            },
+            rack_id: if v >= 11 { "rack-a" } else { "" },
+        }
+        let hdr: RequestHeader = RequestHeader {
+            request_api_key: ApiKey.Fetch.code(),
+            request_api_version: v,
+            correlation_id: 400 + v.to_i32(),
+            client_id: .Some("consumer"),
+        }
+        let req_body: RequestBody = RequestBody.Fetch(req)
+        let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (dec, consumed) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert consumed == frame.len() && dec.header == hdr && dec.body == req_body
+
+        let resp: FetchResponse = FetchResponse {
+            throttle_time_ms: 5,
+            error_code: 0,
+            session_id: if v >= 7 { 42 } else { 0 },
+            responses: [
+                FetchTopicResponse {
+                    topic: if v <= 12 { "logs" } else { "" },
+                    topic_id: if v >= 13 { tid } else { Uuid.zero() },
+                    partitions: [
+                        FetchPartitionResponse {
+                            partition_index: 0,
+                            error_code: 0,
+                            high_watermark: 11,
+                            last_stable_offset: 11,
+                            log_start_offset: if v >= 5 { 0 } else { -1 },
+                            aborted_transactions: .Some([AbortedTransaction { producer_id: 77, first_offset: 3 }]),
+                            preferred_read_replica: if v >= 11 { 2 } else { -1 },
+                            records: .Some(rb_bytes.clone()),
+                        },
+                    ],
+                },
+            ],
+        }
+        let resp_body: ResponseBody = ResponseBody.Fetch(resp)
+        let rframe: Vec<u8> = encode_response_frame(hdr.correlation_id, v, resp_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (rhdr, rbody, rcons) = decode_response_frame(ApiKey.Fetch, v, rframe.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert rcons == rframe.len() && rhdr.correlation_id == hdr.correlation_id && rbody == resp_body
+    }
+}
+
+test "ListOffsets v1, v2, v4, v6, v7 and CreateTopics v2, v5, v7 round-trips" {
+    let lo_versions: Vec<i16> = [1, 2, 4, 6, 7]
+    for i in 0..lo_versions.len() {
+        let v: i16 = lo_versions[i]
+        let req: ListOffsetsRequest = ListOffsetsRequest {
+            replica_id: -1,
+            isolation_level: if v >= 2 { 1 } else { 0 },
+            topics: [
+                ListOffsetsTopic {
+                    name: "metrics",
+                    partitions: [
+                        ListOffsetsPartition {
+                            partition_index: 0,
+                            current_leader_epoch: if v >= 4 { 3 } else { -1 },
+                            timestamp: LIST_OFFSETS_LATEST_TIMESTAMP,
+                        },
+                    ],
+                },
+            ],
+        }
+        let hdr: RequestHeader = RequestHeader {
+            request_api_key: ApiKey.ListOffsets.code(),
+            request_api_version: v,
+            correlation_id: 500 + v.to_i32(),
+            client_id: .Some("lo-cli"),
+        }
+        let req_body: RequestBody = RequestBody.ListOffsets(req)
+        let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (dec, consumed) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert consumed == frame.len() && dec.header == hdr && dec.body == req_body
+
+        let resp: ListOffsetsResponse = ListOffsetsResponse {
+            throttle_time_ms: if v >= 2 { 12 } else { 0 },
+            topics: [
+                ListOffsetsTopicResponse {
+                    name: "metrics",
+                    partitions: [
+                        ListOffsetsPartitionResponse {
+                            partition_index: 0,
+                            error_code: 0,
+                            timestamp: 1_700_000_000_000,
+                            offset: 512,
+                            leader_epoch: if v >= 4 { 3 } else { -1 },
+                        },
+                    ],
+                },
+            ],
+        }
+        let resp_body: ResponseBody = ResponseBody.ListOffsets(resp)
+        let rframe: Vec<u8> = encode_response_frame(hdr.correlation_id, v, resp_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (rhdr, rbody, rcons) = decode_response_frame(ApiKey.ListOffsets, v, rframe.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert rcons == rframe.len() && rhdr.correlation_id == hdr.correlation_id && rbody == resp_body
+    }
+
+    let tid: Uuid = Uuid.from_bytes([0xaau8; 16])
+    let ct_versions: Vec<i16> = [2, 5, 7]
+    for i in 0..ct_versions.len() {
+        let v: i16 = ct_versions[i]
+        let req: CreateTopicsRequest = CreateTopicsRequest {
+            topics: [
+                CreatableTopic {
+                    name: "new-topic",
+                    num_partitions: 3,
+                    replication_factor: 1,
+                    assignments: [CreatableReplicaAssignment { partition_index: 0, broker_ids: [1] }],
+                    configs: [
+                        CreatableTopicConfig { name: "retention.ms", value: .Some("604800000") },
+                        CreatableTopicConfig { name: "cleanup.policy", value: .None },
+                    ],
+                },
+            ],
+            timeout_ms: 15000,
+            validate_only: true,
+        }
+        let hdr: RequestHeader = RequestHeader {
+            request_api_key: ApiKey.CreateTopics.code(),
+            request_api_version: v,
+            correlation_id: 600 + v.to_i32(),
+            client_id: .Some("admin"),
+        }
+        let req_body: RequestBody = RequestBody.CreateTopics(req)
+        let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (dec, consumed) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert consumed == frame.len() && dec.header == hdr && dec.body == req_body
+
+        let resp: CreateTopicsResponse = CreateTopicsResponse {
+            throttle_time_ms: 3,
+            topics: [
+                CreatableTopicResult {
+                    name: "new-topic",
+                    topic_id: if v >= 7 { tid } else { Uuid.zero() },
+                    error_code: 0,
+                    error_message: .None,
+                    num_partitions: if v >= 5 { 3 } else { -1 },
+                    replication_factor: if v >= 5 { 1 } else { -1 },
+                    configs: if v >= 5 {
+                        .Some([
+                            CreatableTopicConfigResult {
+                                name: "retention.ms",
+                                value: .Some("604800000"),
+                                read_only: false,
+                                config_source: 1,
+                                is_sensitive: false,
+                            },
+                        ])
+                    } else {
+                        .None
+                    },
+                },
+            ],
+        }
+        let resp_body: ResponseBody = ResponseBody.CreateTopics(resp)
+        let rframe: Vec<u8> = encode_response_frame(hdr.correlation_id, v, resp_body, DEFAULT_MAX_FRAME_SIZE)?
+        let (rhdr, rbody, rcons) = decode_response_frame(ApiKey.CreateTopics, v, rframe.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        assert rcons == rframe.len() && rhdr.correlation_id == hdr.correlation_id && rbody == resp_body
+    }
+}
+
+test "dispatch rejects unknown API key, unsupported version, trailing bytes, and exposes envelope peek" {
+    // Unknown API key 99
+    let unk: Vec<u8> = hex_bytes("0063000000000001ffff")?
+    let (k, v, cid) = peek_request_envelope(unk.view_of())?
+    assert k == 99 && v == 0 && cid == 1
+    let r_unk: Result<DecodedRequest, Error> = try { .Ok(decode_request_payload(unk.view_of())?) } catch { e => .Err(e) }
+    assert r_unk is .Err(.UnsupportedApiKey { api_key: 99 })
+
+    // Unsupported ApiVersions v9 (still peekable for KIP-511 v0 fallback!)
+    let unsup_av: Vec<u8> = hex_bytes("001200090000002affff")?
+    let (k2, v2, cid2) = peek_request_envelope(unsup_av.view_of())?
+    assert k2 == 18 && v2 == 9 && cid2 == 42
+    let r_unsup: Result<DecodedRequest, Error> = try { .Ok(decode_request_payload(unsup_av.view_of())?) } catch { e => .Err(e) }
+    assert r_unsup is .Err(.UnsupportedVersion { api_key: 18, version: 9, min: 0, max: 3 })
+
+    // Trailing garbage byte on ApiVersions v0 request fails TrailingBytes
+    let trailing: Vec<u8> = hex_bytes("0012000000000001ffffaa")?
+    let r_tr: Result<DecodedRequest, Error> = try { .Ok(decode_request_payload(trailing.view_of())?) } catch { e => .Err(e) }
+    assert r_tr is .Err(.TrailingBytes { remaining: 1, .. })
+
+    // Explicit ResponseHeader v1 tagged fields survive encode_response_payload_with_header round-trip
+    let rh: ResponseHeader = ResponseHeader {
+        correlation_id: 909,
+        tagged_fields: [TaggedField { tag: 4, data: [0x11u8, 0x22u8] }],
+    }
+    let resp_body: ResponseBody = ResponseBody.Metadata(MetadataResponse { cluster_id: .Some("c") })
+    let payload: Vec<u8> = encode_response_payload_with_header(rh, 9, resp_body)?
+    let (got_rh, got_body) = decode_response_payload(ApiKey.Metadata, 9, payload.view_of())?
+    assert got_rh == rh && got_body == resp_body
+
+    // Invalid header versions fail closed
+    let w_bad: Writer = Writer.new()
+    let bad_rh_res: Result<(), Error> = try { rh.encode(2, mut w_bad)?; .Ok(()) } catch { e => .Err(e) }
+    assert bad_rh_res is .Err(.InvalidHeaderVersion { version: 2 })
+    let msg: str = std.text.show(Error.FrameTooLarge { size: 20, max: 10 })
+    assert msg.contains("20") && msg.contains("10")
+}

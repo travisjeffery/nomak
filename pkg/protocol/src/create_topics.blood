@@ -1,0 +1,265 @@
+namespace nomak.protocol
+
+/// Supported `CreateTopics` (key 19) version bounds.
+pub const CREATE_TOPICS_MIN_VERSION: i16 = 2
+pub const CREATE_TOPICS_MAX_VERSION: i16 = 7
+pub const CREATE_TOPICS_FLEXIBLE_VERSION: i16 = 5
+
+/// Manual partition-to-broker assignment in `CreatableTopic`.
+@derive(Eq)
+pub struct CreatableReplicaAssignment {
+    pub partition_index: i32
+    pub broker_ids: Vec<i32> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Topic configuration entry in `CreatableTopic`.
+@derive(Eq)
+pub struct CreatableTopicConfig {
+    pub name: str
+    pub value: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One topic creation specification in `CreateTopicsRequest`.
+@derive(Eq)
+pub struct CreatableTopic {
+    pub name: str
+    pub num_partitions: i32 = 1
+    pub replication_factor: i16 = 1
+    pub assignments: Vec<CreatableReplicaAssignment> = []
+    pub configs: Vec<CreatableTopicConfig> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `CreateTopicsRequest` (API key 19, versions 2–7).
+@derive(Eq)
+pub struct CreateTopicsRequest {
+    pub topics: Vec<CreatableTopic> = []
+    pub timeout_ms: i32 = 30000
+    pub validate_only: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Configuration result returned per created topic in v5+.
+@derive(Eq)
+pub struct CreatableTopicConfigResult {
+    pub name: str
+    pub value: Option<str> = .None
+    pub read_only: bool = false
+    pub config_source: i8 = -1
+    pub is_sensitive: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-topic outcome in `CreateTopicsResponse`.
+@derive(Eq)
+pub struct CreatableTopicResult {
+    pub name: str
+    pub topic_id: Uuid = Uuid.zero()
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub num_partitions: i32 = -1
+    pub replication_factor: i16 = -1
+    pub configs: Option<Vec<CreatableTopicConfigResult>> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `CreateTopicsResponse` (API key 19, versions 2–7).
+@derive(Eq)
+pub struct CreateTopicsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<CreatableTopicResult> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_create_topics_version(version: i16) fails { Error } {
+    if version < CREATE_TOPICS_MIN_VERSION || version > CREATE_TOPICS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.CreateTopics.code(),
+            version,
+            min: CREATE_TOPICS_MIN_VERSION,
+            max: CREATE_TOPICS_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `CreateTopicsRequest` for `version` (2–7).
+pub fn CreateTopicsRequest.encode(req: CreateTopicsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_create_topics_version(version)?
+    let flex: bool = version >= CREATE_TOPICS_FLEXIBLE_VERSION
+    w.write_flex_array_len(req.topics.len(), flex)?
+    for i in 0..req.topics.len() {
+        w.write_flex_string(req.topics[i].name, flex)?
+        w.write_i32(req.topics[i].num_partitions)
+        w.write_i16(req.topics[i].replication_factor)
+        w.write_flex_array_len(req.topics[i].assignments.len(), flex)?
+        for j in 0..req.topics[i].assignments.len() {
+            w.write_i32(req.topics[i].assignments[j].partition_index)
+            w.write_flex_array_len(req.topics[i].assignments[j].broker_ids.len(), flex)?
+            for k in 0..req.topics[i].assignments[j].broker_ids.len() {
+                w.write_i32(req.topics[i].assignments[j].broker_ids[k])
+            }
+            if flex {
+                w.write_tagged_fields(req.topics[i].assignments[j].tagged_fields)?
+            }
+        }
+        w.write_flex_array_len(req.topics[i].configs.len(), flex)?
+        for j in 0..req.topics[i].configs.len() {
+            w.write_flex_string(req.topics[i].configs[j].name, flex)?
+            w.write_flex_nullable_string(req.topics[i].configs[j].value, flex)?
+            if flex {
+                w.write_tagged_fields(req.topics[i].configs[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(req.topics[i].tagged_fields)?
+        }
+    }
+    w.write_i32(req.timeout_ms)
+    w.write_bool(req.validate_only)
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `CreateTopicsRequest` for `version` (2–7).
+pub fn CreateTopicsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> CreateTopicsRequest fails { Error } {
+    check_create_topics_version(version)?
+    let flex: bool = version >= CREATE_TOPICS_FLEXIBLE_VERSION
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<CreatableTopic> = Vec.with_capacity<CreatableTopic>(safe_array_cap(topic_count, 10, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let name: str = cur.read_flex_string(src, flex)?
+        let num_partitions: i32 = cur.read_i32(src)?
+        let replication_factor: i16 = cur.read_i16(src)?
+        let assign_count: u64 = cur.read_flex_array_len(src, flex)?
+        let assignments: Vec<CreatableReplicaAssignment> = Vec.with_capacity<CreatableReplicaAssignment>(safe_array_cap(assign_count, 5, cur.remaining(src)))
+        for _ in 0..assign_count {
+            let partition_index: i32 = cur.read_i32(src)?
+            let bid_count: u64 = cur.read_flex_array_len(src, flex)?
+            let broker_ids: Vec<i32> = Vec.with_capacity<i32>(safe_array_cap(bid_count, 4, cur.remaining(src)))
+            for _ in 0..bid_count {
+                broker_ids.push(cur.read_i32(src)?)
+            }
+            let atags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            assignments.push(CreatableReplicaAssignment { partition_index, broker_ids, tagged_fields: atags })
+        }
+        let cfg_count: u64 = cur.read_flex_array_len(src, flex)?
+        let configs: Vec<CreatableTopicConfig> = Vec.with_capacity<CreatableTopicConfig>(safe_array_cap(cfg_count, 2, cur.remaining(src)))
+        for _ in 0..cfg_count {
+            let cname: str = cur.read_flex_string(src, flex)?
+            let cval: Option<str> = cur.read_flex_nullable_string(src, flex)?
+            let ctags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            configs.push(CreatableTopicConfig { name: cname, value: cval, tagged_fields: ctags })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(CreatableTopic {
+            name,
+            num_partitions,
+            replication_factor,
+            assignments,
+            configs,
+            tagged_fields: ttags,
+        })
+    }
+    let timeout_ms: i32 = cur.read_i32(src)?
+    let validate_only: bool = cur.read_bool(src)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    CreateTopicsRequest { topics, timeout_ms, validate_only, tagged_fields }
+}
+
+/// Encodes `CreateTopicsResponse` for `version` (2–7).
+pub fn CreateTopicsResponse.encode(resp: CreateTopicsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_create_topics_version(version)?
+    let flex: bool = version >= CREATE_TOPICS_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    w.write_flex_array_len(resp.topics.len(), flex)?
+    for i in 0..resp.topics.len() {
+        w.write_flex_string(resp.topics[i].name, flex)?
+        if version >= 7 {
+            w.write_uuid(resp.topics[i].topic_id)
+        }
+        w.write_i16(resp.topics[i].error_code)
+        w.write_flex_nullable_string(resp.topics[i].error_message, flex)?
+        if version >= 5 {
+            w.write_i32(resp.topics[i].num_partitions)
+            w.write_i16(resp.topics[i].replication_factor)
+            match resp.topics[i].configs {
+                .None => w.write_compact_nullable_array_len(.None)?
+                .Some(cfgs) => {
+                    w.write_compact_nullable_array_len(.Some(cfgs.len()))?
+                    for j in 0..cfgs.len() {
+                        w.write_compact_string(cfgs[j].name)?
+                        w.write_compact_nullable_string(cfgs[j].value)?
+                        w.write_bool(cfgs[j].read_only)
+                        w.write_i8(cfgs[j].config_source)
+                        w.write_bool(cfgs[j].is_sensitive)
+                        w.write_tagged_fields(cfgs[j].tagged_fields)?
+                    }
+                }
+            }
+            w.write_tagged_fields(resp.topics[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `CreateTopicsResponse` for `version` (2–7).
+pub fn CreateTopicsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> CreateTopicsResponse fails { Error } {
+    check_create_topics_version(version)?
+    let flex: bool = version >= CREATE_TOPICS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let topic_count: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<CreatableTopicResult> = Vec.with_capacity<CreatableTopicResult>(safe_array_cap(topic_count, 6, cur.remaining(src)))
+    for _ in 0..topic_count {
+        let name: str = cur.read_flex_string(src, flex)?
+        let topic_id: Uuid = if version >= 7 { cur.read_uuid(src)? } else { Uuid.zero() }
+        let error_code: i16 = cur.read_i16(src)?
+        let error_message: Option<str> = cur.read_flex_nullable_string(src, flex)?
+        let num_partitions: i32 = if version >= 5 { cur.read_i32(src)? } else { -1 }
+        let replication_factor: i16 = if version >= 5 { cur.read_i16(src)? } else { -1 }
+        let configs: Option<Vec<CreatableTopicConfigResult>> = if version >= 5 {
+            match cur.read_compact_nullable_array_len(src)? {
+                .None => .None
+                .Some(cc) => {
+                    let list: Vec<CreatableTopicConfigResult> = Vec.with_capacity<CreatableTopicConfigResult>(safe_array_cap(cc, 6, cur.remaining(src)))
+                    for _ in 0..cc {
+                        let cname: str = cur.read_compact_string(src)?
+                        let cval: Option<str> = cur.read_compact_nullable_string(src)?
+                        let read_only: bool = cur.read_bool(src)?
+                        let config_source: i8 = cur.read_i8(src)?
+                        let is_sensitive: bool = cur.read_bool(src)?
+                        let ctags: Vec<TaggedField> = cur.read_tagged_fields(src)?
+                        list.push(CreatableTopicConfigResult {
+                            name: cname,
+                            value: cval,
+                            read_only,
+                            config_source,
+                            is_sensitive,
+                            tagged_fields: ctags,
+                        })
+                    }
+                    .Some(list)
+                }
+            }
+        } else {
+            .None
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(CreatableTopicResult {
+            name,
+            topic_id,
+            error_code,
+            error_message,
+            num_partitions,
+            replication_factor,
+            configs,
+            tagged_fields: ttags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    CreateTopicsResponse { throttle_time_ms, topics, tagged_fields }
+}

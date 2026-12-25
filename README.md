@@ -63,6 +63,26 @@ blood build nomak.main -o ./nomak
 │       ├── main.blood              CLI entrypoint (demo, info, append, read, range, truncate)
 │       └── main_tests.blood        CLI unit tests
 └── pkg/
+    ├── protocol/
+    │   ├── package.blood             Pure Kafka wire protocol codec package (caps: [])
+    │   └── src/
+    │       ├── error.blood           Typed protocol errors (UnexpectedEof, FrameTooLarge, CrcMismatch, ...)
+    │       ├── wire.blood            Big-endian primitives, varint/varlong, compact strings/arrays, UUID, TAG_BUFFER
+    │       ├── frame.blood           Size-prefixed TCP frame codec (`[size: i32 BE][payload]`) with fail-closed cap
+    │       ├── types.blood           ApiKey, ErrorCode, RequestHeader (v0–v2), ResponseHeader (v0–v1)
+    │       ├── record_batch.blood    Kafka RecordBatch v2 + Record v2 framing with CRC-32C validation
+    │       ├── api_versions.blood    ApiVersions (key 18, v0–v3 flexible + KIP-511 v0 fallback)
+    │       ├── metadata.blood        Metadata (key 3, v0–v12 flexible + topic UUIDs)
+    │       ├── produce.blood         Produce (key 0, v0–v9 flexible)
+    │       ├── fetch.blood           Fetch (key 1, v4–v13 flexible + topic UUIDs)
+    │       ├── list_offsets.blood    ListOffsets (key 2, v1–v7 flexible)
+    │       ├── create_topics.blood   CreateTopics (key 19, v2–v7 flexible + topic UUIDs)
+    │       ├── dispatch.blood        Top-level request decode / response encode dispatch helpers
+    │       ├── wire_tests.blood      Primitive, varint/zigzag, compact, nullable, and tagged-field unit tests
+    │       ├── frame_tests.blood     Framing, partial chunk, oversized, and negative-length unit tests
+    │       ├── record_batch_tests.blood RecordBatch v2 golden vector, CRC-32C tamper, and offset-patch tests
+    │       ├── protocol_tests.blood  Golden Kafka wire vectors and all 6 API request/response round-trip tests
+    │       └── protocol_spec_tests.blood pkg/verify Spec.explore, Spec.conform, and codec property tests
     └── storage/
         ├── package.blood           Commit log library package (caps: [.Fs])
         └── src/
@@ -89,9 +109,18 @@ blood build nomak.main -o ./nomak
 - **Truncation:** `CommitLog.truncate_to(target_offset)` drops and removes trailing rolled segment files past `target_offset` and truncates the active `.log` and `.index` files in place.
 - **Model checking (`pkg/verify`):** `log_spec_tests.blood` exhaustively explores the commit-log state machine with `verify.spec` + `Spec.explore` (plus a `verify.breaks` mutation gate), proves the real `CommitLog` conforms to every reachable transition with `Spec.conform`, and runs randomized `verify.property` trials against a reference oracle.
 
+## Milestone 2: Kafka Binary Wire Protocol Codec (`pkg/protocol`)
+
+- **Pure, zero-capability codec (`caps: []`):** `nomak.protocol` requires no filesystem, network, or environment capabilities. Decoding operates zero-copy through a lightweight `Cursor` over borrowed `[u8]` slices, validating bounds before any allocation so malformed length prefixes fail closed without OOM.
+- **Wire primitives & KIP-482 flexible versions:** Big-endian fixed-width integers (`i8`, `i16`, `i32`, `i64`, `u16`, `u32`, `u64`, `bool`), unsigned LEB128 `uvarint`/`uvarlong` with strict 5-/10-byte overflow checks, signed zig-zag `varint`/`varlong`, standard and compact strings/nullable strings/bytes/nullable bytes/arrays/nullable arrays, 16-byte UUIDs, and strictly-ordered `TAG_BUFFER` tagged fields (preserving or safely skipping unknown tags).
+- **Fail-closed TCP framing:** Size-prefixed `[size: i32 BE][payload]` codec (`inspect_frame`, `decode_frame`, `encode_frame`) with configurable `max_frame_size` (default 100 MiB) that rejects negative or oversized lengths immediately on the 4-byte length prefix.
+- **Headers & core Kafka APIs:** `RequestHeader` (v0, v1, v2 flexible keeping non-compact `client_id` per KIP-482), `ResponseHeader` (v0, v1 flexible), `ApiKey`, `ErrorCode`, and full request/response codecs for `ApiVersions` (v0–v3 with v0 response header and KIP-511 v0 fallback on `UNSUPPORTED_VERSION`), `Metadata` (v0–v12), `Produce` (v0–v9), `Fetch` (v4–v13), `ListOffsets` (v1–v7), and `CreateTopics` (v2–v7), plus top-level dispatch helpers (`decode_request_frame`, `encode_response_frame`) ready for Milestone 3.
+- **RecordBatch v2 framing:** Encodes and decodes Kafka RecordBatch v2 and Record v2 entries with Castagnoli CRC-32C (`std.hash.crc32c`) verification over bytes `[21..end]`, plus in-place `base_offset`/`partition_leader_epoch` patching without invalidating the CRC.
+- **Verification (`pkg/verify`):** `protocol_spec_tests.blood` proves fail-closed streaming frame-decoder invariants with `verify.spec` (`Spec.explore`, `verify.breaks`, and `Spec.conform`) alongside randomized `verify.property` tests for varints, arbitrary frame chunking, RecordBatch v2 CRC-32C tamper detection, and request/response round-trips across all 6 APIs.
+
 ## Roadmap
 
 - [x] **M1 — Segmented commit log:** append-only segments, sparse offset index, CRC-32C framing, crash recovery with torn-tail truncation, suffix truncation, unit tests, and `verify.spec` model & conformance checks.
-- [ ] **M2 — Kafka binary wire protocol codec (`pkg/protocol`):** big-endian primitives, varints, compact strings/arrays, tagged fields, and request/response framing for core Kafka APIs (`ApiVersions`, `Metadata`, `Produce`, `Fetch`, `ListOffsets`, `CreateTopics`).
+- [x] **M2 — Kafka binary wire protocol codec (`pkg/protocol`):** big-endian primitives, varints, compact strings/arrays, tagged fields, RecordBatch v2 with CRC-32C, fail-closed framing, and request/response codecs for core Kafka APIs (`ApiVersions`, `Metadata`, `Produce`, `Fetch`, `ListOffsets`, `CreateTopics`).
 - [ ] **M3 — Single-broker TCP server (`pkg/broker`):** async TCP server, topic/partition management backed by `pkg/storage`, and end-to-end compatibility with standard Kafka clients (`kcat`, `franz-go`, `sarama`).
 - [ ] **M4 — Multi-broker Raft clustering (`pkg/raft`):** replicated cluster metadata and partition leadership via Raft consensus with `pkg/verify` model-checked safety and liveness invariants.

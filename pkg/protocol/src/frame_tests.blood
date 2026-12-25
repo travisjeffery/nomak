@@ -1,0 +1,70 @@
+namespace nomak.protocol
+
+test "frame encode and decode round-trip including empty payload" {
+    let empty: Vec<u8> = encode_frame(b"", 1024)?
+    assert empty.len() == 4
+    assert empty[0] == 0 && empty[1] == 0 && empty[2] == 0 && empty[3] == 0
+    let dec_empty: Vec<u8> = decode_exact_frame(empty.view_of(), 1024)?
+    assert dec_empty.is_empty()
+
+    let framed: Vec<u8> = encode_frame(b"hello-kafka", 1024)?
+    assert framed.len() == 15
+    assert framed[0] == 0 && framed[1] == 0 && framed[2] == 0 && framed[3] == 11
+    let (payload, consumed) = decode_frame(framed.view_of(), 1024)?
+    assert consumed == 15
+    assert payload.view_of().eq(b"hello-kafka")
+}
+
+test "frame inspect reports Incomplete for partial headers and payloads" {
+    let framed: Vec<u8> = encode_frame(b"abcdef", 1024)?
+    // Partial length prefix (0..3 bytes)
+    for n in 0..4u64 {
+        let st: FrameStatus = inspect_frame(framed.view_of()[0..n], 1024)?
+        assert st == FrameStatus.Incomplete { needed: 4 }
+    }
+    // Full length prefix but partial payload (4..9 bytes)
+    for n in 4..10u64 {
+        let st: FrameStatus = inspect_frame(framed.view_of()[0..n], 1024)?
+        assert st == FrameStatus.Incomplete { needed: 10 }
+    }
+    // Complete frame
+    let st_ok: FrameStatus = inspect_frame(framed.view_of(), 1024)?
+    assert st_ok == FrameStatus.Complete { payload_start: 4, payload_end: 10, next_pos: 10 }
+}
+
+test "frame decoder parses back-to-back concatenated frames and rejects trailing bytes in exact mode" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_frame_into(b"first", 1024, mut stream)?
+    encode_frame_into(b"second-frame", 1024, mut stream)?
+    let raw: [u8] = stream.view_of()
+
+    let (p1, n1) = decode_frame(raw, 1024)?
+    assert p1.view_of().eq(b"first") && n1 == 9
+    let (p2, n2) = decode_frame(raw[n1..], 1024)?
+    assert p2.view_of().eq(b"second-frame") && n2 == 16
+    assert n1 + n2 == raw.len()
+
+    let exact_res: Result<Vec<u8>, Error> = try { .Ok(decode_exact_frame(raw, 1024)?) } catch { e => .Err(e) }
+    assert exact_res is .Err(.TrailingBytes { remaining: 16, .. })
+}
+
+test "oversized and negative frame sizes fail closed immediately" {
+    // Encode rejects payload > max_frame_size
+    let enc_res: Result<Vec<u8>, Error> = try { .Ok(encode_frame(b"123456789", 8)?) } catch { e => .Err(e) }
+    assert enc_res is .Err(.FrameTooLarge { size: 9, max: 8 })
+
+    // Inspect fails closed on 4-byte header alone when declared size > max_frame_size
+    let big_hdr: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x20u8]
+    let big_res: Result<FrameStatus, Error> = try { .Ok(inspect_frame(big_hdr.view_of(), 16)?) } catch { e => .Err(e) }
+    assert big_res is .Err(.FrameTooLarge { size: 32, max: 16 })
+
+    // Negative signed 32-bit length prefix (-1 = 0xffffffff) fails closed
+    let neg_hdr: Vec<u8> = [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let neg_res: Result<FrameStatus, Error> = try { .Ok(inspect_frame(neg_hdr.view_of(), 1024)?) } catch { e => .Err(e) }
+    assert neg_res is .Err(.InvalidFrameSize { size: -1 })
+
+    // Truncated frame fails decode_frame with UnexpectedEof
+    let trunc: Vec<u8> = [0u8, 0u8, 0u8, 10u8, 1u8, 2u8]
+    let tr_res: Result<(Vec<u8>, u64), Error> = try { .Ok(decode_frame(trunc.view_of(), 1024)?) } catch { e => .Err(e) }
+    assert tr_res is .Err(.UnexpectedEof { needed: 14, remaining: 6, .. })
+}

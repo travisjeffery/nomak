@@ -1,0 +1,211 @@
+namespace nomak.protocol
+
+test "RecordBatch v2 matches independent golden Kafka wire vector and CRC-32C" {
+    let batch: RecordBatch = RecordBatch {
+        base_offset: 42,
+        partition_leader_epoch: 7,
+        attributes: 0,
+        last_offset_delta: 0,
+        base_timestamp: 1_700_000_000_000,
+        max_timestamp: 1_700_000_000_000,
+        producer_id: NO_PRODUCER_ID,
+        producer_epoch: NO_PRODUCER_EPOCH,
+        base_sequence: NO_SEQUENCE,
+        records: [
+            Record {
+                attributes: 0,
+                timestamp_delta: 0,
+                offset_delta: 0,
+                key: .Some([0x6bu8, 0x31u8]),
+                value: .Some([0x68u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8]),
+                headers: [RecordHeader { key: "h", value: .Some([0x76u8]) }],
+            },
+        ],
+    }
+
+    let encoded: Vec<u8> = batch.encode()?
+    let golden: Vec<u8> = hex_bytes("000000000000002a00000043000000070212dfbf6f0000000000000000018bcfe568000000018bcfe56800ffffffffffffffffffffffffffff0000000122000000046b310a68656c6c6f0202680276")?
+    assert encoded == golden
+
+    let hdr: RecordBatchHeader = decode_record_batch_header(golden.view_of(), 0, true)?
+    assert hdr.base_offset == 42
+    assert hdr.batch_length == 67
+    assert hdr.partition_leader_epoch == 7
+    assert hdr.magic == 2
+    assert hdr.crc == 0x12dfbf6f
+    assert hdr.records_count == 1
+    assert hdr.last_offset() == 42
+    assert hdr.next_offset() == 43
+    assert hdr.compression()? is .None
+    assert hdr.timestamp_type() is .CreateTime
+    assert !hdr.is_transactional() && !hdr.is_control_batch()
+
+    let cur: Cursor = Cursor.new()
+    let decoded: RecordBatch = RecordBatch.decode(golden.view_of(), mut cur)?
+    assert decoded == batch
+    cur.expect_eof(golden.view_of(), "golden record batch")?
+}
+
+test "RecordBatch v2 multi-record round-trip with null/empty keys, values, and headers" {
+    let batch: RecordBatch = RecordBatch {
+        base_offset: 1000,
+        partition_leader_epoch: 3,
+        attributes: 0x18, // LogAppendTime (0x08) | Transactional (0x10)
+        last_offset_delta: 2,
+        base_timestamp: 1_700_000_000_000,
+        max_timestamp: 1_700_000_000_250,
+        producer_id: 9999,
+        producer_epoch: 4,
+        base_sequence: 12,
+        records: [
+            Record {
+                timestamp_delta: 0,
+                offset_delta: 0,
+                key: .None,
+                value: .None,
+                headers: [],
+            },
+            Record {
+                timestamp_delta: 100,
+                offset_delta: 1,
+                key: .Some([]),
+                value: .Some([1u8, 2u8, 3u8]),
+                headers: [
+                    RecordHeader { key: "trace-id", value: .Some([0xdeu8, 0xadu8]) },
+                    RecordHeader { key: "empty-val", value: .None },
+                ],
+            },
+            Record {
+                timestamp_delta: 250,
+                offset_delta: 2,
+                key: .Some([0x41u8]),
+                value: .Some([]),
+                headers: [RecordHeader { key: "", value: .Some([]) }],
+            },
+        ],
+    }
+
+    let raw: Vec<u8> = batch.encode()?
+    let hdr: RecordBatchHeader = decode_record_batch_header(raw.view_of(), 0, true)?
+    assert hdr.timestamp_type() is .LogAppendTime
+    assert hdr.is_transactional()
+    assert !hdr.is_control_batch()
+    assert hdr.last_offset() == 1002
+    assert hdr.next_offset() == 1003
+
+    let decoded_all: Vec<RecordBatch> = decode_record_batches(raw.view_of())?
+    assert decoded_all.len() == 1
+    assert decoded_all[0] == batch
+}
+
+test "RecordBatch v2 detects CRC-32C corruption, bad magic, truncation, and supports offset patching" {
+    let batch: RecordBatch = RecordBatch {
+        base_offset: 0,
+        partition_leader_epoch: -1,
+        last_offset_delta: 0,
+        base_timestamp: 500,
+        max_timestamp: 500,
+        records: [Record { key: .Some([1u8]), value: .Some([2u8, 3u8, 4u8]) }],
+    }
+    let raw: Vec<u8> = batch.encode()?
+
+    // Flip a bit in the payload body -> CrcMismatch
+    let corrupt_body: Vec<u8> = raw.clone()
+    let last_idx: u64 = corrupt_body.len() - 1
+    corrupt_body[last_idx] = corrupt_body[last_idx] ^ 0x01
+    let r_body: Result<RecordBatchHeader, Error> = try {
+        .Ok(decode_record_batch_header(corrupt_body.view_of(), 0, true)?)
+    } catch { e => .Err(e) }
+    assert r_body is .Err(.CrcMismatch { .. })
+
+    // Flip a bit in attributes (byte 21) -> CrcMismatch
+    let corrupt_attr: Vec<u8> = raw.clone()
+    corrupt_attr[21] = corrupt_attr[21] ^ 0x08
+    let r_attr: Result<RecordBatchHeader, Error> = try {
+        .Ok(decode_record_batch_header(corrupt_attr.view_of(), 0, true)?)
+    } catch { e => .Err(e) }
+    assert r_attr is .Err(.CrcMismatch { .. })
+
+    // Wrong magic byte (1 instead of 2) -> InvalidMagic
+    let bad_magic: Vec<u8> = raw.clone()
+    bad_magic[16] = 1
+    let r_magic: Result<RecordBatchHeader, Error> = try {
+        .Ok(decode_record_batch_header(bad_magic.view_of(), 0, true)?)
+    } catch { e => .Err(e) }
+    assert r_magic is .Err(.InvalidMagic { expected: 2, actual: 1 })
+
+    // Truncated header and truncated body -> UnexpectedEof
+    let r_trunc_hdr: Result<RecordBatchHeader, Error> = try {
+        .Ok(decode_record_batch_header(raw.view_of()[0..40], 0, true)?)
+    } catch { e => .Err(e) }
+    assert r_trunc_hdr is .Err(.UnexpectedEof { .. })
+
+    let r_trunc_body: Result<RecordBatchHeader, Error> = try {
+        .Ok(decode_record_batch_header(raw.view_of()[0..(raw.len() - 1)], 0, true)?)
+    } catch { e => .Err(e) }
+    assert r_trunc_body is .Err(.UnexpectedEof { .. })
+
+    // Patching base_offset and partition_leader_epoch preserves valid CRC-32C
+    let patched: std.bytes.Bytes = std.bytes.Bytes.from_vec(raw.clone())
+    patch_record_batch_base_offset(mut patched, 0, 777, 9)?
+    let phdr: RecordBatchHeader = decode_record_batch_header(patched.view_of(), 0, true)?
+    assert phdr.base_offset == 777 && phdr.partition_leader_epoch == 9
+    let pbatches: Vec<RecordBatch> = decode_record_batches(patched.view_of())?
+    assert pbatches.len() == 1 && pbatches[0].base_offset == 777 && pbatches[0].partition_leader_epoch == 9
+}
+
+test "multiple contiguous RecordBatch v2 frames decode and validate cleanly" {
+    let b1: RecordBatch = RecordBatch {
+        base_offset: 0,
+        last_offset_delta: 0,
+        records: [Record { value: .Some([10u8, 20u8]) }],
+    }
+    let b2: RecordBatch = RecordBatch {
+        base_offset: 1,
+        last_offset_delta: 0,
+        records: [Record { value: .Some([30u8, 40u8, 50u8]) }],
+    }
+    let w: Writer = Writer.new()
+    b1.encode_into(mut w)?
+    b2.encode_into(mut w)?
+    let combined: Vec<u8> = Writer.into_vec(move w)
+
+    let hdrs: Vec<RecordBatchHeader> = validate_record_batches(combined.view_of())?
+    assert hdrs.len() == 2 && hdrs[0].base_offset == 0 && hdrs[1].base_offset == 1
+
+    let decoded: Vec<RecordBatch> = decode_record_batches(combined.view_of())?
+    assert decoded.len() == 2 && decoded[0] == b1 && decoded[1] == b2
+}
+
+test "RecordBatch v2 rejects invalid batch_length, negative counts, and unsupported compression" {
+    let batch: RecordBatch = RecordBatch {
+        base_offset: 0,
+        last_offset_delta: 0,
+        records: [Record { value: .Some([1u8]) }],
+    }
+    let raw: Vec<u8> = batch.encode()?
+
+    // batch_length < 49 -> InvalidRecordBatch
+    let small_len: Vec<u8> = raw.clone()
+    small_len[8] = 0
+    small_len[9] = 0
+    small_len[10] = 0
+    small_len[11] = 10
+    let r1: Result<RecordBatchHeader, Error> = try {
+        .Ok(decode_record_batch_header(small_len.view_of(), 0, false)?)
+    } catch { e => .Err(e) }
+    assert r1 is .Err(.InvalidRecordBatch { .. })
+
+    // Unknown compression bits (5) -> InvalidRecordBatch
+    let bad_comp: Vec<u8> = raw.clone()
+    bad_comp[22] = 5
+    let r2: Result<RecordBatchHeader, Error> = try {
+        .Ok(decode_record_batch_header(bad_comp.view_of(), 0, false)?)
+    } catch { e => .Err(e) }
+    assert r2 is .Err(.InvalidRecordBatch { .. })
+
+    // Compressed batch encoding fails cleanly
+    let gzip_batch: RecordBatch = RecordBatch { attributes: 1 }
+    let r3: Result<Vec<u8>, Error> = try { .Ok(gzip_batch.encode()?) } catch { e => .Err(e) }
+    assert r3 is .Err(.InvalidRecordBatch { .. })
+}

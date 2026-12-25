@@ -1,0 +1,698 @@
+namespace nomak.protocol
+
+/// A 16-byte Kafka UUID (big-endian raw octets).
+@derive(Copy, Eq, Hash)
+pub struct Uuid {
+    pub bytes: [u8; 16]
+}
+
+/// Returns the all-zero nil UUID (`00000000-0000-0000-0000-000000000000`).
+pub fn Uuid.zero() -> Uuid {
+    Uuid { bytes: [0u8; 16] }
+}
+
+/// Constructs a `Uuid` from 16 raw bytes.
+pub fn Uuid.from_bytes(bytes: [u8; 16]) -> Uuid {
+    Uuid { bytes }
+}
+
+/// Returns true when all 16 bytes are zero.
+pub fn Uuid.is_zero(u: Uuid) -> bool {
+    for i in 0..16u64 {
+        if u.bytes[i] != 0 { return false }
+    }
+    true
+}
+
+/// One raw KIP-482 tagged field inside a flexible-version `TAG_BUFFER`.
+@derive(Eq)
+pub struct TaggedField {
+    pub tag: u32
+    pub data: Vec<u8>
+}
+
+/// Growable big-endian Kafka wire buffer writer.
+pub struct Writer {
+    pub buf: std.bytes.Bytes
+}
+
+/// Creates an empty `Writer`.
+pub fn Writer.new() -> Writer {
+    Writer { buf: std.bytes.Bytes.new() }
+}
+
+/// Creates an empty `Writer` pre-allocated for `cap` bytes.
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Current encoded byte length.
+pub fn Writer.len(w: Writer) -> u64 {
+    w.buf.len()
+}
+
+/// Returns true if no bytes have been written.
+pub fn Writer.is_empty(w: Writer) -> bool {
+    w.buf.is_empty()
+}
+
+/// Borrows the encoded bytes as a slice.
+pub fn Writer.view_of(w: Writer) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consumes the writer and returns the backing `Vec<u8>`.
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn Writer.write_bool(mut w: Writer, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn Writer.write_u8(mut w: Writer, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn Writer.write_i8(mut w: Writer, v: i8) {
+    w.buf.push_byte(v.to_u8())
+}
+
+pub fn Writer.write_u16_be(mut w: Writer, v: u16) {
+    w.buf.push_u16_be(v)
+}
+
+pub fn Writer.write_i16(mut w: Writer, v: i16) {
+    w.buf.push_u16_be(v.to_u16())
+}
+
+pub fn Writer.write_u32_be(mut w: Writer, v: u32) {
+    w.buf.push_u32_be(v)
+}
+
+pub fn Writer.write_i32(mut w: Writer, v: i32) {
+    w.buf.push_u32_be(v.to_u32())
+}
+
+pub fn Writer.write_u64_be(mut w: Writer, v: u64) {
+    w.buf.push_u64_be(v)
+}
+
+pub fn Writer.write_i64(mut w: Writer, v: i64) {
+    w.buf.push_u64_be(v.to_u64())
+}
+
+pub fn Writer.write_raw_bytes(mut w: Writer, data: [u8]) {
+    if data.len() > 0 {
+        w.buf.push_bytes(data)
+    }
+}
+
+pub fn Writer.write_uuid(mut w: Writer, u: Uuid) {
+    w.buf.push_bytes(u.bytes)
+}
+
+/// Writes an unsigned LEB128 32-bit varint (`UNSIGNED_VARINT`).
+pub fn Writer.write_uvarint(mut w: Writer, v: u32) {
+    let cur: u32 = v
+    while cur >= 0x80 {
+        w.buf.push_byte(((cur & 0x7f) | 0x80).to_u8())
+        cur >>= 7
+    }
+    w.buf.push_byte(cur.to_u8())
+}
+
+/// Writes an unsigned LEB128 64-bit varint.
+pub fn Writer.write_uvarlong(mut w: Writer, v: u64) {
+    let cur: u64 = v
+    while cur >= 0x80 {
+        w.buf.push_byte(((cur & 0x7f) | 0x80).to_u8())
+        cur >>= 7
+    }
+    w.buf.push_byte(cur.to_u8())
+}
+
+/// Zig-zag encodes a signed 32-bit integer into `u32`.
+pub fn zigzag_encode_i32(v: i32) -> u32 {
+    let shifted: u32 = v.to_u32() << 1
+    let sign: u32 = (v >> 31).to_u32()
+    shifted ^ sign
+}
+
+/// Zig-zag decodes a `u32` back into `i32`.
+pub fn zigzag_decode_i32(zz: u32) -> i32 {
+    let half: u32 = zz >> 1
+    let sign: u32 = 0u32.wrapping_sub(zz & 1)
+    (half ^ sign).to_i32()
+}
+
+/// Zig-zag encodes a signed 64-bit integer into `u64`.
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    let shifted: u64 = v.to_u64() << 1
+    let sign: u64 = (v >> 63).to_u64()
+    shifted ^ sign
+}
+
+/// Zig-zag decodes a `u64` back into `i64`.
+pub fn zigzag_decode_i64(zz: u64) -> i64 {
+    let half: u64 = zz >> 1
+    let sign: u64 = 0u64.wrapping_sub(zz & 1)
+    (half ^ sign).to_i64()
+}
+
+/// Writes a signed zig-zag 32-bit varint (`VARINT`).
+pub fn Writer.write_varint(mut w: Writer, v: i32) {
+    w.write_uvarint(zigzag_encode_i32(v))
+}
+
+/// Writes a signed zig-zag 64-bit varint (`VARLONG`).
+pub fn Writer.write_varlong(mut w: Writer, v: i64) {
+    w.write_uvarlong(zigzag_encode_i64(v))
+}
+
+/// Writes a standard non-nullable Kafka `STRING` (`[len: i16 BE][utf8]`).
+pub fn Writer.write_string(mut w: Writer, s: str) fails { Error } {
+    if s.len() > 32767 {
+        fail Error.EncodeOverflow { value: s.len(), max: 32767, context: "string" }
+    }
+    w.write_i16(s.len().to_i16())
+    if s.len() > 0 {
+        w.buf.push_str(s)
+    }
+}
+
+/// Writes a standard Kafka `NULLABLE_STRING` (`-1` for `None`, else `[len: i16 BE][utf8]`).
+pub fn Writer.write_nullable_string(mut w: Writer, s: Option<str>) fails { Error } {
+    match s {
+        .None => w.write_i16(-1)
+        .Some(text) => w.write_string(text)?
+    }
+}
+
+/// Writes a flexible Kafka `COMPACT_STRING` (`[len + 1: uvarint][utf8]`).
+pub fn Writer.write_compact_string(mut w: Writer, s: str) fails { Error } {
+    if s.len() >= 4_294_967_295 {
+        fail Error.EncodeOverflow { value: s.len(), max: 4_294_967_294, context: "compact string" }
+    }
+    w.write_uvarint((s.len() + 1).to_u32())
+    if s.len() > 0 {
+        w.buf.push_str(s)
+    }
+}
+
+/// Writes a flexible Kafka `COMPACT_NULLABLE_STRING` (`0` for `None`, else `[len + 1: uvarint][utf8]`).
+pub fn Writer.write_compact_nullable_string(mut w: Writer, s: Option<str>) fails { Error } {
+    match s {
+        .None => w.write_uvarint(0)
+        .Some(text) => w.write_compact_string(text)?
+    }
+}
+
+/// Writes a string in either compact (`flexible = true`) or standard (`flexible = false`) encoding.
+pub fn Writer.write_flex_string(mut w: Writer, s: str, flexible: bool) fails { Error } {
+    if flexible { w.write_compact_string(s)? } else { w.write_string(s)? }
+}
+
+/// Writes a nullable string in either compact (`flexible = true`) or standard (`flexible = false`) encoding.
+pub fn Writer.write_flex_nullable_string(mut w: Writer, s: Option<str>, flexible: bool) fails { Error } {
+    if flexible { w.write_compact_nullable_string(s)? } else { w.write_nullable_string(s)? }
+}
+
+/// Writes standard Kafka `BYTES` (`[len: i32 BE][bytes]`).
+pub fn Writer.write_bytes(mut w: Writer, data: [u8]) fails { Error } {
+    if data.len() > 2_147_483_647 {
+        fail Error.EncodeOverflow { value: data.len(), max: 2_147_483_647, context: "bytes" }
+    }
+    w.write_i32(data.len().to_i32())
+    w.write_raw_bytes(data)
+}
+
+/// Writes standard Kafka `NULLABLE_BYTES` (`-1` for `None`, else `[len: i32 BE][bytes]`).
+pub fn Writer.write_nullable_bytes(mut w: Writer, data: Option<Vec<u8>>) fails { Error } {
+    match data {
+        .None => w.write_i32(-1)
+        .Some(v) => w.write_bytes(v.view_of())?
+    }
+}
+
+/// Writes flexible Kafka `COMPACT_BYTES` (`[len + 1: uvarint][bytes]`).
+pub fn Writer.write_compact_bytes(mut w: Writer, data: [u8]) fails { Error } {
+    if data.len() >= 4_294_967_295 {
+        fail Error.EncodeOverflow { value: data.len(), max: 4_294_967_294, context: "compact bytes" }
+    }
+    w.write_uvarint((data.len() + 1).to_u32())
+    w.write_raw_bytes(data)
+}
+
+/// Writes flexible Kafka `COMPACT_NULLABLE_BYTES` (`0` for `None`, else `[len + 1: uvarint][bytes]`).
+pub fn Writer.write_compact_nullable_bytes(mut w: Writer, data: Option<Vec<u8>>) fails { Error } {
+    match data {
+        .None => w.write_uvarint(0)
+        .Some(v) => w.write_compact_bytes(v.view_of())?
+    }
+}
+
+/// Writes nullable bytes in either compact (`flexible = true`) or standard (`flexible = false`) encoding.
+pub fn Writer.write_flex_nullable_bytes(mut w: Writer, data: Option<Vec<u8>>, flexible: bool) fails { Error } {
+    if flexible { w.write_compact_nullable_bytes(data)? } else { w.write_nullable_bytes(data)? }
+}
+
+/// Writes standard non-nullable `ARRAY` element count (`i32 BE`).
+pub fn Writer.write_array_len(mut w: Writer, len: u64) fails { Error } {
+    if len > 2_147_483_647 {
+        fail Error.EncodeOverflow { value: len, max: 2_147_483_647, context: "array" }
+    }
+    w.write_i32(len.to_i32())
+}
+
+/// Writes standard `NULLABLE_ARRAY` element count (`-1` for `None`).
+pub fn Writer.write_nullable_array_len(mut w: Writer, len: Option<u64>) fails { Error } {
+    match len {
+        .None => w.write_i32(-1)
+        .Some(n) => w.write_array_len(n)?
+    }
+}
+
+/// Writes flexible non-nullable `COMPACT_ARRAY` element count (`len + 1` as `uvarint`).
+pub fn Writer.write_compact_array_len(mut w: Writer, len: u64) fails { Error } {
+    if len >= 4_294_967_295 {
+        fail Error.EncodeOverflow { value: len, max: 4_294_967_294, context: "compact array" }
+    }
+    w.write_uvarint((len + 1).to_u32())
+}
+
+/// Writes flexible `COMPACT_NULLABLE_ARRAY` element count (`0` for `None`, else `len + 1` as `uvarint`).
+pub fn Writer.write_compact_nullable_array_len(mut w: Writer, len: Option<u64>) fails { Error } {
+    match len {
+        .None => w.write_uvarint(0)
+        .Some(n) => w.write_compact_array_len(n)?
+    }
+}
+
+/// Writes a non-nullable array length in compact (`flexible = true`) or standard (`flexible = false`) encoding.
+pub fn Writer.write_flex_array_len(mut w: Writer, len: u64, flexible: bool) fails { Error } {
+    if flexible { w.write_compact_array_len(len)? } else { w.write_array_len(len)? }
+}
+
+/// Writes a nullable array length in compact (`flexible = true`) or standard (`flexible = false`) encoding.
+pub fn Writer.write_flex_nullable_array_len(mut w: Writer, len: Option<u64>, flexible: bool) fails { Error } {
+    if flexible { w.write_compact_nullable_array_len(len)? } else { w.write_nullable_array_len(len)? }
+}
+
+/// Writes an empty `TAG_BUFFER` (single `0x00` byte).
+pub fn Writer.write_empty_tagged_fields(mut w: Writer) {
+    w.write_uvarint(0)
+}
+
+/// Writes a KIP-482 `TAG_BUFFER` (`[count: uvarint]([tag: uvarint][size: uvarint][data])*`).
+/// Tags must be in strictly ascending order per KIP-482.
+pub fn Writer.write_tagged_fields(mut w: Writer, tags: Vec<TaggedField>) fails { Error } {
+    if tags.len() > 4_294_967_295 {
+        fail Error.EncodeOverflow { value: tags.len(), max: 4_294_967_295, context: "tagged fields" }
+    }
+    w.write_uvarint(tags.len().to_u32())
+    let prev_set: bool = false
+    let prev_tag: u32 = 0
+    for i in 0..tags.len() {
+        let tag: u32 = tags[i].tag
+        if prev_set && tag <= prev_tag {
+            fail Error.InvalidTaggedFields { reason: "tagged fields must be in strictly ascending tag order" }
+        }
+        prev_set = true
+        prev_tag = tag
+        let data_len: u64 = tags[i].data.len()
+        if data_len > 4_294_967_295 {
+            fail Error.EncodeOverflow { value: data_len, max: 4_294_967_295, context: "tagged field payload" }
+        }
+        w.write_uvarint(tag)
+        w.write_uvarint(data_len.to_u32())
+        w.write_raw_bytes(tags[i].data.view_of())
+    }
+}
+
+/// Zero-copy position cursor for decoding Kafka wire bytes from a borrowed `[u8]` slice.
+@derive(Copy, Eq)
+pub struct Cursor {
+    pub pos: u64
+}
+
+/// Creates a cursor at byte offset 0.
+pub fn Cursor.new() -> Cursor {
+    Cursor { pos: 0 }
+}
+
+/// Creates a cursor at byte offset `pos`.
+pub fn Cursor.at(pos: u64) -> Cursor {
+    Cursor { pos }
+}
+
+/// Remaining unread bytes in `src`.
+pub fn Cursor.remaining(c: Cursor, src: [u8]) -> u64 {
+    if c.pos >= src.len() { 0 } else { src.len() - c.pos }
+}
+
+/// Returns true when the cursor has consumed all bytes in `src`.
+pub fn Cursor.is_eof(c: Cursor, src: [u8]) -> bool {
+    c.pos >= src.len()
+}
+
+/// Fails with `TrailingBytes` if unread bytes remain in `src`.
+pub fn Cursor.expect_eof(c: Cursor, src: [u8], context: str) fails { Error } {
+    let rem: u64 = c.remaining(src)
+    if rem > 0 {
+        fail Error.TrailingBytes { remaining: rem, context: context.clone() }
+    }
+}
+
+priv fn ensure_avail(c: Cursor, src: [u8], needed: u64, context: str) fails { Error } {
+    let rem: u64 = c.remaining(src)
+    if rem < needed {
+        fail Error.UnexpectedEof { needed, remaining: rem, context: context.clone() }
+    }
+}
+
+pub fn Cursor.read_u8(mut c: Cursor, src: [u8]) -> u8 fails { Error } {
+    ensure_avail(c, src, 1, "u8")?
+    let v: u8 = src[c.pos]
+    c.pos += 1
+    v
+}
+
+pub fn Cursor.read_i8(mut c: Cursor, src: [u8]) -> i8 fails { Error } {
+    ensure_avail(c, src, 1, "i8")?
+    let v: i8 = src[c.pos].to_i8()
+    c.pos += 1
+    v
+}
+
+pub fn Cursor.read_bool(mut c: Cursor, src: [u8]) -> bool fails { Error } {
+    ensure_avail(c, src, 1, "bool")?
+    let v: u8 = src[c.pos]
+    c.pos += 1
+    v != 0
+}
+
+pub fn Cursor.read_u16_be(mut c: Cursor, src: [u8]) -> u16 fails { Error } {
+    ensure_avail(c, src, 2, "u16")?
+    let v: u16 = std.bytes.load_u16_be(src, c.pos)
+    c.pos += 2
+    v
+}
+
+pub fn Cursor.read_i16(mut c: Cursor, src: [u8]) -> i16 fails { Error } {
+    ensure_avail(c, src, 2, "i16")?
+    let v: i16 = std.bytes.load_u16_be(src, c.pos).to_i16()
+    c.pos += 2
+    v
+}
+
+pub fn Cursor.read_u32_be(mut c: Cursor, src: [u8]) -> u32 fails { Error } {
+    ensure_avail(c, src, 4, "u32")?
+    let v: u32 = std.bytes.load_u32_be(src, c.pos)
+    c.pos += 4
+    v
+}
+
+pub fn Cursor.read_i32(mut c: Cursor, src: [u8]) -> i32 fails { Error } {
+    ensure_avail(c, src, 4, "i32")?
+    let v: i32 = std.bytes.load_u32_be(src, c.pos).to_i32()
+    c.pos += 4
+    v
+}
+
+pub fn Cursor.read_u64_be(mut c: Cursor, src: [u8]) -> u64 fails { Error } {
+    ensure_avail(c, src, 8, "u64")?
+    let v: u64 = std.bytes.load_u64_be(src, c.pos)
+    c.pos += 8
+    v
+}
+
+pub fn Cursor.read_i64(mut c: Cursor, src: [u8]) -> i64 fails { Error } {
+    ensure_avail(c, src, 8, "i64")?
+    let v: i64 = std.bytes.load_u64_be(src, c.pos).to_i64()
+    c.pos += 8
+    v
+}
+
+pub fn Cursor.read_uuid(mut c: Cursor, src: [u8]) -> Uuid fails { Error } {
+    ensure_avail(c, src, 16, "uuid")?
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = src[c.pos + i]
+    }
+    c.pos += 16
+    Uuid { bytes: out }
+}
+
+/// Reads an unsigned LEB128 32-bit varint (`UNSIGNED_VARINT`), failing closed on EOF or overflow.
+pub fn Cursor.read_uvarint(mut c: Cursor, src: [u8]) -> u32 fails { Error } {
+    let val: u32 = 0
+    for i in 0..5u32 {
+        ensure_avail(c, src, 1, "uvarint")?
+        let b: u8 = src[c.pos]
+        c.pos += 1
+        if i == 4 && b > 0x0f {
+            fail Error.VarintOverflow { kind: "uvarint" }
+        }
+        val |= (b & 0x7f).to_u32() << (i * 7)
+        if b < 0x80 {
+            return val
+        }
+    }
+    fail Error.VarintOverflow { kind: "uvarint" }
+}
+
+/// Reads an unsigned LEB128 64-bit varint, failing closed on EOF or overflow.
+pub fn Cursor.read_uvarlong(mut c: Cursor, src: [u8]) -> u64 fails { Error } {
+    let val: u64 = 0
+    for i in 0..10u64 {
+        ensure_avail(c, src, 1, "uvarlong")?
+        let b: u8 = src[c.pos]
+        c.pos += 1
+        if i == 9 && b > 0x01 {
+            fail Error.VarintOverflow { kind: "uvarlong" }
+        }
+        val |= (b & 0x7f).to_u64() << (i * 7)
+        if b < 0x80 {
+            return val
+        }
+    }
+    fail Error.VarintOverflow { kind: "uvarlong" }
+}
+
+/// Reads a signed zig-zag 32-bit varint (`VARINT`).
+pub fn Cursor.read_varint(mut c: Cursor, src: [u8]) -> i32 fails { Error } {
+    let zz: u32 = c.read_uvarint(src)?
+    zigzag_decode_i32(zz)
+}
+
+/// Reads a signed zig-zag 64-bit varint (`VARLONG`).
+pub fn Cursor.read_varlong(mut c: Cursor, src: [u8]) -> i64 fails { Error } {
+    let zz: u64 = c.read_uvarlong(src)?
+    zigzag_decode_i64(zz)
+}
+
+/// Reads exactly `len` raw bytes into an owned `Vec<u8>`.
+pub fn Cursor.read_raw_bytes(mut c: Cursor, src: [u8], len: u64, context: str) -> Vec<u8> fails { Error } {
+    ensure_avail(c, src, len, context)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    if len > 0 {
+        out.push_bytes(src[c.pos..(c.pos + len)])
+    }
+    c.pos += len
+    out
+}
+
+/// Skips `len` bytes without allocating.
+pub fn Cursor.skip(mut c: Cursor, src: [u8], len: u64, context: str) fails { Error } {
+    ensure_avail(c, src, len, context)?
+    c.pos += len
+}
+
+priv fn read_utf8_len(mut c: Cursor, src: [u8], len: u64, context: str) -> str fails { Error } {
+    ensure_avail(c, src, len, context)?
+    let start: u64 = c.pos
+    let end: u64 = start + len
+    let text: str = try {
+        std.text.from_utf8_slice(src[start..end])?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { context: context.clone() }
+    }
+    c.pos = end
+    text
+}
+
+/// Reads a standard non-nullable Kafka `STRING` (`[len: i16 BE][utf8]`).
+pub fn Cursor.read_string(mut c: Cursor, src: [u8]) -> str fails { Error } {
+    let len: i16 = c.read_i16(src)?
+    if len < 0 {
+        fail Error.InvalidLength { length: len.to_i64(), context: "string" }
+    }
+    read_utf8_len(mut c, src, len.to_u64(), "string")?
+}
+
+/// Reads a standard Kafka `NULLABLE_STRING`.
+pub fn Cursor.read_nullable_string(mut c: Cursor, src: [u8]) -> Option<str> fails { Error } {
+    let len: i16 = c.read_i16(src)?
+    if len == -1 { return .None }
+    if len < -1 {
+        fail Error.InvalidLength { length: len.to_i64(), context: "nullable string" }
+    }
+    .Some(read_utf8_len(mut c, src, len.to_u64(), "nullable string")?)
+}
+
+/// Reads a flexible non-nullable Kafka `COMPACT_STRING`.
+pub fn Cursor.read_compact_string(mut c: Cursor, src: [u8]) -> str fails { Error } {
+    let raw: u32 = c.read_uvarint(src)?
+    if raw == 0 {
+        fail Error.InvalidLength { length: -1, context: "compact string" }
+    }
+    read_utf8_len(mut c, src, (raw - 1).to_u64(), "compact string")?
+}
+
+/// Reads a flexible Kafka `COMPACT_NULLABLE_STRING`.
+pub fn Cursor.read_compact_nullable_string(mut c: Cursor, src: [u8]) -> Option<str> fails { Error } {
+    let raw: u32 = c.read_uvarint(src)?
+    if raw == 0 { return .None }
+    .Some(read_utf8_len(mut c, src, (raw - 1).to_u64(), "compact nullable string")?)
+}
+
+pub fn Cursor.read_flex_string(mut c: Cursor, src: [u8], flexible: bool) -> str fails { Error } {
+    if flexible { c.read_compact_string(src)? } else { c.read_string(src)? }
+}
+
+pub fn Cursor.read_flex_nullable_string(mut c: Cursor, src: [u8], flexible: bool) -> Option<str> fails { Error } {
+    if flexible { c.read_compact_nullable_string(src)? } else { c.read_nullable_string(src)? }
+}
+
+/// Reads standard non-nullable Kafka `BYTES` (`[len: i32 BE][bytes]`).
+pub fn Cursor.read_bytes(mut c: Cursor, src: [u8]) -> Vec<u8> fails { Error } {
+    let len: i32 = c.read_i32(src)?
+    if len < 0 {
+        fail Error.InvalidLength { length: len.to_i64(), context: "bytes" }
+    }
+    c.read_raw_bytes(src, len.to_u64(), "bytes")?
+}
+
+/// Reads standard Kafka `NULLABLE_BYTES`.
+pub fn Cursor.read_nullable_bytes(mut c: Cursor, src: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let len: i32 = c.read_i32(src)?
+    if len == -1 { return .None }
+    if len < -1 {
+        fail Error.InvalidLength { length: len.to_i64(), context: "nullable bytes" }
+    }
+    .Some(c.read_raw_bytes(src, len.to_u64(), "nullable bytes")?)
+}
+
+/// Reads flexible non-nullable Kafka `COMPACT_BYTES`.
+pub fn Cursor.read_compact_bytes(mut c: Cursor, src: [u8]) -> Vec<u8> fails { Error } {
+    let raw: u32 = c.read_uvarint(src)?
+    if raw == 0 {
+        fail Error.InvalidLength { length: -1, context: "compact bytes" }
+    }
+    c.read_raw_bytes(src, (raw - 1).to_u64(), "compact bytes")?
+}
+
+/// Reads flexible Kafka `COMPACT_NULLABLE_BYTES`.
+pub fn Cursor.read_compact_nullable_bytes(mut c: Cursor, src: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let raw: u32 = c.read_uvarint(src)?
+    if raw == 0 { return .None }
+    .Some(c.read_raw_bytes(src, (raw - 1).to_u64(), "compact nullable bytes")?)
+}
+
+pub fn Cursor.read_flex_nullable_bytes(mut c: Cursor, src: [u8], flexible: bool) -> Option<Vec<u8>> fails { Error } {
+    if flexible { c.read_compact_nullable_bytes(src)? } else { c.read_nullable_bytes(src)? }
+}
+
+/// Reads standard non-nullable `ARRAY` element count (`i32 BE`).
+pub fn Cursor.read_array_len(mut c: Cursor, src: [u8]) -> u64 fails { Error } {
+    let len: i32 = c.read_i32(src)?
+    if len < 0 {
+        fail Error.InvalidLength { length: len.to_i64(), context: "array" }
+    }
+    len.to_u64()
+}
+
+/// Reads standard `NULLABLE_ARRAY` element count (`-1` -> `.None`).
+pub fn Cursor.read_nullable_array_len(mut c: Cursor, src: [u8]) -> Option<u64> fails { Error } {
+    let len: i32 = c.read_i32(src)?
+    if len == -1 { return .None }
+    if len < -1 {
+        fail Error.InvalidLength { length: len.to_i64(), context: "nullable array" }
+    }
+    .Some(len.to_u64())
+}
+
+/// Reads flexible non-nullable `COMPACT_ARRAY` element count.
+pub fn Cursor.read_compact_array_len(mut c: Cursor, src: [u8]) -> u64 fails { Error } {
+    let raw: u32 = c.read_uvarint(src)?
+    if raw == 0 {
+        fail Error.InvalidLength { length: -1, context: "compact array" }
+    }
+    (raw - 1).to_u64()
+}
+
+/// Reads flexible `COMPACT_NULLABLE_ARRAY` element count (`0` -> `.None`).
+pub fn Cursor.read_compact_nullable_array_len(mut c: Cursor, src: [u8]) -> Option<u64> fails { Error } {
+    let raw: u32 = c.read_uvarint(src)?
+    if raw == 0 { return .None }
+    .Some((raw - 1).to_u64())
+}
+
+pub fn Cursor.read_flex_array_len(mut c: Cursor, src: [u8], flexible: bool) -> u64 fails { Error } {
+    if flexible { c.read_compact_array_len(src)? } else { c.read_array_len(src)? }
+}
+
+pub fn Cursor.read_flex_nullable_array_len(mut c: Cursor, src: [u8], flexible: bool) -> Option<u64> fails { Error } {
+    if flexible { c.read_compact_nullable_array_len(src)? } else { c.read_nullable_array_len(src)? }
+}
+
+/// Reads a KIP-482 `TAG_BUFFER`, validating ascending tag order and preserving all entries.
+pub fn Cursor.read_tagged_fields(mut c: Cursor, src: [u8]) -> Vec<TaggedField> fails { Error } {
+    let count: u32 = c.read_uvarint(src)?
+    if count == 0 { return [] }
+    // Each tagged field requires at least 2 bytes (tag + size varints), so reject impossible counts
+    // before allocating capacity.
+    let needed_min: u64 = count.to_u64() * 2
+    ensure_avail(c, src, needed_min, "tagged fields")?
+    let out: Vec<TaggedField> = Vec.with_capacity<TaggedField>(count.to_u64())
+    let prev_set: bool = false
+    let prev_tag: u32 = 0
+    for _ in 0..count.to_u64() {
+        let tag: u32 = c.read_uvarint(src)?
+        if prev_set && tag <= prev_tag {
+            fail Error.InvalidTaggedFields { reason: "tagged fields not in strictly ascending tag order" }
+        }
+        prev_set = true
+        prev_tag = tag
+        let size: u32 = c.read_uvarint(src)?
+        let data: Vec<u8> = c.read_raw_bytes(src, size.to_u64(), "tagged field payload")?
+        out.push(TaggedField { tag, data })
+    }
+    out
+}
+
+/// Skips a KIP-482 `TAG_BUFFER` without allocating, still validating tag ordering and bounds.
+pub fn Cursor.skip_tagged_fields(mut c: Cursor, src: [u8]) fails { Error } {
+    let count: u32 = c.read_uvarint(src)?
+    if count == 0 { return }
+    let prev_set: bool = false
+    let prev_tag: u32 = 0
+    for _ in 0..count.to_u64() {
+        let tag: u32 = c.read_uvarint(src)?
+        if prev_set && tag <= prev_tag {
+            fail Error.InvalidTaggedFields { reason: "tagged fields not in strictly ascending tag order" }
+        }
+        prev_set = true
+        prev_tag = tag
+        let size: u32 = c.read_uvarint(src)?
+        c.skip(src, size.to_u64(), "tagged field payload")?
+    }
+}
+
+/// Caps initial `Vec.with_capacity` for array decoding using remaining buffer bytes so a
+/// malicious array length prefix cannot trigger an upfront out-of-memory allocation.
+priv fn safe_array_cap(count: u64, min_elem_bytes: u64, rem: u64) -> u64 {
+    let max_possible: u64 = if min_elem_bytes == 0 { count } else { rem / min_elem_bytes }
+    if count < max_possible { count } else { max_possible }
+}

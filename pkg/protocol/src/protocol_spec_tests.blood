@@ -1,0 +1,557 @@
+namespace nomak.protocol
+
+/// Abstract streaming TCP frame decoder state for `verify.spec` exhaustive model checking.
+///
+/// Tracks the remaining raw byte queue (`pending_len`), delivered frame lengths (`delivered`),
+/// whether the stream has entered a fail-closed terminal error state (`failed_closed`), and the
+/// bounded framing limit (`max_frame_size`).
+@derive(Eq, Hash)
+priv struct FrameStreamState {
+    pending: Vec<u8>
+    delivered: Vec<u64>
+    failed_closed: bool
+}
+
+/// Actions driving the streaming frame decoder: append valid encoded frames (possibly split across
+/// chunks), inject an oversized or negative length prefix, or drain one complete frame.
+@derive(Copy, Eq, Hash)
+priv enum FrameStreamAction {
+    FeedValidByte { payload_len: u8, chunk_half: u8 }
+    FeedOversizedHeader
+    FeedNegativeHeader
+    Drain
+}
+
+/// Bounded streaming frame-decoder specification model (`max_frame_size = 4`, `max_frames = 3`).
+@derive(Copy)
+priv struct FrameStreamModel {
+    max_frame_size: u64
+    max_frames: u64
+}
+
+/// Intentionally broken mutant that fails to fail-closed on oversized headers (used with
+/// `verify.breaks` to prove the invariant catches regressions).
+@derive(Copy)
+priv struct BrokenOversizedFrameModel {
+    max_frame_size: u64
+    max_frames: u64
+}
+
+priv fn make_tagged_frame(payload_len: u8) -> Vec<u8> {
+    let n: u64 = payload_len.to_u64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FRAME_LENGTH_PREFIX_LEN + n)
+    out.push_u32_be(n.to_u32())
+    for i in 0..n {
+        out.push_byte((0x41 + i).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn frame_action_name(a: FrameStreamAction) -> str {
+    match a {
+        .FeedValidByte { payload_len, chunk_half } => "feed(len=$payload_len,half=$chunk_half)"
+        .FeedOversizedHeader => "feed_oversized"
+        .FeedNegativeHeader => "feed_negative"
+        .Drain => "drain"
+    }
+}
+
+priv fn frame_model_init(mut out: Vec<FrameStreamState>) {
+    out.push(FrameStreamState { pending: [], delivered: [], failed_closed: false })
+}
+
+priv fn frame_model_actions(m_max_frames: u64, s: FrameStreamState, mut out: Vec<FrameStreamAction>) {
+    if s.failed_closed {
+        return
+    }
+    if s.delivered.len() < m_max_frames && s.pending.len() < 12 {
+        out.push(FrameStreamAction.FeedValidByte { payload_len: 0u8, chunk_half: 0u8 })
+        out.push(FrameStreamAction.FeedValidByte { payload_len: 2u8, chunk_half: 0u8 })
+        out.push(FrameStreamAction.FeedValidByte { payload_len: 2u8, chunk_half: 1u8 })
+    }
+    if s.pending.is_empty() && s.delivered.len() < m_max_frames {
+        out.push(FrameStreamAction.FeedOversizedHeader)
+        out.push(FrameStreamAction.FeedNegativeHeader)
+    }
+    if !s.pending.is_empty() {
+        out.push(FrameStreamAction.Drain)
+    }
+}
+
+priv fn frame_model_step(max_frame_size: u64, s: FrameStreamState, a: FrameStreamAction) -> Option<FrameStreamState> {
+    if s.failed_closed {
+        return .None
+    }
+    match a {
+        .FeedValidByte { payload_len, chunk_half } => {
+            let f: Vec<u8> = make_tagged_frame(payload_len)
+            let pending: Vec<u8> = s.pending.clone()
+            if chunk_half == 0u8 {
+                pending.push_bytes(f.view_of())
+            } else {
+                // Feed only first 3 bytes (incomplete header), then the rest is fed by another action
+                // or kept incomplete until another valid frame is fed — here split into two halves:
+                // feed first 3 bytes only when pending is empty, else feed remaining bytes.
+                if pending.is_empty() {
+                    pending.push_bytes(f.view_of()[0..3])
+                } else if pending.len() == 3 {
+                    pending.push_bytes(f.view_of()[3..])
+                } else {
+                    return .None
+                }
+            }
+            .Some(FrameStreamState { pending, delivered: s.delivered.clone(), failed_closed: false })
+        }
+        .FeedOversizedHeader => {
+            if !s.pending.is_empty() { return .None }
+            let pending: Vec<u8> = [0u8, 0u8, 0u8, (max_frame_size + 1).to_u8()]
+            .Some(FrameStreamState { pending, delivered: s.delivered.clone(), failed_closed: false })
+        }
+        .FeedNegativeHeader => {
+            if !s.pending.is_empty() { return .None }
+            let pending: Vec<u8> = [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+            .Some(FrameStreamState { pending, delivered: s.delivered.clone(), failed_closed: false })
+        }
+        .Drain => {
+            if s.pending.is_empty() { return .None }
+            if s.pending.len() < 4 {
+                return .Some(s.clone())
+            }
+            let raw_len: i32 = std.bytes.load_u32_be(s.pending.view_of(), 0).to_i32()
+            if raw_len < 0 || raw_len.to_u64() > max_frame_size {
+                return .Some(FrameStreamState { pending: [], delivered: s.delivered.clone(), failed_closed: true })
+            }
+            let total: u64 = 4 + raw_len.to_u64()
+            if s.pending.len() < total {
+                return .Some(s.clone())
+            }
+            let rest: Vec<u8> = Vec.with_capacity<u8>(s.pending.len() - total)
+            if s.pending.len() > total {
+                rest.push_bytes(s.pending.view_of()[total..])
+            }
+            let delivered: Vec<u64> = s.delivered.clone()
+            delivered.push(raw_len.to_u64())
+            .Some(FrameStreamState { pending: rest, delivered, failed_closed: false })
+        }
+    }
+}
+
+priv fn frame_model_check(max_frame_size: u64, s: FrameStreamState, mut broken: Vec<verify.FailureId>) {
+    // Invariant 1: no delivered frame ever exceeds max_frame_size
+    for i in 0..s.delivered.len() {
+        if s.delivered[i] > max_frame_size {
+            broken.push(verify.FailureId.invariant("frame", verify.FailureKind.Custom("delivered-exceeds-max")))
+            break
+        }
+    }
+    // Invariant 2: once failed closed, pending buffer is cleared
+    if s.failed_closed && !s.pending.is_empty() {
+        broken.push(verify.FailureId.invariant("frame", verify.FailureKind.Custom("failed-stream-not-cleared")))
+    }
+}
+
+impl verify.Named<FrameStreamAction> for FrameStreamModel {
+    fn action_name(_m: Self, a: FrameStreamAction) -> str { frame_action_name(a) }
+}
+
+impl verify.Model<FrameStreamState, FrameStreamAction> for FrameStreamModel {
+    fn init(_m: Self, mut out: Vec<FrameStreamState>) { frame_model_init(mut out) }
+    fn actions(m: Self, s: FrameStreamState, mut out: Vec<FrameStreamAction>) { frame_model_actions(m.max_frames, s, mut out) }
+    fn step(m: Self, s: FrameStreamState, a: FrameStreamAction) -> Option<FrameStreamState> { frame_model_step(m.max_frame_size, s, a) }
+    fn check(m: Self, s: FrameStreamState, mut broken: Vec<verify.FailureId>) { frame_model_check(m.max_frame_size, s, mut broken) }
+}
+
+impl verify.Named<FrameStreamAction> for BrokenOversizedFrameModel {
+    fn action_name(_m: Self, a: FrameStreamAction) -> str { frame_action_name(a) }
+}
+
+impl verify.Model<FrameStreamState, FrameStreamAction> for BrokenOversizedFrameModel {
+    fn init(_m: Self, mut out: Vec<FrameStreamState>) { frame_model_init(mut out) }
+    fn actions(m: Self, s: FrameStreamState, mut out: Vec<FrameStreamAction>) { frame_model_actions(m.max_frames, s, mut out) }
+    fn step(m: Self, s: FrameStreamState, a: FrameStreamAction) -> Option<FrameStreamState> {
+        match a {
+            .Drain => {
+                if s.pending.len() >= 4 {
+                    let raw_len: i32 = std.bytes.load_u32_be(s.pending.view_of(), 0).to_i32()
+                    if raw_len > 0 && raw_len.to_u64() > m.max_frame_size {
+                        // Planted bug: accepts oversized length instead of failing closed!
+                        let delivered: Vec<u64> = s.delivered.clone()
+                        delivered.push(raw_len.to_u64())
+                        return .Some(FrameStreamState { pending: [], delivered, failed_closed: false })
+                    }
+                }
+                frame_model_step(m.max_frame_size, s, a)
+            }
+            _ => frame_model_step(m.max_frame_size, s, a)
+        }
+    }
+    fn check(m: Self, s: FrameStreamState, mut broken: Vec<verify.FailureId>) { frame_model_check(m.max_frame_size, s, mut broken) }
+}
+
+/// Real `nomak.protocol` frame decoder SUT checked against `FrameStreamModel` via `Spec.conform`.
+priv struct FrameStreamSut {
+    max_frame_size: u64
+    buf: std.bytes.Bytes
+    delivered: Vec<u64>
+    failed_closed: bool
+}
+
+impl verify.Sut<FrameStreamState, FrameStreamAction> for FrameStreamSut {
+    fn reset(mut sut: Self) {
+        sut.buf.clear()
+        sut.delivered.clear()
+        sut.failed_closed = false
+    }
+
+    fn apply(mut sut: Self, a: FrameStreamAction) fails { verify.Refused } {
+        if sut.failed_closed {
+            fail verify.Refused {}
+        }
+        match a {
+            .FeedValidByte { payload_len, chunk_half } => {
+                let f: Vec<u8> = make_tagged_frame(payload_len)
+                if chunk_half == 0u8 {
+                    sut.buf.push_bytes(f.view_of())
+                } else {
+                    if sut.buf.is_empty() {
+                        sut.buf.push_bytes(f.view_of()[0..3])
+                    } else if sut.buf.len() == 3 {
+                        sut.buf.push_bytes(f.view_of()[3..])
+                    } else {
+                        fail verify.Refused {}
+                    }
+                }
+            }
+            .FeedOversizedHeader => {
+                if !sut.buf.is_empty() { fail verify.Refused {} }
+                sut.buf.push_u32_be((sut.max_frame_size + 1).to_u32())
+            }
+            .FeedNegativeHeader => {
+                if !sut.buf.is_empty() { fail verify.Refused {} }
+                sut.buf.push_u32_be(0xffffffff)
+            }
+            .Drain => {
+                if sut.buf.is_empty() { fail verify.Refused {} }
+                let res: Result<FrameStatus, Error> = try {
+                    .Ok(inspect_frame(sut.buf.view_of(), sut.max_frame_size)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match res {
+                    .Ok(.Incomplete { .. }) => ()
+                    .Ok(.Complete { payload_start, payload_end, next_pos }) => {
+                        sut.delivered.push(payload_end - payload_start)
+                        sut.buf.consume(next_pos)
+                    }
+                    .Err(_) => {
+                        sut.buf.clear()
+                        sut.failed_closed = true
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> FrameStreamState {
+        let pending: Vec<u8> = Vec.with_capacity<u8>(sut.buf.len())
+        if !sut.buf.is_empty() {
+            pending.push_bytes(sut.buf.view_of())
+        }
+        FrameStreamState {
+            pending,
+            delivered: sut.delivered.clone(),
+            failed_closed: sut.failed_closed,
+        }
+    }
+}
+
+test "verify.spec explore and conform prove streaming frame decoder fail-closed invariants" {
+    let model: FrameStreamModel = FrameStreamModel { max_frame_size: 4, max_frames: 2 }
+    let sp = verify.spec<FrameStreamModel, FrameStreamState, FrameStreamAction>(model)
+    let explored = sp.try_explore(.{ name: "frame_stream_model", deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() > 10
+
+    let mutant = verify.spec<BrokenOversizedFrameModel, FrameStreamState, FrameStreamAction>(
+        BrokenOversizedFrameModel { max_frame_size: 4, max_frames: 2 },
+    ).try_explore(.{ name: "frame_stream_mutant", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "oversized_accepted",
+            mutant,
+            op: .Some("frame"),
+            kind: .Some(.Custom("delivered-exceeds-max")),
+        ),
+    ])
+
+    let sut: FrameStreamSut = FrameStreamSut {
+        max_frame_size: 4,
+        buf: std.bytes.Bytes.new(),
+        delivered: [],
+        failed_closed: false,
+    }
+    sp.conform(explored.space, mut sut, .{ name: "frame_stream_conform" })
+}
+
+test "verify.property varint and zigzag round-trip across randomized integer values" {
+    verify.property(seed: 202602, trials: 200) { mut t =>
+        let res: Result<bool, Error> = try {
+            let n: u64 = t.uint_span(1, 12)
+            let vals32: Vec<i32> = []
+            let vals64: Vec<i64> = []
+            let uvals32: Vec<u32> = []
+            let w: Writer = Writer.new()
+            for _ in 0..n {
+                let raw: u64 = t.uint_span(0, 0xffff_ffff_ffff_ffff)
+                let v32: i32 = raw.to_u32().to_i32()
+                let v64: i64 = raw.to_i64()
+                let u32v: u32 = (raw >> 17).to_u32()
+                vals32.push(v32)
+                vals64.push(v64)
+                uvals32.push(u32v)
+                w.write_varint(v32)
+                w.write_varlong(v64)
+                w.write_uvarint(u32v)
+            }
+            let bytes: Vec<u8> = Writer.into_vec(move w)
+            let cur: Cursor = Cursor.new()
+            let ok: bool = true
+            for i in 0..n {
+                if cur.read_varint(bytes.view_of())? != vals32[i]
+                    || cur.read_varlong(bytes.view_of())? != vals64[i]
+                    || cur.read_uvarint(bytes.view_of())? != uvals32[i]
+                {
+                    ok = false
+                    break
+                }
+            }
+            cur.expect_eof(bytes.view_of(), "prop varints")?
+            .Ok(ok)
+        } catch {
+            e => .Err(e)
+        }
+        res is .Ok(true)
+    }
+}
+
+test "verify.property arbitrary chunked frame stream reassembles exact payloads" {
+    verify.property(seed: 202603, trials: 120) { mut t =>
+        let res: Result<bool, Error> = try {
+            let count: u64 = t.uint_span(1, 6)
+            let expected: Vec<Vec<u8>> = []
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            for _ in 0..count {
+                let p: Vec<u8> = t.bytes(64)
+                encode_frame_into(p.view_of(), 1024, mut wire)?
+                expected.push(p)
+            }
+            let stream: [u8] = wire.view_of()
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let got: Vec<Vec<u8>> = []
+            let pos: u64 = 0
+            while pos < stream.len() {
+                let step: u64 = t.uint_span(1, 9)
+                let end: u64 = if pos + step > stream.len() { stream.len() } else { pos + step }
+                rx.push_bytes(stream[pos..end])
+                pos = end
+                while true {
+                    match inspect_frame(rx.view_of(), 1024)? {
+                        .Incomplete { .. } => break
+                        .Complete { .. } => {
+                            let (payload, consumed) = decode_frame(rx.view_of(), 1024)?
+                            got.push(payload)
+                            rx.consume(consumed)
+                        }
+                    }
+                }
+            }
+            .Ok(rx.is_empty() && got == expected)
+        } catch {
+            e => .Err(e)
+        }
+        res is .Ok(true)
+    }
+}
+
+test "verify.property RecordBatch v2 round-trip and single-bit CRC-32C tamper detection" {
+    verify.property(seed: 202604, trials: 100) { mut t =>
+        let res: Result<bool, Error> = try {
+            let rec_count: u64 = t.uint_span(1, 5)
+            let recs: Vec<Record> = []
+            for idx in 0..rec_count {
+                let has_key: bool = t.pick(2) == 1
+                let has_val: bool = t.pick(2) == 1
+                let k: Option<Vec<u8>> = if has_key { .Some(t.bytes(16)) } else { .None }
+                let v: Option<Vec<u8>> = if has_val { .Some(t.bytes(32)) } else { .None }
+                recs.push(Record {
+                    timestamp_delta: (idx * 5).to_i64(),
+                    offset_delta: idx.to_i32(),
+                    key: k,
+                    value: v,
+                })
+            }
+            let batch: RecordBatch = RecordBatch {
+                base_offset: t.uint_span(0, 100_000).to_i64(),
+                partition_leader_epoch: t.uint_span(0, 10).to_i32(),
+                last_offset_delta: (rec_count - 1).to_i32(),
+                base_timestamp: 1_700_000_000_000,
+                max_timestamp: 1_700_000_000_000 + ((rec_count - 1) * 5).to_i64(),
+                records: recs,
+            }
+            let raw: Vec<u8> = batch.encode()?
+            let decoded: Vec<RecordBatch> = decode_record_batches(raw.view_of())?
+            if decoded.len() != 1 || decoded[0] != batch {
+                .Ok(false)
+            } else {
+                // Flip any single bit in the CRC-covered tail ([21..raw.len()]) -> must fail CrcMismatch
+                let tamper_pos: u64 = t.uint_span(RECORD_BATCH_ATTRIBUTES_OFFSET, raw.len() - 1)
+                let bit: u8 = (1u8 << t.pick(8).to_u8())
+                let bad: Vec<u8> = raw.clone()
+                bad[tamper_pos] = bad[tamper_pos] ^ bit
+                let chk: Result<RecordBatchHeader, Error> = try {
+                    .Ok(decode_record_batch_header(bad.view_of(), 0, true)?)
+                } catch {
+                    e => .Err(e)
+                }
+                .Ok(chk is .Err(.CrcMismatch { .. }) || chk is .Err(.InvalidRecordBatch { .. }))
+            }
+        } catch {
+            e => .Err(e)
+        }
+        res is .Ok(true)
+    }
+}
+
+test "verify.property full Kafka request/response dispatch round-trip across randomized APIs and versions" {
+    verify.property(seed: 202605, trials: 120) { mut t =>
+        let res: Result<bool, Error> = try {
+            let api_pick: u64 = t.pick(6)
+            let cid: i32 = t.uint_span(1, 100_000).to_i32()
+            let cid_str: Option<str> = if t.pick(2) == 0 { .None } else { .Some("prop-cli") }
+            if api_pick == 0 {
+                let v: i16 = t.uint_span(0, 3).to_i16()
+                let req: ApiVersionsRequest = if v >= 3 {
+                    ApiVersionsRequest { client_software_name: "nomak", client_software_version: "0.1" }
+                } else {
+                    ApiVersionsRequest {}
+                }
+                let hdr: RequestHeader = RequestHeader {
+                    request_api_key: ApiKey.ApiVersions.code(),
+                    request_api_version: v,
+                    correlation_id: cid,
+                    client_id: cid_str,
+                }
+                let req_body: RequestBody = RequestBody.ApiVersions(req)
+                let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+                let (dec, n) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+                .Ok(n == frame.len() && dec.header == hdr && dec.body == req_body)
+            } else if api_pick == 1 {
+                let v: i16 = t.uint_span(0, 12).to_i16()
+                let req: MetadataRequest = MetadataRequest {
+                    topics: if t.pick(2) == 0 { .None } else { .Some([MetadataRequestTopic { name: .Some("t1") }]) },
+                    allow_auto_topic_creation: if v >= 4 { t.pick(2) == 1 } else { true },
+                    include_cluster_authorized_operations: v >= 8 && v <= 10 && t.pick(2) == 1,
+                    include_topic_authorized_operations: v >= 8 && t.pick(2) == 1,
+                }
+                let hdr: RequestHeader = RequestHeader {
+                    request_api_key: ApiKey.Metadata.code(),
+                    request_api_version: v,
+                    correlation_id: cid,
+                    client_id: cid_str,
+                }
+                let req_body: RequestBody = RequestBody.Metadata(req)
+                let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+                let (dec, n) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+                .Ok(n == frame.len() && dec.header == hdr && dec.body == req_body)
+            } else if api_pick == 2 {
+                let v: i16 = t.uint_span(0, 9).to_i16()
+                let payload: Vec<u8> = t.bytes(24)
+                let req: ProduceRequest = ProduceRequest {
+                    transactional_id: if v >= 3 && t.pick(2) == 1 { .Some("tx") } else { .None },
+                    acks: -1,
+                    timeout_ms: 1000,
+                    topic_data: [
+                        TopicProduceData {
+                            name: "t1",
+                            partition_data: [PartitionProduceData { index: 0, records: .Some(payload) }],
+                        },
+                    ],
+                }
+                let hdr: RequestHeader = RequestHeader {
+                    request_api_key: ApiKey.Produce.code(),
+                    request_api_version: v,
+                    correlation_id: cid,
+                    client_id: cid_str,
+                }
+                let req_body: RequestBody = RequestBody.Produce(req)
+                let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+                let (dec, n) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+                .Ok(n == frame.len() && dec.header == hdr && dec.body == req_body)
+            } else if api_pick == 3 {
+                let v: i16 = t.uint_span(4, 13).to_i16()
+                let req: FetchRequest = FetchRequest {
+                    max_wait_ms: 100,
+                    min_bytes: 1,
+                    max_bytes: 65536,
+                    topics: [
+                        FetchTopic {
+                            topic: if v <= 12 { "t1" } else { "" },
+                            partitions: [FetchPartition { partition: 0, fetch_offset: t.uint_span(0, 500).to_i64() }],
+                        },
+                    ],
+                }
+                let hdr: RequestHeader = RequestHeader {
+                    request_api_key: ApiKey.Fetch.code(),
+                    request_api_version: v,
+                    correlation_id: cid,
+                    client_id: cid_str,
+                }
+                let req_body: RequestBody = RequestBody.Fetch(req)
+                let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+                let (dec, n) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+                .Ok(n == frame.len() && dec.header == hdr && dec.body == req_body)
+            } else if api_pick == 4 {
+                let v: i16 = t.uint_span(1, 7).to_i16()
+                let req: ListOffsetsRequest = ListOffsetsRequest {
+                    isolation_level: if v >= 2 { 1 } else { 0 },
+                    topics: [
+                        ListOffsetsTopic {
+                            name: "t1",
+                            partitions: [ListOffsetsPartition { partition_index: 0, timestamp: LIST_OFFSETS_LATEST_TIMESTAMP }],
+                        },
+                    ],
+                }
+                let hdr: RequestHeader = RequestHeader {
+                    request_api_key: ApiKey.ListOffsets.code(),
+                    request_api_version: v,
+                    correlation_id: cid,
+                    client_id: cid_str,
+                }
+                let req_body: RequestBody = RequestBody.ListOffsets(req)
+                let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+                let (dec, n) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+                .Ok(n == frame.len() && dec.header == hdr && dec.body == req_body)
+            } else {
+                let v: i16 = t.uint_span(2, 7).to_i16()
+                let req: CreateTopicsRequest = CreateTopicsRequest {
+                    topics: [CreatableTopic { name: "t1", num_partitions: 2, replication_factor: 1 }],
+                    timeout_ms: 5000,
+                    validate_only: t.pick(2) == 1,
+                }
+                let hdr: RequestHeader = RequestHeader {
+                    request_api_key: ApiKey.CreateTopics.code(),
+                    request_api_version: v,
+                    correlation_id: cid,
+                    client_id: cid_str,
+                }
+                let req_body: RequestBody = RequestBody.CreateTopics(req)
+                let frame: Vec<u8> = encode_request_frame(hdr, req_body, DEFAULT_MAX_FRAME_SIZE)?
+                let (dec, n) = decode_request_frame(frame.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+                .Ok(n == frame.len() && dec.header == hdr && dec.body == req_body)
+            }
+        } catch {
+            e => .Err(e)
+        }
+        res is .Ok(true)
+    }
+}
