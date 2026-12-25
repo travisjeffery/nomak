@@ -26,6 +26,7 @@ pub enum RequestBody {
     DescribeGroups(DescribeGroupsRequest)
     ListGroups(ListGroupsRequest)
     DeleteGroups(DeleteGroupsRequest)
+    OffsetDelete(OffsetDeleteRequest)
 }
 
 /// Complete decoded Kafka request (wire header + typed API key + typed body).
@@ -62,6 +63,7 @@ pub enum ResponseBody {
     DescribeGroups(DescribeGroupsResponse)
     ListGroups(ListGroupsResponse)
     DeleteGroups(DeleteGroupsResponse)
+    OffsetDelete(OffsetDeleteResponse)
 }
 
 /// Returns the `ApiKey` corresponding to a `RequestBody` variant.
@@ -90,6 +92,7 @@ pub fn RequestBody.api_key(body: RequestBody) -> ApiKey {
         .DescribeGroups(_) => ApiKey.DescribeGroups
         .ListGroups(_) => ApiKey.ListGroups
         .DeleteGroups(_) => ApiKey.DeleteGroups
+        .OffsetDelete(_) => ApiKey.OffsetDelete
     }
 }
 
@@ -119,10 +122,11 @@ pub fn ResponseBody.api_key(body: ResponseBody) -> ApiKey {
         .DescribeGroups(_) => ApiKey.DescribeGroups
         .ListGroups(_) => ApiKey.ListGroups
         .DeleteGroups(_) => ApiKey.DeleteGroups
+        .OffsetDelete(_) => ApiKey.OffsetDelete
     }
 }
 
-/// Returns the default advertised `ApiVersionRange` list for all 23 APIs implemented in `nomak.protocol`.
+/// Returns the default advertised `ApiVersionRange` list for all 24 APIs implemented in `nomak.protocol`.
 pub fn default_supported_apis() -> Vec<ApiVersionRange> {
     [
         ApiVersionRange { api_key: ApiKey.Produce.code(), min_version: PRODUCE_MIN_VERSION, max_version: PRODUCE_MAX_VERSION },
@@ -147,6 +151,7 @@ pub fn default_supported_apis() -> Vec<ApiVersionRange> {
         ApiVersionRange { api_key: ApiKey.CreatePartitions.code(), min_version: CREATE_PARTITIONS_MIN_VERSION, max_version: CREATE_PARTITIONS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.DeleteGroups.code(), min_version: DELETE_GROUPS_MIN_VERSION, max_version: DELETE_GROUPS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.IncrementalAlterConfigs.code(), min_version: INCREMENTAL_ALTER_CONFIGS_MIN_VERSION, max_version: INCREMENTAL_ALTER_CONFIGS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.OffsetDelete.code(), min_version: OFFSET_DELETE_MIN_VERSION, max_version: OFFSET_DELETE_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.DescribeCluster.code(), min_version: DESCRIBE_CLUSTER_MIN_VERSION, max_version: DESCRIBE_CLUSTER_MAX_VERSION },
     ]
 }
@@ -207,6 +212,7 @@ pub fn decode_request_payload(payload: [u8]) -> DecodedRequest fails { Error } {
         .DescribeGroups => RequestBody.DescribeGroups(DescribeGroupsRequest.decode(payload, mut cur, api_version)?)
         .ListGroups => RequestBody.ListGroups(ListGroupsRequest.decode(payload, mut cur, api_version)?)
         .DeleteGroups => RequestBody.DeleteGroups(DeleteGroupsRequest.decode(payload, mut cur, api_version)?)
+        .OffsetDelete => RequestBody.OffsetDelete(OffsetDeleteRequest.decode(payload, mut cur, api_version)?)
         _ => fail Error.UnsupportedApiKey { api_key: raw_key }
     }
     cur.expect_eof(payload, "request payload")?
@@ -257,6 +263,7 @@ pub fn encode_request_payload(header: RequestHeader, body: RequestBody) -> Vec<u
         .DescribeGroups(req) => req.encode(version, mut w)?
         .ListGroups(req) => req.encode(version, mut w)?
         .DeleteGroups(req) => req.encode(version, mut w)?
+        .OffsetDelete(req) => req.encode(version, mut w)?
     }
     Writer.into_vec(move w)
 }
@@ -308,6 +315,7 @@ pub fn encode_response_payload_with_header(
         .DescribeGroups(resp) => resp.encode(api_version, mut w)?
         .ListGroups(resp) => resp.encode(api_version, mut w)?
         .DeleteGroups(resp) => resp.encode(api_version, mut w)?
+        .OffsetDelete(resp) => resp.encode(api_version, mut w)?
     }
     Writer.into_vec(move w)
 }
@@ -368,6 +376,7 @@ pub fn decode_response_payload(
         .DescribeGroups => ResponseBody.DescribeGroups(DescribeGroupsResponse.decode(payload, mut cur, api_version)?)
         .ListGroups => ResponseBody.ListGroups(ListGroupsResponse.decode(payload, mut cur, api_version)?)
         .DeleteGroups => ResponseBody.DeleteGroups(DeleteGroupsResponse.decode(payload, mut cur, api_version)?)
+        .OffsetDelete => ResponseBody.OffsetDelete(OffsetDeleteResponse.decode(payload, mut cur, api_version)?)
         _ => fail Error.UnsupportedApiKey { api_key: api_key.code() }
     }
     cur.expect_eof(payload, "response payload")?

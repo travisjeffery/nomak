@@ -23,9 +23,9 @@ priv fn assert_resp_roundtrip(api_key: ApiKey, version: i16, cid: i32, body: Res
     assert decoded == body
 }
 
-test "default_supported_apis advertises all 23 APIs matching supported_version_range" {
+test "default_supported_apis advertises all 24 APIs matching supported_version_range" {
     let apis: Vec<ApiVersionRange> = default_supported_apis()
-    assert apis.len() == 23
+    assert apis.len() == 24
     for i in 0..apis.len() {
         let k: ApiKey = ApiKey.from_i16(apis[i].api_key)
         assert supported_version_range(k) == .Some((apis[i].min_version, apis[i].max_version))
@@ -634,4 +634,80 @@ test "DeleteTopics v1-v6, CreatePartitions v0-v3, Config APIs, InitProducerId v0
         }
         assert_resp_roundtrip(ApiKey.DescribeCluster, v, 170 + v.to_i32(), ResponseBody.DescribeCluster(resp))?
     }
+
+    for v in OFFSET_DELETE_MIN_VERSION..=OFFSET_DELETE_MAX_VERSION {
+        let req: OffsetDeleteRequest = OffsetDeleteRequest {
+            group_id: "cg-delete",
+            topics: [
+                OffsetDeleteRequestTopic {
+                    name: "orders",
+                    partitions: [
+                        OffsetDeleteRequestPartition { partition_index: 0 },
+                        OffsetDeleteRequestPartition { partition_index: 1 },
+                    ],
+                },
+            ],
+        }
+        assert_req_roundtrip(ApiKey.OffsetDelete, v, RequestBody.OffsetDelete(req))?
+
+        let resp: OffsetDeleteResponse = OffsetDeleteResponse {
+            error_code: 0i16,
+            throttle_time_ms: 0,
+            topics: [
+                OffsetDeleteResponseTopic {
+                    name: "orders",
+                    partitions: [
+                        OffsetDeleteResponsePartition { partition_index: 0, error_code: 0i16 },
+                        OffsetDeleteResponsePartition { partition_index: 1, error_code: 0i16 },
+                    ],
+                },
+            ],
+        }
+        assert_resp_roundtrip(ApiKey.OffsetDelete, v, 180 + v.to_i32(), ResponseBody.OffsetDelete(resp))?
+    }
+}
+
+test "golden Kafka wire vector for OffsetDelete v0" {
+    // Request v0 (non-flexible):
+    //   hdr v1: key=47 (002f), ver=0 (0000), cid=9 (00000009), client_id="c" (0001 63)
+    //   body: group_id="g1" (0002 6731), topics=[{name="t" (0001 74), partitions=[0 (00000000)]}]
+    let req: RequestBody = RequestBody.OffsetDelete(OffsetDeleteRequest {
+        group_id: "g1",
+        topics: [OffsetDeleteRequestTopic {
+            name: "t",
+            partitions: [OffsetDeleteRequestPartition { partition_index: 0 }],
+        }],
+    })
+    let req_payload: Vec<u8> = encode_request_payload(
+        RequestHeader {
+            request_api_key: 47i16,
+            request_api_version: 0i16,
+            correlation_id: 9,
+            client_id: .Some("c"),
+        },
+        req,
+    )?
+    let req_golden: Vec<u8> = hex_bytes("002f00000000000900016300026731000000010001740000000100000000")?
+    assert req_payload == req_golden
+    let req_dec: DecodedRequest = decode_request_payload(req_golden.view_of())?
+    assert req_dec.body == req
+
+    // Response v0 (non-flexible):
+    //   hdr v0: cid=9 (00000009)
+    //   body: error_code=0 (0000), throttle_time_ms=0 (00000000),
+    //         topics=[{name="t" (0001 74), partitions=[{partition=0 (00000000), err=0 (0000)}]}]
+    let resp: ResponseBody = ResponseBody.OffsetDelete(OffsetDeleteResponse {
+        error_code: 0i16,
+        throttle_time_ms: 0,
+        topics: [OffsetDeleteResponseTopic {
+            name: "t",
+            partitions: [OffsetDeleteResponsePartition { partition_index: 0, error_code: 0i16 }],
+        }],
+    })
+    let resp_payload: Vec<u8> = encode_response_payload(9, 0i16, resp)?
+    let resp_golden: Vec<u8> = hex_bytes("000000090000000000000000000100017400000001000000000000")?
+    assert resp_payload == resp_golden
+    let (resp_hdr, resp_dec) = decode_response_payload(ApiKey.OffsetDelete, 0i16, resp_golden.view_of())?
+    assert resp_hdr.correlation_id == 9
+    assert resp_dec == resp
 }

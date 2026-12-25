@@ -960,3 +960,108 @@ test "loopback TCP end-to-end InitProducerId, compressed RecordBatch v2 passthro
         assert ok
     }
 }
+
+test "Broker OffsetDelete persistence and broker.id in DescribeConfigs" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default().with_data_dir("/m6-offset-delete").with_broker_id(7)
+        {
+            let b: Broker = Broker.open(cfg)?
+            defer Broker.close_quiet(move b)
+
+            // DescribeConfigs for broker 7 includes broker.id=7
+            let dc: nomak.protocol.DescribeConfigsResponse = b.handle_describe_configs(
+                nomak.protocol.DescribeConfigsRequest {
+                    resources: [nomak.protocol.DescribeConfigsResource {
+                        resource_type: nomak.protocol.CONFIG_RESOURCE_BROKER,
+                        resource_name: "7",
+                        configuration_keys: .None,
+                    }],
+                },
+                4i16,
+            )
+            assert dc.results.len() == 1
+            assert dc.results[0].error_code == 0i16
+            let saw_broker_id: bool = for i in 0..dc.results[0].configs.len() {
+                if dc.results[0].configs[i].name == "broker.id" && dc.results[0].configs[i].value == .Some("7") {
+                    break true
+                }
+            } else {
+                false
+            }
+            assert saw_broker_id
+
+            // Commit offsets to p0 and p1 via simple admin commit (gen=-1)
+            let oc: nomak.protocol.OffsetCommitResponse = b.handle_offset_commit(
+                nomak.protocol.OffsetCommitRequest {
+                    group_id: "cg-od",
+                    generation_id_or_member_epoch: -1,
+                    topics: [nomak.protocol.OffsetCommitRequestTopic {
+                        name: "events",
+                        partitions: [
+                            nomak.protocol.OffsetCommitRequestPartition { partition_index: 0, committed_offset: 10 },
+                            nomak.protocol.OffsetCommitRequestPartition { partition_index: 1, committed_offset: 20 },
+                        ],
+                    }],
+                },
+                9i16,
+            )
+            assert oc.topics[0].partitions[0].error_code == 0i16
+            assert oc.topics[0].partitions[1].error_code == 0i16
+
+            // Delete offset only for partition 0 while group is Empty
+            let od: nomak.protocol.OffsetDeleteResponse = b.handle_offset_delete(
+                nomak.protocol.OffsetDeleteRequest {
+                    group_id: "cg-od",
+                    topics: [nomak.protocol.OffsetDeleteRequestTopic {
+                        name: "events",
+                        partitions: [nomak.protocol.OffsetDeleteRequestPartition { partition_index: 0 }],
+                    }],
+                },
+                0i16,
+            )
+            assert od.error_code == 0i16
+            assert od.topics.len() == 1
+            assert od.topics[0].partitions[0].error_code == 0i16
+
+            // Unknown group fails with GROUP_ID_NOT_FOUND
+            let od_missing: nomak.protocol.OffsetDeleteResponse = b.handle_offset_delete(
+                nomak.protocol.OffsetDeleteRequest { group_id: "no-such-group", topics: [] },
+                0i16,
+            )
+            assert od_missing.error_code == nomak.protocol.ErrorCode.GroupIdNotFound.code()
+
+            // Active non-empty group rejects OffsetDelete with NON_EMPTY_GROUP
+            let j: nomak.protocol.JoinGroupResponse = b.handle_join_group(
+                nomak.protocol.JoinGroupRequest {
+                    group_id: "cg-od",
+                    session_timeout_ms: 1000,
+                    member_id: "",
+                    protocol_type: "consumer",
+                    protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [1u8] }],
+                },
+                "c1",
+                "127.0.0.1",
+                3i16,
+                1000,
+            )
+            assert j.error_code == 0i16
+            let od_busy: nomak.protocol.OffsetDeleteResponse = b.handle_offset_delete(
+                nomak.protocol.OffsetDeleteRequest {
+                    group_id: "cg-od",
+                    topics: [nomak.protocol.OffsetDeleteRequestTopic {
+                        name: "events",
+                        partitions: [nomak.protocol.OffsetDeleteRequestPartition { partition_index: 1 }],
+                    }],
+                },
+                0i16,
+            )
+            assert od_busy.error_code == nomak.protocol.ErrorCode.NonEmptyGroup.code()
+        }
+
+        // Reopen broker and verify partition 0 offset remains deleted while partition 1 persists
+        let b2: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move b2)
+        assert b2.group_coordinator().committed_offset("cg-od", "events", 0) is .None
+        assert b2.group_coordinator().committed_offset("cg-od", "events", 1) == .Some(CommittedOffset { offset: 20 })
+    }
+}

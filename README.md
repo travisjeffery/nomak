@@ -70,6 +70,12 @@ blood run nomak.main -- truncate /tmp/nomak-demo 0
 blood build nomak.main -o ./nomak
 ./nomak help
 ./nomak serve --listen 127.0.0.1:9092 --data-dir /tmp/nomak-data
+
+# Run official Apache Kafka 4.0.2 CLI end-to-end compatibility suite (Podman/Docker Compose)
+python3 compat/kafka-cli/run.py
+
+# Run franz-go end-to-end compatibility tests against a live nomak binary
+(cd compat/franz-go && go test -v -count=1 ./...)
 ```
 
 ## Workspace Layout
@@ -77,6 +83,14 @@ blood build nomak.main -o ./nomak
 ```text
 ├── workspace.blood                 Blood workspace manifest (toolchain 0.0.22)
 ├── package.lock                    Pinned dependency lockfile (pkg/verify)
+├── compat/
+│   ├── kafka-cli/
+│   │   ├── docker-compose.yml      Live nomak broker + pinned Apache Kafka 4.0.2 CLI tools compose stack
+│   │   ├── run.py                  12-case official Kafka 4.0.2 CLI & verifiable-client e2e harness
+│   │   └── README.md               Suite usage, coverage table, and documented inapplicable cases
+│   └── franz-go/
+│       ├── go.mod                  Go module pinning franz-go (kgo + kadm + kmsg)
+│       └── e2e_test.go             Live nomak binary e2e tests (admin, compression, groups, restart durability)
 ├── app/
 │   ├── package.blood               CLI & broker binary package (entry: nomak.main)
 │   └── src/
@@ -120,7 +134,7 @@ blood build nomak.main -o ./nomak
     │       ├── error.blood         Typed protocol errors (UnexpectedEof, FrameTooLarge, CrcMismatch, ...)
     │       ├── wire.blood          Big-endian primitives, varint/varlong, compact strings/arrays, UUID, TAG_BUFFER
     │       ├── frame.blood         Size-prefixed TCP frame codec (`[size: i32 BE][payload]`) with fail-closed cap
-    │       ├── types.blood         ApiKey (23 APIs), ErrorCode, RequestHeader (v0–v2), ResponseHeader (v0–v1)
+    │       ├── types.blood         ApiKey (24 APIs), ErrorCode, RequestHeader (v0–v2), ResponseHeader (v0–v1)
     │       ├── record_batch.blood  Kafka RecordBatch v2 + Record v2 framing, CRC-32C, and zero-decompression passthrough
     │       ├── api_versions.blood  ApiVersions (key 18, v0–v3 flexible + KIP-511 v0 fallback)
     │       ├── metadata.blood      Metadata (key 3, v0–v12 flexible + topic UUIDs)
@@ -140,8 +154,9 @@ blood build nomak.main -o ./nomak
     │       ├── leave_group.blood   LeaveGroup (key 13, v0–v5 flexible)
     │       ├── offset_commit.blood OffsetCommit (key 8, v2–v9 flexible)
     │       ├── offset_fetch.blood  OffsetFetch (key 9, v1–v9 flexible)
+    │       ├── offset_delete.blood OffsetDelete (key 47, v0)
     │       ├── group_admin.blood   DescribeGroups (15, v0–v5), ListGroups (16, v0–v5), DeleteGroups (42, v0–v2)
-    │       ├── dispatch.blood      Top-level 23-API request decode / response encode dispatch helpers
+    │       ├── dispatch.blood      Top-level 24-API request decode / response encode dispatch helpers
     │       ├── wire_tests.blood    Primitive, varint/zigzag, compact, nullable, and tagged-field unit tests
     │       ├── frame_tests.blood   Framing, partial chunk, oversized, and negative-length unit tests
     │       ├── record_batch_tests.blood RecordBatch v2 golden vector, compression passthrough, CRC-32C tamper & offset-patch tests
@@ -228,6 +243,14 @@ blood build nomak.main -o ./nomak
   - `pkg/broker/src/m5_tests.blood` tests the full consumer-group lifecycle + real-disk offset restart persistence, `InitProducerId` + compressed Produce/Fetch passthrough, and Admin APIs end-to-end over loopback TCP.
   - `pkg/broker/src/group_spec_tests.blood` proves `GroupCoordinator` generation monotonicity, single leader per generation, state-membership consistency, and offset commit monotonicity/persistence via `verify.spec` (`Spec.explore`, `verify.breaks` mutation gates, `Spec.conform`, and `verify.property`).
 
+## Milestone 6: Official Apache Kafka 4.0.2 CLI & Real-Client E2E Compatibility (`compat/`)
+
+- **Official Apache Kafka 4.0.2 CLI suite (`compat/kafka-cli`):** Runs the pinned upstream `docker.io/apache/kafka:4.0.2` CLI tools against a live `nomak` binary via Podman/Docker Compose across 12 end-to-end cases covering `kafka-broker-api-versions.sh`, `kafka-topics.sh`, `kafka-configs.sh`, `kafka-console-producer.sh`, `kafka-console-consumer.sh` (including all 4 compressed RecordBatch v2 codecs: `gzip`, `snappy`, `lz4`, `zstd`), `kafka-verifiable-producer.sh`, `kafka-verifiable-consumer.sh` (classic protocol), `kafka-get-offsets.sh`, `kafka-consumer-groups.sh` (`--list`, `--describe`, `--state`, live `--members`, `--reset-offsets`, `--delete-offsets`, `--delete`), `kafka-producer-perf-test.sh`, `kafka-consumer-perf-test.sh`, and container restart persistence.
+- **Real-client `franz-go` e2e suite (`compat/franz-go`):** Spawns a live `nomak` process and exercises `kgo` + `kadm` + `kmsg` end-to-end across Admin APIs (`ApiVersions`, `Metadata`, `DescribeCluster`, `CreateTopics`, `DescribeTopicConfigs`, `AlterTopicConfigs`, `DescribeBrokerConfigs`, `AlterBrokerConfigs`, `UpdatePartitions`, `DeleteTopics`, `InitProducerId` + KIP-360 epoch bump), idempotent production with all 5 compression modes (`none`, `gzip`, `snappy`, `lz4`, `zstd`) preserving keys and headers, classic consumer group offset commit/resume/delete lifecycle, and `SIGTERM` broker restart durability.
+- **Protocol edge cases fixed during live compatibility testing:**
+  - Added `OffsetDelete` (API key 47, v0) codec, broker/group-coordinator handler (`NON_EMPTY_GROUP` and `GROUP_ID_NOT_FOUND` validation + persistent offset deletion), cluster-mode follower rejection, and golden/unit tests so `kafka-consumer-groups.sh --delete-offsets` and `kadm.DeleteOffsets` pass cleanly.
+  - Added `broker.id` to `DescribeConfigs` default broker config entries so `kafka-configs.sh --describe --all --entity-type brokers --entity-name <id>` and `kadm.DescribeBrokerConfigs` report the broker ID.
+
 ## Roadmap
 
 - [x] **M1 — Segmented commit log:** append-only segments, sparse offset index, CRC-32C framing, crash recovery with torn-tail truncation, suffix truncation, unit tests, and `verify.spec` model & conformance checks.
@@ -235,3 +258,4 @@ blood build nomak.main -o ./nomak
 - [x] **M3 — Single-broker TCP server (`pkg/broker`):** non-blocking `std.sys.Poll` TCP server, persistent topic/partition management backed by `pkg/storage`, full 6-API request dispatch, `nomak serve` CLI, `pkg/verify` model/conformance/property checks, and end-to-end compatibility with standard Kafka clients (`franz-go`).
 - [x] **M4 — Multi-broker Raft clustering (`pkg/raft`):** replicated cluster metadata and partition leadership via Raft consensus (`pkg/raft`), `ClusterServer` TCP reactor and cluster CLI flags, multi-node loopback election/failover/rejoin integration tests, and `pkg/verify` model-checked safety, liveness, conformance, and property proofs.
 - [x] **M5 — Kafka parity (consumer groups, offsets, admin, compression passthrough):** RecordBatch v2 zero-decompression passthrough (`gzip`/`snappy`/`lz4`/`zstd`), classic `GroupCoordinator` + persistent offsets (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`, `DescribeGroups`, `ListGroups`, `DeleteGroups`), Admin & Producer parity (`DeleteTopics`, `CreatePartitions`, `DescribeConfigs`, `AlterConfigs`, `IncrementalAlterConfigs`, `InitProducerId`, `DescribeCluster`), 23-API `ApiVersions` advertisement, loopback TCP e2e suites, and `pkg/verify` formal proofs.
+- [x] **M6 — Official Apache Kafka 4.0.2 CLI & real-client e2e compatibility:** `OffsetDelete` (API 47, v0), `broker.id` config reporting, 24-API advertisement, 12-case official Apache Kafka 4.0.2 CLI compatibility suite (`compat/kafka-cli`), and live `franz-go` end-to-end test suite (`compat/franz-go`).

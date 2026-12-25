@@ -1219,3 +1219,99 @@ pub fn GroupCoordinator.handle_delete_groups(
 
     (nomak.protocol.DeleteGroupsResponse { throttle_time_ms: 0, results }, changed)
 }
+
+/// Handles Kafka `OffsetDeleteRequest` (v0), deleting committed offsets for an empty group
+/// and rejecting active non-empty groups (`NON_EMPTY_GROUP`) or unknown groups (`GROUP_ID_NOT_FOUND`).
+///
+/// Returns `(OffsetDeleteResponse, persisted_changed)`.
+pub fn GroupCoordinator.handle_offset_delete(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.OffsetDeleteRequest,
+    _version: i16,
+) -> (nomak.protocol.OffsetDeleteResponse, bool) {
+    if req.group_id.is_empty() {
+        return (
+            nomak.protocol.OffsetDeleteResponse {
+                error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+                throttle_time_ms: 0,
+                topics: [],
+            },
+            false,
+        )
+    }
+    match gc.groups.lookup(req.group_id) {
+        .None => {
+            return (
+                nomak.protocol.OffsetDeleteResponse {
+                    error_code: nomak.protocol.ErrorCode.GroupIdNotFound.code(),
+                    throttle_time_ms: 0,
+                    topics: [],
+                },
+                false,
+            )
+        }
+        .Some(g) => {
+            if g.state is .Dead {
+                return (
+                    nomak.protocol.OffsetDeleteResponse {
+                        error_code: nomak.protocol.ErrorCode.GroupIdNotFound.code(),
+                        throttle_time_ms: 0,
+                        topics: [],
+                    },
+                    false,
+                )
+            }
+            if !g.members.is_empty() {
+                return (
+                    nomak.protocol.OffsetDeleteResponse {
+                        error_code: nomak.protocol.ErrorCode.NonEmptyGroup.code(),
+                        throttle_time_ms: 0,
+                        topics: [],
+                    },
+                    false,
+                )
+            }
+        }
+    }
+
+    let changed: bool = false
+    let topics_out: Vec<nomak.protocol.OffsetDeleteResponseTopic> = Vec.with_capacity<nomak.protocol.OffsetDeleteResponseTopic>(req.topics.len())
+    for i in 0..req.topics.len() {
+        let rt: nomak.protocol.OffsetDeleteRequestTopic = req.topics[i]
+        let parts_out: Vec<nomak.protocol.OffsetDeleteResponsePartition> = Vec.with_capacity<nomak.protocol.OffsetDeleteResponsePartition>(rt.partitions.len())
+        for j in 0..rt.partitions.len() {
+            let pidx: i32 = rt.partitions[j].partition_index
+            if pidx < 0 {
+                parts_out.push(nomak.protocol.OffsetDeleteResponsePartition {
+                    partition_index: pidx,
+                    error_code: nomak.protocol.ErrorCode.InvalidRequest.code(),
+                })
+                continue
+            }
+            if gc.offsets.remove(OffsetKey {
+                group_id: req.group_id.clone(),
+                topic: rt.name.clone(),
+                partition: pidx,
+            }) is .Some(_) {
+                changed = true
+            }
+            parts_out.push(nomak.protocol.OffsetDeleteResponsePartition {
+                partition_index: pidx,
+                error_code: nomak.protocol.ErrorCode.None.code(),
+            })
+        }
+        topics_out.push(nomak.protocol.OffsetDeleteResponseTopic {
+            name: rt.name.clone(),
+            partitions: parts_out,
+        })
+    }
+
+    (
+        nomak.protocol.OffsetDeleteResponse {
+            error_code: nomak.protocol.ErrorCode.None.code(),
+            throttle_time_ms: 0,
+            topics: topics_out,
+        },
+        changed,
+    )
+}
