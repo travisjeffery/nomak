@@ -1,6 +1,6 @@
 namespace nomak.protocol
 
-/// Decoded typed Kafka request body across all core APIs supported by `nomak.protocol`.
+/// Decoded typed Kafka request body across all APIs supported by `nomak.protocol`.
 @derive(Eq)
 pub enum RequestBody {
     ApiVersions(ApiVersionsRequest)
@@ -9,6 +9,23 @@ pub enum RequestBody {
     Fetch(FetchRequest)
     ListOffsets(ListOffsetsRequest)
     CreateTopics(CreateTopicsRequest)
+    DeleteTopics(DeleteTopicsRequest)
+    CreatePartitions(CreatePartitionsRequest)
+    DescribeConfigs(DescribeConfigsRequest)
+    AlterConfigs(AlterConfigsRequest)
+    IncrementalAlterConfigs(IncrementalAlterConfigsRequest)
+    InitProducerId(InitProducerIdRequest)
+    DescribeCluster(DescribeClusterRequest)
+    FindCoordinator(FindCoordinatorRequest)
+    JoinGroup(JoinGroupRequest)
+    SyncGroup(SyncGroupRequest)
+    Heartbeat(HeartbeatRequest)
+    LeaveGroup(LeaveGroupRequest)
+    OffsetCommit(OffsetCommitRequest)
+    OffsetFetch(OffsetFetchRequest)
+    DescribeGroups(DescribeGroupsRequest)
+    ListGroups(ListGroupsRequest)
+    DeleteGroups(DeleteGroupsRequest)
 }
 
 /// Complete decoded Kafka request (wire header + typed API key + typed body).
@@ -19,7 +36,7 @@ pub struct DecodedRequest {
     pub body: RequestBody
 }
 
-/// Typed Kafka response body across all core APIs supported by `nomak.protocol`.
+/// Typed Kafka response body across all APIs supported by `nomak.protocol`.
 @derive(Eq)
 pub enum ResponseBody {
     ApiVersions(ApiVersionsResponse)
@@ -28,6 +45,23 @@ pub enum ResponseBody {
     Fetch(FetchResponse)
     ListOffsets(ListOffsetsResponse)
     CreateTopics(CreateTopicsResponse)
+    DeleteTopics(DeleteTopicsResponse)
+    CreatePartitions(CreatePartitionsResponse)
+    DescribeConfigs(DescribeConfigsResponse)
+    AlterConfigs(AlterConfigsResponse)
+    IncrementalAlterConfigs(IncrementalAlterConfigsResponse)
+    InitProducerId(InitProducerIdResponse)
+    DescribeCluster(DescribeClusterResponse)
+    FindCoordinator(FindCoordinatorResponse)
+    JoinGroup(JoinGroupResponse)
+    SyncGroup(SyncGroupResponse)
+    Heartbeat(HeartbeatResponse)
+    LeaveGroup(LeaveGroupResponse)
+    OffsetCommit(OffsetCommitResponse)
+    OffsetFetch(OffsetFetchResponse)
+    DescribeGroups(DescribeGroupsResponse)
+    ListGroups(ListGroupsResponse)
+    DeleteGroups(DeleteGroupsResponse)
 }
 
 /// Returns the `ApiKey` corresponding to a `RequestBody` variant.
@@ -39,6 +73,23 @@ pub fn RequestBody.api_key(body: RequestBody) -> ApiKey {
         .Fetch(_) => ApiKey.Fetch
         .ListOffsets(_) => ApiKey.ListOffsets
         .CreateTopics(_) => ApiKey.CreateTopics
+        .DeleteTopics(_) => ApiKey.DeleteTopics
+        .CreatePartitions(_) => ApiKey.CreatePartitions
+        .DescribeConfigs(_) => ApiKey.DescribeConfigs
+        .AlterConfigs(_) => ApiKey.AlterConfigs
+        .IncrementalAlterConfigs(_) => ApiKey.IncrementalAlterConfigs
+        .InitProducerId(_) => ApiKey.InitProducerId
+        .DescribeCluster(_) => ApiKey.DescribeCluster
+        .FindCoordinator(_) => ApiKey.FindCoordinator
+        .JoinGroup(_) => ApiKey.JoinGroup
+        .SyncGroup(_) => ApiKey.SyncGroup
+        .Heartbeat(_) => ApiKey.Heartbeat
+        .LeaveGroup(_) => ApiKey.LeaveGroup
+        .OffsetCommit(_) => ApiKey.OffsetCommit
+        .OffsetFetch(_) => ApiKey.OffsetFetch
+        .DescribeGroups(_) => ApiKey.DescribeGroups
+        .ListGroups(_) => ApiKey.ListGroups
+        .DeleteGroups(_) => ApiKey.DeleteGroups
     }
 }
 
@@ -51,18 +102,52 @@ pub fn ResponseBody.api_key(body: ResponseBody) -> ApiKey {
         .Fetch(_) => ApiKey.Fetch
         .ListOffsets(_) => ApiKey.ListOffsets
         .CreateTopics(_) => ApiKey.CreateTopics
+        .DeleteTopics(_) => ApiKey.DeleteTopics
+        .CreatePartitions(_) => ApiKey.CreatePartitions
+        .DescribeConfigs(_) => ApiKey.DescribeConfigs
+        .AlterConfigs(_) => ApiKey.AlterConfigs
+        .IncrementalAlterConfigs(_) => ApiKey.IncrementalAlterConfigs
+        .InitProducerId(_) => ApiKey.InitProducerId
+        .DescribeCluster(_) => ApiKey.DescribeCluster
+        .FindCoordinator(_) => ApiKey.FindCoordinator
+        .JoinGroup(_) => ApiKey.JoinGroup
+        .SyncGroup(_) => ApiKey.SyncGroup
+        .Heartbeat(_) => ApiKey.Heartbeat
+        .LeaveGroup(_) => ApiKey.LeaveGroup
+        .OffsetCommit(_) => ApiKey.OffsetCommit
+        .OffsetFetch(_) => ApiKey.OffsetFetch
+        .DescribeGroups(_) => ApiKey.DescribeGroups
+        .ListGroups(_) => ApiKey.ListGroups
+        .DeleteGroups(_) => ApiKey.DeleteGroups
     }
 }
 
-/// Returns the default advertised `ApiVersionRange` list for all 6 APIs implemented in `nomak.protocol`.
+/// Returns the default advertised `ApiVersionRange` list for all 23 APIs implemented in `nomak.protocol`.
 pub fn default_supported_apis() -> Vec<ApiVersionRange> {
     [
         ApiVersionRange { api_key: ApiKey.Produce.code(), min_version: PRODUCE_MIN_VERSION, max_version: PRODUCE_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.Fetch.code(), min_version: FETCH_MIN_VERSION, max_version: FETCH_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.ListOffsets.code(), min_version: LIST_OFFSETS_MIN_VERSION, max_version: LIST_OFFSETS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.Metadata.code(), min_version: METADATA_MIN_VERSION, max_version: METADATA_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.OffsetCommit.code(), min_version: OFFSET_COMMIT_MIN_VERSION, max_version: OFFSET_COMMIT_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.OffsetFetch.code(), min_version: OFFSET_FETCH_MIN_VERSION, max_version: OFFSET_FETCH_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.FindCoordinator.code(), min_version: FIND_COORDINATOR_MIN_VERSION, max_version: FIND_COORDINATOR_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.JoinGroup.code(), min_version: JOIN_GROUP_MIN_VERSION, max_version: JOIN_GROUP_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.Heartbeat.code(), min_version: HEARTBEAT_MIN_VERSION, max_version: HEARTBEAT_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.LeaveGroup.code(), min_version: LEAVE_GROUP_MIN_VERSION, max_version: LEAVE_GROUP_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.SyncGroup.code(), min_version: SYNC_GROUP_MIN_VERSION, max_version: SYNC_GROUP_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.DescribeGroups.code(), min_version: DESCRIBE_GROUPS_MIN_VERSION, max_version: DESCRIBE_GROUPS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.ListGroups.code(), min_version: LIST_GROUPS_MIN_VERSION, max_version: LIST_GROUPS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.ApiVersions.code(), min_version: API_VERSIONS_MIN_VERSION, max_version: API_VERSIONS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.CreateTopics.code(), min_version: CREATE_TOPICS_MIN_VERSION, max_version: CREATE_TOPICS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.DeleteTopics.code(), min_version: DELETE_TOPICS_MIN_VERSION, max_version: DELETE_TOPICS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.InitProducerId.code(), min_version: INIT_PRODUCER_ID_MIN_VERSION, max_version: INIT_PRODUCER_ID_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.DescribeConfigs.code(), min_version: DESCRIBE_CONFIGS_MIN_VERSION, max_version: DESCRIBE_CONFIGS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.AlterConfigs.code(), min_version: ALTER_CONFIGS_MIN_VERSION, max_version: ALTER_CONFIGS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.CreatePartitions.code(), min_version: CREATE_PARTITIONS_MIN_VERSION, max_version: CREATE_PARTITIONS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.DeleteGroups.code(), min_version: DELETE_GROUPS_MIN_VERSION, max_version: DELETE_GROUPS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.IncrementalAlterConfigs.code(), min_version: INCREMENTAL_ALTER_CONFIGS_MIN_VERSION, max_version: INCREMENTAL_ALTER_CONFIGS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.DescribeCluster.code(), min_version: DESCRIBE_CLUSTER_MIN_VERSION, max_version: DESCRIBE_CLUSTER_MAX_VERSION },
     ]
 }
 
@@ -105,6 +190,23 @@ pub fn decode_request_payload(payload: [u8]) -> DecodedRequest fails { Error } {
         .Fetch => RequestBody.Fetch(FetchRequest.decode(payload, mut cur, api_version)?)
         .ListOffsets => RequestBody.ListOffsets(ListOffsetsRequest.decode(payload, mut cur, api_version)?)
         .CreateTopics => RequestBody.CreateTopics(CreateTopicsRequest.decode(payload, mut cur, api_version)?)
+        .DeleteTopics => RequestBody.DeleteTopics(DeleteTopicsRequest.decode(payload, mut cur, api_version)?)
+        .CreatePartitions => RequestBody.CreatePartitions(CreatePartitionsRequest.decode(payload, mut cur, api_version)?)
+        .DescribeConfigs => RequestBody.DescribeConfigs(DescribeConfigsRequest.decode(payload, mut cur, api_version)?)
+        .AlterConfigs => RequestBody.AlterConfigs(AlterConfigsRequest.decode(payload, mut cur, api_version)?)
+        .IncrementalAlterConfigs => RequestBody.IncrementalAlterConfigs(IncrementalAlterConfigsRequest.decode(payload, mut cur, api_version)?)
+        .InitProducerId => RequestBody.InitProducerId(InitProducerIdRequest.decode(payload, mut cur, api_version)?)
+        .DescribeCluster => RequestBody.DescribeCluster(DescribeClusterRequest.decode(payload, mut cur, api_version)?)
+        .FindCoordinator => RequestBody.FindCoordinator(FindCoordinatorRequest.decode(payload, mut cur, api_version)?)
+        .JoinGroup => RequestBody.JoinGroup(JoinGroupRequest.decode(payload, mut cur, api_version)?)
+        .SyncGroup => RequestBody.SyncGroup(SyncGroupRequest.decode(payload, mut cur, api_version)?)
+        .Heartbeat => RequestBody.Heartbeat(HeartbeatRequest.decode(payload, mut cur, api_version)?)
+        .LeaveGroup => RequestBody.LeaveGroup(LeaveGroupRequest.decode(payload, mut cur, api_version)?)
+        .OffsetCommit => RequestBody.OffsetCommit(OffsetCommitRequest.decode(payload, mut cur, api_version)?)
+        .OffsetFetch => RequestBody.OffsetFetch(OffsetFetchRequest.decode(payload, mut cur, api_version)?)
+        .DescribeGroups => RequestBody.DescribeGroups(DescribeGroupsRequest.decode(payload, mut cur, api_version)?)
+        .ListGroups => RequestBody.ListGroups(ListGroupsRequest.decode(payload, mut cur, api_version)?)
+        .DeleteGroups => RequestBody.DeleteGroups(DeleteGroupsRequest.decode(payload, mut cur, api_version)?)
         _ => fail Error.UnsupportedApiKey { api_key: raw_key }
     }
     cur.expect_eof(payload, "request payload")?
@@ -138,6 +240,23 @@ pub fn encode_request_payload(header: RequestHeader, body: RequestBody) -> Vec<u
         .Fetch(req) => req.encode(version, mut w)?
         .ListOffsets(req) => req.encode(version, mut w)?
         .CreateTopics(req) => req.encode(version, mut w)?
+        .DeleteTopics(req) => req.encode(version, mut w)?
+        .CreatePartitions(req) => req.encode(version, mut w)?
+        .DescribeConfigs(req) => req.encode(version, mut w)?
+        .AlterConfigs(req) => req.encode(version, mut w)?
+        .IncrementalAlterConfigs(req) => req.encode(version, mut w)?
+        .InitProducerId(req) => req.encode(version, mut w)?
+        .DescribeCluster(req) => req.encode(version, mut w)?
+        .FindCoordinator(req) => req.encode(version, mut w)?
+        .JoinGroup(req) => req.encode(version, mut w)?
+        .SyncGroup(req) => req.encode(version, mut w)?
+        .Heartbeat(req) => req.encode(version, mut w)?
+        .LeaveGroup(req) => req.encode(version, mut w)?
+        .OffsetCommit(req) => req.encode(version, mut w)?
+        .OffsetFetch(req) => req.encode(version, mut w)?
+        .DescribeGroups(req) => req.encode(version, mut w)?
+        .ListGroups(req) => req.encode(version, mut w)?
+        .DeleteGroups(req) => req.encode(version, mut w)?
     }
     Writer.into_vec(move w)
 }
@@ -172,6 +291,23 @@ pub fn encode_response_payload_with_header(
         .Fetch(resp) => resp.encode(api_version, mut w)?
         .ListOffsets(resp) => resp.encode(api_version, mut w)?
         .CreateTopics(resp) => resp.encode(api_version, mut w)?
+        .DeleteTopics(resp) => resp.encode(api_version, mut w)?
+        .CreatePartitions(resp) => resp.encode(api_version, mut w)?
+        .DescribeConfigs(resp) => resp.encode(api_version, mut w)?
+        .AlterConfigs(resp) => resp.encode(api_version, mut w)?
+        .IncrementalAlterConfigs(resp) => resp.encode(api_version, mut w)?
+        .InitProducerId(resp) => resp.encode(api_version, mut w)?
+        .DescribeCluster(resp) => resp.encode(api_version, mut w)?
+        .FindCoordinator(resp) => resp.encode(api_version, mut w)?
+        .JoinGroup(resp) => resp.encode(api_version, mut w)?
+        .SyncGroup(resp) => resp.encode(api_version, mut w)?
+        .Heartbeat(resp) => resp.encode(api_version, mut w)?
+        .LeaveGroup(resp) => resp.encode(api_version, mut w)?
+        .OffsetCommit(resp) => resp.encode(api_version, mut w)?
+        .OffsetFetch(resp) => resp.encode(api_version, mut w)?
+        .DescribeGroups(resp) => resp.encode(api_version, mut w)?
+        .ListGroups(resp) => resp.encode(api_version, mut w)?
+        .DeleteGroups(resp) => resp.encode(api_version, mut w)?
     }
     Writer.into_vec(move w)
 }
@@ -215,6 +351,23 @@ pub fn decode_response_payload(
         .Fetch => ResponseBody.Fetch(FetchResponse.decode(payload, mut cur, api_version)?)
         .ListOffsets => ResponseBody.ListOffsets(ListOffsetsResponse.decode(payload, mut cur, api_version)?)
         .CreateTopics => ResponseBody.CreateTopics(CreateTopicsResponse.decode(payload, mut cur, api_version)?)
+        .DeleteTopics => ResponseBody.DeleteTopics(DeleteTopicsResponse.decode(payload, mut cur, api_version)?)
+        .CreatePartitions => ResponseBody.CreatePartitions(CreatePartitionsResponse.decode(payload, mut cur, api_version)?)
+        .DescribeConfigs => ResponseBody.DescribeConfigs(DescribeConfigsResponse.decode(payload, mut cur, api_version)?)
+        .AlterConfigs => ResponseBody.AlterConfigs(AlterConfigsResponse.decode(payload, mut cur, api_version)?)
+        .IncrementalAlterConfigs => ResponseBody.IncrementalAlterConfigs(IncrementalAlterConfigsResponse.decode(payload, mut cur, api_version)?)
+        .InitProducerId => ResponseBody.InitProducerId(InitProducerIdResponse.decode(payload, mut cur, api_version)?)
+        .DescribeCluster => ResponseBody.DescribeCluster(DescribeClusterResponse.decode(payload, mut cur, api_version)?)
+        .FindCoordinator => ResponseBody.FindCoordinator(FindCoordinatorResponse.decode(payload, mut cur, api_version)?)
+        .JoinGroup => ResponseBody.JoinGroup(JoinGroupResponse.decode(payload, mut cur, api_version)?)
+        .SyncGroup => ResponseBody.SyncGroup(SyncGroupResponse.decode(payload, mut cur, api_version)?)
+        .Heartbeat => ResponseBody.Heartbeat(HeartbeatResponse.decode(payload, mut cur, api_version)?)
+        .LeaveGroup => ResponseBody.LeaveGroup(LeaveGroupResponse.decode(payload, mut cur, api_version)?)
+        .OffsetCommit => ResponseBody.OffsetCommit(OffsetCommitResponse.decode(payload, mut cur, api_version)?)
+        .OffsetFetch => ResponseBody.OffsetFetch(OffsetFetchResponse.decode(payload, mut cur, api_version)?)
+        .DescribeGroups => ResponseBody.DescribeGroups(DescribeGroupsResponse.decode(payload, mut cur, api_version)?)
+        .ListGroups => ResponseBody.ListGroups(ListGroupsResponse.decode(payload, mut cur, api_version)?)
+        .DeleteGroups => ResponseBody.DeleteGroups(DeleteGroupsResponse.decode(payload, mut cur, api_version)?)
         _ => fail Error.UnsupportedApiKey { api_key: api_key.code() }
     }
     cur.expect_eof(payload, "response payload")?

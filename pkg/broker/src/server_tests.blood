@@ -89,7 +89,7 @@ priv fn run_e2e_client_inner(port: u16) -> bool needs { std.sys.Net } fails { st
     assert fb_hdr.correlation_id == 1
     let nomak.protocol.ResponseBody.ApiVersions(fb) = fb_body else { return false }
     assert fb.error_code == nomak.protocol.ErrorCode.UnsupportedVersion.code()
-    assert fb.api_keys.len() == 6
+    assert fb.api_keys == nomak.protocol.default_supported_apis()
 
     // 2. ApiVersions v3
     let (_, av_body) = tcp_rpc(
@@ -104,7 +104,7 @@ priv fn run_e2e_client_inner(port: u16) -> bool needs { std.sys.Net } fails { st
     )?
     let nomak.protocol.ResponseBody.ApiVersions(av) = av_body else { return false }
     assert av.error_code == 0i16
-    assert av.api_keys.len() == 6
+    assert av.api_keys == nomak.protocol.default_supported_apis()
 
     // 3. CreateTopics v7
     let (_, ct_body) = tcp_rpc(
@@ -438,7 +438,7 @@ priv fn run_restart_consumer(port: u16) -> bool needs { std.sys.Net } fails { Er
 }
 
 test "loopback TCP end-to-end ApiVersions, CreateTopics, Metadata, Produce, ListOffsets, and Fetch" {
-    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let cfg: Config = Config.default()
             .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
             .with_data_dir("/tcp-e2e")
@@ -469,7 +469,7 @@ test "loopback TCP end-to-end ApiVersions, CreateTopics, Metadata, Produce, List
 }
 
 test "loopback TCP handles fragmented frames, malformed peers, abrupt EOF, and concurrent clients" {
-    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let cfg: Config = Config.default()
             .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
             .with_data_dir("/tcp-resilience")

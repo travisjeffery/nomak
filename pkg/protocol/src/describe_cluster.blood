@@ -1,0 +1,134 @@
+namespace nomak.protocol
+
+/// Supported `DescribeCluster` (key 60) version bounds (flexible from v0).
+pub const DESCRIBE_CLUSTER_MIN_VERSION: i16 = 0
+pub const DESCRIBE_CLUSTER_MAX_VERSION: i16 = 1
+pub const DESCRIBE_CLUSTER_FLEXIBLE_VERSION: i16 = 0
+
+/// Endpoint type constants for `DescribeCluster` v1+.
+pub const ENDPOINT_TYPE_BROKER: i8 = 1
+pub const ENDPOINT_TYPE_CONTROLLER: i8 = 2
+
+/// Kafka `DescribeClusterRequest` (API key 60, versions 0–1).
+@derive(Eq)
+pub struct DescribeClusterRequest {
+    pub include_cluster_authorized_operations: bool = false
+    pub endpoint_type: i8 = ENDPOINT_TYPE_BROKER
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One broker advertised in `DescribeClusterResponse`.
+@derive(Eq)
+pub struct DescribeClusterBroker {
+    pub broker_id: i32
+    pub host: str
+    pub port: i32
+    pub rack: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DescribeClusterResponse` (API key 60, versions 0–1).
+@derive(Eq)
+pub struct DescribeClusterResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub endpoint_type: i8 = ENDPOINT_TYPE_BROKER
+    pub cluster_id: str = ""
+    pub controller_id: i32 = -1
+    pub brokers: Vec<DescribeClusterBroker> = []
+    pub cluster_authorized_operations: i32 = -2147483648
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_describe_cluster_version(version: i16) fails { Error } {
+    if version < DESCRIBE_CLUSTER_MIN_VERSION || version > DESCRIBE_CLUSTER_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.DescribeCluster.code(),
+            version,
+            min: DESCRIBE_CLUSTER_MIN_VERSION,
+            max: DESCRIBE_CLUSTER_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `DescribeClusterRequest` for `version` (0–1).
+pub fn DescribeClusterRequest.encode(req: DescribeClusterRequest, version: i16, mut w: Writer) fails { Error } {
+    check_describe_cluster_version(version)?
+    w.write_bool(req.include_cluster_authorized_operations)
+    if version >= 1 {
+        w.write_i8(req.endpoint_type)
+    }
+    w.write_tagged_fields(req.tagged_fields)?
+}
+
+/// Decodes `DescribeClusterRequest` for `version` (0–1).
+pub fn DescribeClusterRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> DescribeClusterRequest fails { Error } {
+    check_describe_cluster_version(version)?
+    let include_cluster_authorized_operations: bool = cur.read_bool(src)?
+    let endpoint_type: i8 = if version >= 1 { cur.read_i8(src)? } else { ENDPOINT_TYPE_BROKER }
+    let tagged_fields: Vec<TaggedField> = cur.read_tagged_fields(src)?
+    DescribeClusterRequest {
+        include_cluster_authorized_operations,
+        endpoint_type,
+        tagged_fields,
+    }
+}
+
+/// Encodes `DescribeClusterResponse` for `version` (0–1).
+pub fn DescribeClusterResponse.encode(resp: DescribeClusterResponse, version: i16, mut w: Writer) fails { Error } {
+    check_describe_cluster_version(version)?
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    w.write_compact_nullable_string(resp.error_message)?
+    if version >= 1 {
+        w.write_i8(resp.endpoint_type)
+    }
+    w.write_compact_string(resp.cluster_id)?
+    w.write_i32(resp.controller_id)
+    w.write_compact_array_len(resp.brokers.len())?
+    for i in 0..resp.brokers.len() {
+        let b: DescribeClusterBroker = resp.brokers[i]
+        w.write_i32(b.broker_id)
+        w.write_compact_string(b.host)?
+        w.write_i32(b.port)
+        w.write_compact_nullable_string(b.rack)?
+        w.write_tagged_fields(b.tagged_fields)?
+    }
+    w.write_i32(resp.cluster_authorized_operations)
+    w.write_tagged_fields(resp.tagged_fields)?
+}
+
+/// Decodes `DescribeClusterResponse` for `version` (0–1).
+pub fn DescribeClusterResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> DescribeClusterResponse fails { Error } {
+    check_describe_cluster_version(version)?
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let error_code: i16 = cur.read_i16(src)?
+    let error_message: Option<str> = cur.read_compact_nullable_string(src)?
+    let endpoint_type: i8 = if version >= 1 { cur.read_i8(src)? } else { ENDPOINT_TYPE_BROKER }
+    let cluster_id: str = cur.read_compact_string(src)?
+    let controller_id: i32 = cur.read_i32(src)?
+    let bcount: u64 = cur.read_compact_array_len(src)?
+    let brokers: Vec<DescribeClusterBroker> = Vec.with_capacity<DescribeClusterBroker>(safe_array_cap(bcount, 10, cur.remaining(src)))
+    for _ in 0..bcount {
+        let broker_id: i32 = cur.read_i32(src)?
+        let host: str = cur.read_compact_string(src)?
+        let port: i32 = cur.read_i32(src)?
+        let rack: Option<str> = cur.read_compact_nullable_string(src)?
+        let btags: Vec<TaggedField> = cur.read_tagged_fields(src)?
+        brokers.push(DescribeClusterBroker { broker_id, host, port, rack, tagged_fields: btags })
+    }
+    let cluster_authorized_operations: i32 = cur.read_i32(src)?
+    let tagged_fields: Vec<TaggedField> = cur.read_tagged_fields(src)?
+    DescribeClusterResponse {
+        throttle_time_ms,
+        error_code,
+        error_message,
+        endpoint_type,
+        cluster_id,
+        controller_id,
+        brokers,
+        cluster_authorized_operations,
+        tagged_fields,
+    }
+}

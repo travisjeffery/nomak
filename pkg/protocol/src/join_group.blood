@@ -1,0 +1,208 @@
+namespace nomak.protocol
+
+/// Supported `JoinGroup` (key 11) version bounds.
+pub const JOIN_GROUP_MIN_VERSION: i16 = 0
+pub const JOIN_GROUP_MAX_VERSION: i16 = 9
+pub const JOIN_GROUP_FLEXIBLE_VERSION: i16 = 6
+
+/// One supported protocol entry advertised by a member in `JoinGroupRequest`.
+@derive(Eq)
+pub struct JoinGroupRequestProtocol {
+    pub name: str
+    pub metadata: Vec<u8> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `JoinGroupRequest` (API key 11, versions 0–9).
+@derive(Eq)
+pub struct JoinGroupRequest {
+    pub group_id: str
+    pub session_timeout_ms: i32 = 30000
+    pub rebalance_timeout_ms: i32 = 60000
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub protocol_type: str = "consumer"
+    pub protocols: Vec<JoinGroupRequestProtocol> = []
+    pub reason: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One member view returned to the elected group leader in `JoinGroupResponse`.
+@derive(Eq)
+pub struct JoinGroupResponseMember {
+    pub member_id: str
+    pub group_instance_id: Option<str> = .None
+    pub metadata: Vec<u8> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `JoinGroupResponse` (API key 11, versions 0–9).
+@derive(Eq)
+pub struct JoinGroupResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub generation_id: i32 = -1
+    pub protocol_type: Option<str> = .None
+    pub protocol_name: Option<str> = .Some("")
+    pub leader: str = ""
+    pub skip_assignment: bool = false
+    pub member_id: str = ""
+    pub members: Vec<JoinGroupResponseMember> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_join_group_version(version: i16) fails { Error } {
+    if version < JOIN_GROUP_MIN_VERSION || version > JOIN_GROUP_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.JoinGroup.code(),
+            version,
+            min: JOIN_GROUP_MIN_VERSION,
+            max: JOIN_GROUP_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `JoinGroupRequest` for `version` (0–9).
+pub fn JoinGroupRequest.encode(req: JoinGroupRequest, version: i16, mut w: Writer) fails { Error } {
+    check_join_group_version(version)?
+    let flex: bool = version >= JOIN_GROUP_FLEXIBLE_VERSION
+    w.write_flex_string(req.group_id, flex)?
+    w.write_i32(req.session_timeout_ms)
+    if version >= 1 {
+        w.write_i32(req.rebalance_timeout_ms)
+    }
+    w.write_flex_string(req.member_id, flex)?
+    if version >= 5 {
+        w.write_flex_nullable_string(req.group_instance_id, flex)?
+    }
+    w.write_flex_string(req.protocol_type, flex)?
+    w.write_flex_array_len(req.protocols.len(), flex)?
+    for i in 0..req.protocols.len() {
+        w.write_flex_string(req.protocols[i].name, flex)?
+        w.write_flex_bytes(req.protocols[i].metadata.view_of(), flex)?
+        if flex {
+            w.write_tagged_fields(req.protocols[i].tagged_fields)?
+        }
+    }
+    if version >= 8 {
+        w.write_compact_nullable_string(req.reason)?
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `JoinGroupRequest` for `version` (0–9).
+pub fn JoinGroupRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> JoinGroupRequest fails { Error } {
+    check_join_group_version(version)?
+    let flex: bool = version >= JOIN_GROUP_FLEXIBLE_VERSION
+    let group_id: str = cur.read_flex_string(src, flex)?
+    let session_timeout_ms: i32 = cur.read_i32(src)?
+    let rebalance_timeout_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { session_timeout_ms }
+    let member_id: str = cur.read_flex_string(src, flex)?
+    let group_instance_id: Option<str> = if version >= 5 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+    let protocol_type: str = cur.read_flex_string(src, flex)?
+    let pcount: u64 = cur.read_flex_array_len(src, flex)?
+    let protocols: Vec<JoinGroupRequestProtocol> = Vec.with_capacity<JoinGroupRequestProtocol>(safe_array_cap(pcount, 2, cur.remaining(src)))
+    for _ in 0..pcount {
+        let name: str = cur.read_flex_string(src, flex)?
+        let metadata: Vec<u8> = cur.read_flex_bytes(src, flex)?
+        let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        protocols.push(JoinGroupRequestProtocol { name, metadata, tagged_fields: ptags })
+    }
+    let reason: Option<str> = if version >= 8 { cur.read_compact_nullable_string(src)? } else { .None }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    JoinGroupRequest {
+        group_id,
+        session_timeout_ms,
+        rebalance_timeout_ms,
+        member_id,
+        group_instance_id,
+        protocol_type,
+        protocols,
+        reason,
+        tagged_fields,
+    }
+}
+
+/// Encodes `JoinGroupResponse` for `version` (0–9).
+pub fn JoinGroupResponse.encode(resp: JoinGroupResponse, version: i16, mut w: Writer) fails { Error } {
+    check_join_group_version(version)?
+    let flex: bool = version >= JOIN_GROUP_FLEXIBLE_VERSION
+    if version >= 2 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_i16(resp.error_code)
+    w.write_i32(resp.generation_id)
+    if version >= 7 {
+        w.write_compact_nullable_string(resp.protocol_type)?
+        w.write_compact_nullable_string(resp.protocol_name)?
+    } else {
+        let pname: str = resp.protocol_name ?? ""
+        w.write_flex_string(pname, flex)?
+    }
+    w.write_flex_string(resp.leader, flex)?
+    if version >= 9 {
+        w.write_bool(resp.skip_assignment)
+    }
+    w.write_flex_string(resp.member_id, flex)?
+    w.write_flex_array_len(resp.members.len(), flex)?
+    for i in 0..resp.members.len() {
+        w.write_flex_string(resp.members[i].member_id, flex)?
+        if version >= 5 {
+            w.write_flex_nullable_string(resp.members[i].group_instance_id, flex)?
+        }
+        w.write_flex_bytes(resp.members[i].metadata.view_of(), flex)?
+        if flex {
+            w.write_tagged_fields(resp.members[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `JoinGroupResponse` for `version` (0–9).
+pub fn JoinGroupResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> JoinGroupResponse fails { Error } {
+    check_join_group_version(version)?
+    let flex: bool = version >= JOIN_GROUP_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 2 { cur.read_i32(src)? } else { 0 }
+    let error_code: i16 = cur.read_i16(src)?
+    let generation_id: i32 = cur.read_i32(src)?
+    let protocol_type: Option<str> = if version >= 7 { cur.read_compact_nullable_string(src)? } else { .None }
+    let protocol_name: Option<str> = if version >= 7 {
+        cur.read_compact_nullable_string(src)?
+    } else {
+        .Some(cur.read_flex_string(src, flex)?)
+    }
+    let leader: str = cur.read_flex_string(src, flex)?
+    let skip_assignment: bool = if version >= 9 { cur.read_bool(src)? } else { false }
+    let member_id: str = cur.read_flex_string(src, flex)?
+    let mcount: u64 = cur.read_flex_array_len(src, flex)?
+    let members: Vec<JoinGroupResponseMember> = Vec.with_capacity<JoinGroupResponseMember>(safe_array_cap(mcount, 2, cur.remaining(src)))
+    for _ in 0..mcount {
+        let mid: str = cur.read_flex_string(src, flex)?
+        let gid: Option<str> = if version >= 5 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+        let metadata: Vec<u8> = cur.read_flex_bytes(src, flex)?
+        let mtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        members.push(JoinGroupResponseMember {
+            member_id: mid,
+            group_instance_id: gid,
+            metadata,
+            tagged_fields: mtags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    JoinGroupResponse {
+        throttle_time_ms,
+        error_code,
+        generation_id,
+        protocol_type,
+        protocol_name,
+        leader,
+        skip_assignment,
+        member_id,
+        members,
+        tagged_fields,
+    }
+}

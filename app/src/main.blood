@@ -6,7 +6,7 @@ priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 priv fn usage_text() -> str {
     """
-    nomak - Kafka-compatible commit log broker in Blood (Milestone 4: multi-broker Raft clustering)
+    nomak - Kafka-compatible commit log broker in Blood (Milestone 5: Kafka parity)
 
     Usage:
       nomak                                    Run in-memory commit log demo

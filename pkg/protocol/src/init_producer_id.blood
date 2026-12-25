@@ -1,0 +1,101 @@
+namespace nomak.protocol
+
+/// Supported `InitProducerId` (key 22) version bounds.
+pub const INIT_PRODUCER_ID_MIN_VERSION: i16 = 0
+pub const INIT_PRODUCER_ID_MAX_VERSION: i16 = 4
+pub const INIT_PRODUCER_ID_FLEXIBLE_VERSION: i16 = 2
+
+/// Kafka `InitProducerIdRequest` (API key 22, versions 0–4).
+@derive(Eq)
+pub struct InitProducerIdRequest {
+    pub transactional_id: Option<str> = .None
+    pub transaction_timeout_ms: i32 = 60000
+    pub producer_id: i64 = NO_PRODUCER_ID
+    pub producer_epoch: i16 = NO_PRODUCER_EPOCH
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `InitProducerIdResponse` (API key 22, versions 0–4).
+@derive(Eq)
+pub struct InitProducerIdResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub producer_id: i64 = NO_PRODUCER_ID
+    pub producer_epoch: i16 = NO_PRODUCER_EPOCH
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_init_producer_id_version(version: i16) fails { Error } {
+    if version < INIT_PRODUCER_ID_MIN_VERSION || version > INIT_PRODUCER_ID_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.InitProducerId.code(),
+            version,
+            min: INIT_PRODUCER_ID_MIN_VERSION,
+            max: INIT_PRODUCER_ID_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `InitProducerIdRequest` for `version` (0–4).
+pub fn InitProducerIdRequest.encode(req: InitProducerIdRequest, version: i16, mut w: Writer) fails { Error } {
+    check_init_producer_id_version(version)?
+    let flex: bool = version >= INIT_PRODUCER_ID_FLEXIBLE_VERSION
+    w.write_flex_nullable_string(req.transactional_id, flex)?
+    w.write_i32(req.transaction_timeout_ms)
+    if version >= 3 {
+        w.write_i64(req.producer_id)
+        w.write_i16(req.producer_epoch)
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `InitProducerIdRequest` for `version` (0–4).
+pub fn InitProducerIdRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> InitProducerIdRequest fails { Error } {
+    check_init_producer_id_version(version)?
+    let flex: bool = version >= INIT_PRODUCER_ID_FLEXIBLE_VERSION
+    let transactional_id: Option<str> = cur.read_flex_nullable_string(src, flex)?
+    let transaction_timeout_ms: i32 = cur.read_i32(src)?
+    let producer_id: i64 = if version >= 3 { cur.read_i64(src)? } else { NO_PRODUCER_ID }
+    let producer_epoch: i16 = if version >= 3 { cur.read_i16(src)? } else { NO_PRODUCER_EPOCH }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    InitProducerIdRequest {
+        transactional_id,
+        transaction_timeout_ms,
+        producer_id,
+        producer_epoch,
+        tagged_fields,
+    }
+}
+
+/// Encodes `InitProducerIdResponse` for `version` (0–4).
+pub fn InitProducerIdResponse.encode(resp: InitProducerIdResponse, version: i16, mut w: Writer) fails { Error } {
+    check_init_producer_id_version(version)?
+    let flex: bool = version >= INIT_PRODUCER_ID_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    w.write_i64(resp.producer_id)
+    w.write_i16(resp.producer_epoch)
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `InitProducerIdResponse` for `version` (0–4).
+pub fn InitProducerIdResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> InitProducerIdResponse fails { Error } {
+    check_init_producer_id_version(version)?
+    let flex: bool = version >= INIT_PRODUCER_ID_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let error_code: i16 = cur.read_i16(src)?
+    let producer_id: i64 = cur.read_i64(src)?
+    let producer_epoch: i16 = cur.read_i16(src)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    InitProducerIdResponse {
+        throttle_time_ms,
+        error_code,
+        producer_id,
+        producer_epoch,
+        tagged_fields,
+    }
+}

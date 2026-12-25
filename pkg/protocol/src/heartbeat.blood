@@ -1,0 +1,91 @@
+namespace nomak.protocol
+
+/// Supported `Heartbeat` (key 12) version bounds.
+pub const HEARTBEAT_MIN_VERSION: i16 = 0
+pub const HEARTBEAT_MAX_VERSION: i16 = 4
+pub const HEARTBEAT_FLEXIBLE_VERSION: i16 = 4
+
+/// Kafka `HeartbeatRequest` (API key 12, versions 0–4).
+@derive(Eq)
+pub struct HeartbeatRequest {
+    pub group_id: str
+    pub generation_id: i32 = -1
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `HeartbeatResponse` (API key 12, versions 0–4).
+@derive(Eq)
+pub struct HeartbeatResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_heartbeat_version(version: i16) fails { Error } {
+    if version < HEARTBEAT_MIN_VERSION || version > HEARTBEAT_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.Heartbeat.code(),
+            version,
+            min: HEARTBEAT_MIN_VERSION,
+            max: HEARTBEAT_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `HeartbeatRequest` for `version` (0–4).
+pub fn HeartbeatRequest.encode(req: HeartbeatRequest, version: i16, mut w: Writer) fails { Error } {
+    check_heartbeat_version(version)?
+    let flex: bool = version >= HEARTBEAT_FLEXIBLE_VERSION
+    w.write_flex_string(req.group_id, flex)?
+    w.write_i32(req.generation_id)
+    w.write_flex_string(req.member_id, flex)?
+    if version >= 3 {
+        w.write_flex_nullable_string(req.group_instance_id, flex)?
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `HeartbeatRequest` for `version` (0–4).
+pub fn HeartbeatRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> HeartbeatRequest fails { Error } {
+    check_heartbeat_version(version)?
+    let flex: bool = version >= HEARTBEAT_FLEXIBLE_VERSION
+    let group_id: str = cur.read_flex_string(src, flex)?
+    let generation_id: i32 = cur.read_i32(src)?
+    let member_id: str = cur.read_flex_string(src, flex)?
+    let group_instance_id: Option<str> = if version >= 3 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    HeartbeatRequest {
+        group_id,
+        generation_id,
+        member_id,
+        group_instance_id,
+        tagged_fields,
+    }
+}
+
+/// Encodes `HeartbeatResponse` for `version` (0–4).
+pub fn HeartbeatResponse.encode(resp: HeartbeatResponse, version: i16, mut w: Writer) fails { Error } {
+    check_heartbeat_version(version)?
+    let flex: bool = version >= HEARTBEAT_FLEXIBLE_VERSION
+    if version >= 1 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_i16(resp.error_code)
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `HeartbeatResponse` for `version` (0–4).
+pub fn HeartbeatResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> HeartbeatResponse fails { Error } {
+    check_heartbeat_version(version)?
+    let flex: bool = version >= HEARTBEAT_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { 0 }
+    let error_code: i16 = cur.read_i16(src)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    HeartbeatResponse { throttle_time_ms, error_code, tagged_fields }
+}

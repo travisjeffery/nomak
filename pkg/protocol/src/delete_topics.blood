@@ -1,0 +1,164 @@
+namespace nomak.protocol
+
+/// Supported `DeleteTopics` (key 20) version bounds.
+pub const DELETE_TOPICS_MIN_VERSION: i16 = 1
+pub const DELETE_TOPICS_MAX_VERSION: i16 = 6
+pub const DELETE_TOPICS_FLEXIBLE_VERSION: i16 = 4
+
+/// One topic selector in `DeleteTopicsRequest` (v6+).
+@derive(Eq)
+pub struct DeleteTopicState {
+    pub name: Option<str> = .None
+    pub topic_id: Uuid = Uuid.zero()
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DeleteTopicsRequest` (API key 20, versions 1–6).
+@derive(Eq)
+pub struct DeleteTopicsRequest {
+    pub topics: Vec<DeleteTopicState> = []
+    pub topic_names: Vec<str> = []
+    pub timeout_ms: i32 = 30000
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-topic outcome in `DeleteTopicsResponse`.
+@derive(Eq)
+pub struct DeletableTopicResult {
+    pub name: Option<str> = .None
+    pub topic_id: Uuid = Uuid.zero()
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DeleteTopicsResponse` (API key 20, versions 1–6).
+@derive(Eq)
+pub struct DeleteTopicsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub responses: Vec<DeletableTopicResult> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_delete_topics_version(version: i16) fails { Error } {
+    if version < DELETE_TOPICS_MIN_VERSION || version > DELETE_TOPICS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.DeleteTopics.code(),
+            version,
+            min: DELETE_TOPICS_MIN_VERSION,
+            max: DELETE_TOPICS_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `DeleteTopicsRequest` for `version` (1–6).
+pub fn DeleteTopicsRequest.encode(req: DeleteTopicsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_delete_topics_version(version)?
+    let flex: bool = version >= DELETE_TOPICS_FLEXIBLE_VERSION
+    if version >= 6 {
+        w.write_compact_array_len(req.topics.len())?
+        for i in 0..req.topics.len() {
+            w.write_compact_nullable_string(req.topics[i].name)?
+            w.write_uuid(req.topics[i].topic_id)
+            w.write_tagged_fields(req.topics[i].tagged_fields)?
+        }
+    } else {
+        w.write_flex_array_len(req.topic_names.len(), flex)?
+        for i in 0..req.topic_names.len() {
+            w.write_flex_string(req.topic_names[i], flex)?
+        }
+    }
+    w.write_i32(req.timeout_ms)
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `DeleteTopicsRequest` for `version` (1–6).
+pub fn DeleteTopicsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> DeleteTopicsRequest fails { Error } {
+    check_delete_topics_version(version)?
+    let flex: bool = version >= DELETE_TOPICS_FLEXIBLE_VERSION
+    let topics: Vec<DeleteTopicState> = if version >= 6 {
+        let count: u64 = cur.read_compact_array_len(src)?
+        let out: Vec<DeleteTopicState> = Vec.with_capacity<DeleteTopicState>(safe_array_cap(count, 18, cur.remaining(src)))
+        for _ in 0..count {
+            let name: Option<str> = cur.read_compact_nullable_string(src)?
+            let topic_id: Uuid = cur.read_uuid(src)?
+            let ttags: Vec<TaggedField> = cur.read_tagged_fields(src)?
+            out.push(DeleteTopicState { name, topic_id, tagged_fields: ttags })
+        }
+        out
+    } else {
+        []
+    }
+    let topic_names: Vec<str> = if version <= 5 {
+        let count: u64 = cur.read_flex_array_len(src, flex)?
+        let out: Vec<str> = Vec.with_capacity<str>(safe_array_cap(count, 1, cur.remaining(src)))
+        for _ in 0..count {
+            out.push(cur.read_flex_string(src, flex)?)
+        }
+        out
+    } else {
+        []
+    }
+    let timeout_ms: i32 = cur.read_i32(src)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DeleteTopicsRequest { topics, topic_names, timeout_ms, tagged_fields }
+}
+
+/// Encodes `DeleteTopicsResponse` for `version` (1–6).
+pub fn DeleteTopicsResponse.encode(resp: DeleteTopicsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_delete_topics_version(version)?
+    let flex: bool = version >= DELETE_TOPICS_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    w.write_flex_array_len(resp.responses.len(), flex)?
+    for i in 0..resp.responses.len() {
+        let r: DeletableTopicResult = resp.responses[i]
+        if version >= 6 {
+            w.write_compact_nullable_string(r.name)?
+            w.write_uuid(r.topic_id)
+        } else {
+            let nm: str = r.name ?? ""
+            w.write_flex_string(nm, flex)?
+        }
+        w.write_i16(r.error_code)
+        if version >= 5 {
+            w.write_compact_nullable_string(r.error_message)?
+        }
+        if flex {
+            w.write_tagged_fields(r.tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `DeleteTopicsResponse` for `version` (1–6).
+pub fn DeleteTopicsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> DeleteTopicsResponse fails { Error } {
+    check_delete_topics_version(version)?
+    let flex: bool = version >= DELETE_TOPICS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let count: u64 = cur.read_flex_array_len(src, flex)?
+    let responses: Vec<DeletableTopicResult> = Vec.with_capacity<DeletableTopicResult>(safe_array_cap(count, 4, cur.remaining(src)))
+    for _ in 0..count {
+        let name: Option<str> = if version >= 6 {
+            cur.read_compact_nullable_string(src)?
+        } else {
+            .Some(cur.read_flex_string(src, flex)?)
+        }
+        let topic_id: Uuid = if version >= 6 { cur.read_uuid(src)? } else { Uuid.zero() }
+        let error_code: i16 = cur.read_i16(src)?
+        let error_message: Option<str> = if version >= 5 { cur.read_compact_nullable_string(src)? } else { .None }
+        let rtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        responses.push(DeletableTopicResult {
+            name,
+            topic_id,
+            error_code,
+            error_message,
+            tagged_fields: rtags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DeleteTopicsResponse { throttle_time_ms, responses, tagged_fields }
+}

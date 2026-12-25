@@ -1,0 +1,832 @@
+namespace nomak.broker
+
+/// Abstract state of one classic consumer group + committed offset for `verify.spec` model checking.
+///
+/// Tracks:
+/// - classic lifecycle state (`Empty`, `PreparingRebalance`, `CompletingRebalance`, `Stable`, `Dead`),
+/// - monotonic `generation_id` and `prev_generation_id`,
+/// - membership flags (`m1_in`, `m2_in`),
+/// - elected leader slot (`0` = none, `1` = m1, `2` = m2),
+/// - monotonic committed offset (`committed_offset` and `prev_committed_offset`, `-1` = uncommitted),
+/// - `single_leader_consistent` and `restart_intact` flags verified against the real `Broker`.
+@derive(Copy, Eq, Hash)
+priv struct GroupModelState {
+    state: GroupState
+    generation_id: i32
+    prev_generation_id: i32
+    m1_in: bool
+    m2_in: bool
+    leader_slot: u8
+    committed_offset: i64
+    prev_committed_offset: i64
+    single_leader_consistent: bool
+    restart_intact: bool
+}
+
+/// Bounded classic consumer group & offset actions explored exhaustively by `verify.spec`.
+@derive(Copy, Eq, Hash)
+priv enum GroupAction {
+    JoinM1
+    JoinM2
+    SyncLeader
+    CommitNext
+    LeaveM1
+    LeaveM2
+    ExpireM2
+    Restart
+    DeleteEmpty
+}
+
+/// Bounded specification model for `GroupCoordinator` state-machine verification.
+@derive(Copy)
+priv struct GroupCoordinatorModel {
+    max_generation: i32
+    max_offset: i64
+}
+
+/// Planted mutant 1: regresses `generation_id` to 0 on restart, proving `verify.breaks` catches it.
+@derive(Copy)
+priv struct BrokenGenRestartModel {
+    max_generation: i32
+    max_offset: i64
+}
+
+/// Planted mutant 2: drops committed offset on restart, proving `verify.breaks` catches it.
+@derive(Copy)
+priv struct BrokenOffsetRestartModel {
+    max_generation: i32
+    max_offset: i64
+}
+
+priv fn initial_group_model_state() -> GroupModelState {
+    GroupModelState {
+        state: GroupState.Empty,
+        generation_id: 0,
+        prev_generation_id: 0,
+        m1_in: false,
+        m2_in: false,
+        leader_slot: 0u8,
+        committed_offset: -1,
+        prev_committed_offset: -1,
+        single_leader_consistent: true,
+        restart_intact: true,
+    }
+}
+
+priv fn group_action_name(a: GroupAction) -> str {
+    match a {
+        .JoinM1 => "join(m1)"
+        .JoinM2 => "join(m2)"
+        .SyncLeader => "sync(leader)"
+        .CommitNext => "commit(next)"
+        .LeaveM1 => "leave(m1)"
+        .LeaveM2 => "leave(m2)"
+        .ExpireM2 => "expire(m2)"
+        .Restart => "restart"
+        .DeleteEmpty => "delete(empty)"
+    }
+}
+
+priv fn group_model_init(mut out: Vec<GroupModelState>) {
+    out.push(initial_group_model_state())
+}
+
+priv fn group_model_actions(max_gen: i32, max_off: i64, s: GroupModelState, mut out: Vec<GroupAction>) {
+    if s.state is .Dead {
+        return
+    }
+    if s.generation_id < max_gen {
+        if !s.m1_in {
+            out.push(GroupAction.JoinM1)
+        }
+        if !s.m2_in {
+            out.push(GroupAction.JoinM2)
+        }
+        if s.state is .PreparingRebalance {
+            if s.m1_in {
+                out.push(GroupAction.JoinM1)
+            } else if s.m2_in {
+                out.push(GroupAction.JoinM2)
+            }
+        }
+    }
+    if s.state is .CompletingRebalance && s.leader_slot != 0u8 {
+        out.push(GroupAction.SyncLeader)
+    }
+    if s.state is .Stable && s.committed_offset < max_off {
+        out.push(GroupAction.CommitNext)
+    }
+    if s.m1_in {
+        out.push(GroupAction.LeaveM1)
+    }
+    if s.m2_in {
+        out.push(GroupAction.LeaveM2)
+        if s.m1_in {
+            out.push(GroupAction.ExpireM2)
+        }
+    }
+    if (s.state is .Empty) && (s.generation_id > 0 || s.committed_offset >= 0) {
+        out.push(GroupAction.Restart)
+        out.push(GroupAction.DeleteEmpty)
+    }
+}
+
+priv fn group_model_step(max_gen: i32, max_off: i64, s: GroupModelState, a: GroupAction) -> Option<GroupModelState> {
+    if s.state is .Dead {
+        return .None
+    }
+    match a {
+        .JoinM1 => {
+            if s.generation_id >= max_gen { return .None }
+            if s.m1_in && !(s.state is .PreparingRebalance) { return .None }
+            let next_leader: u8 = if s.leader_slot == 2u8 && s.m2_in { 2u8 } else { 1u8 }
+            .Some(GroupModelState {
+                state: GroupState.CompletingRebalance,
+                generation_id: s.generation_id + 1,
+                prev_generation_id: s.generation_id,
+                m1_in: true,
+                leader_slot: next_leader,
+                ..s
+            })
+        }
+        .JoinM2 => {
+            if s.generation_id >= max_gen { return .None }
+            if s.m2_in && !(s.state is .PreparingRebalance) { return .None }
+            let next_leader: u8 = if s.leader_slot == 1u8 && s.m1_in { 1u8 } else { 2u8 }
+            .Some(GroupModelState {
+                state: GroupState.CompletingRebalance,
+                generation_id: s.generation_id + 1,
+                prev_generation_id: s.generation_id,
+                m2_in: true,
+                leader_slot: next_leader,
+                ..s
+            })
+        }
+        .SyncLeader => {
+            if !(s.state is .CompletingRebalance) || s.leader_slot == 0u8 { return .None }
+            .Some(GroupModelState { state: GroupState.Stable, ..s })
+        }
+        .CommitNext => {
+            if !(s.state is .Stable) || s.committed_offset >= max_off { return .None }
+            let next_off: i64 = if s.committed_offset < 0 { 0 } else { s.committed_offset + 1 }
+            .Some(GroupModelState {
+                committed_offset: next_off,
+                prev_committed_offset: s.committed_offset,
+                ..s
+            })
+        }
+        .LeaveM1 => {
+            if !s.m1_in { return .None }
+            if s.m2_in {
+                .Some(GroupModelState {
+                    state: GroupState.PreparingRebalance,
+                    m1_in: false,
+                    leader_slot: 2u8,
+                    ..s
+                })
+            } else {
+                .Some(GroupModelState {
+                    state: GroupState.Empty,
+                    m1_in: false,
+                    leader_slot: 0u8,
+                    ..s
+                })
+            }
+        }
+        .LeaveM2 | .ExpireM2 => {
+            if !s.m2_in { return .None }
+            if (a is .ExpireM2) && !s.m1_in { return .None }
+            if s.m1_in {
+                .Some(GroupModelState {
+                    state: GroupState.PreparingRebalance,
+                    m2_in: false,
+                    leader_slot: 1u8,
+                    ..s
+                })
+            } else {
+                .Some(GroupModelState {
+                    state: GroupState.Empty,
+                    m2_in: false,
+                    leader_slot: 0u8,
+                    ..s
+                })
+            }
+        }
+        .Restart => {
+            if !(s.state is .Empty) || (s.generation_id == 0 && s.committed_offset < 0) { return .None }
+            .Some(s)
+        }
+        .DeleteEmpty => {
+            if !(s.state is .Empty) || (s.generation_id == 0 && s.committed_offset < 0) { return .None }
+            .Some(GroupModelState {
+                state: GroupState.Dead,
+                m1_in: false,
+                m2_in: false,
+                leader_slot: 0u8,
+                committed_offset: -1,
+                prev_committed_offset: -1,
+                ..s
+            })
+        }
+    }
+}
+
+priv fn group_model_check(s: GroupModelState, mut broken: Vec<verify.FailureId>) {
+    // Invariant 1: Generation monotonicity
+    if s.generation_id < 0 || s.generation_id < s.prev_generation_id {
+        broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("generation-regressed")))
+    }
+
+    // Invariant 2: Single valid leader per active generation and state-membership consistency
+    let member_count: u64 = (if s.m1_in { 1u64 } else { 0u64 }) + (if s.m2_in { 1u64 } else { 0u64 })
+    match s.state {
+        .Empty | .Dead => {
+            if member_count != 0 || s.leader_slot != 0u8 {
+                broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("inactive-group-has-member-or-leader")))
+            }
+        }
+        .PreparingRebalance | .CompletingRebalance | .Stable => {
+            if member_count == 0 {
+                broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("active-group-empty")))
+            }
+            let leader_valid: bool = (s.leader_slot == 1u8 && s.m1_in) || (s.leader_slot == 2u8 && s.m2_in)
+            if !leader_valid {
+                broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("invalid-or-missing-leader")))
+            }
+            if s.generation_id < 1 {
+                broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("active-group-zero-generation")))
+            }
+        }
+    }
+
+    if !s.single_leader_consistent {
+        broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("split-brain-leader")))
+    }
+
+    // Invariant 3: Offset monotonicity and persistence across restarts
+    if !(s.state is .Dead) && s.committed_offset < s.prev_committed_offset {
+        broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("offset-regressed")))
+    }
+    if (s.state is .Dead) && s.committed_offset != -1 {
+        broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("dead-group-retained-offsets")))
+    }
+    if !s.restart_intact {
+        broken.push(verify.FailureId.invariant("group_coordinator", verify.FailureKind.Custom("offset-lost-on-restart")))
+    }
+}
+
+impl verify.Named<GroupAction> for GroupCoordinatorModel {
+    fn action_name(_m: Self, a: GroupAction) -> str { group_action_name(a) }
+}
+
+impl verify.Model<GroupModelState, GroupAction> for GroupCoordinatorModel {
+    fn init(_m: Self, mut out: Vec<GroupModelState>) { group_model_init(mut out) }
+    fn actions(m: Self, s: GroupModelState, mut out: Vec<GroupAction>) { group_model_actions(m.max_generation, m.max_offset, s, mut out) }
+    fn step(m: Self, s: GroupModelState, a: GroupAction) -> Option<GroupModelState> { group_model_step(m.max_generation, m.max_offset, s, a) }
+    fn check(_m: Self, s: GroupModelState, mut broken: Vec<verify.FailureId>) { group_model_check(s, mut broken) }
+}
+
+impl verify.Named<GroupAction> for BrokenGenRestartModel {
+    fn action_name(_m: Self, a: GroupAction) -> str { group_action_name(a) }
+}
+
+impl verify.Model<GroupModelState, GroupAction> for BrokenGenRestartModel {
+    fn init(_m: Self, mut out: Vec<GroupModelState>) { group_model_init(mut out) }
+    fn actions(m: Self, s: GroupModelState, mut out: Vec<GroupAction>) { group_model_actions(m.max_generation, m.max_offset, s, mut out) }
+    fn step(m: Self, s: GroupModelState, a: GroupAction) -> Option<GroupModelState> {
+        match a {
+            .Restart => {
+                if !(s.state is .Empty) || (s.generation_id == 0 && s.committed_offset < 0) { return .None }
+                // Planted bug: drops generation_id to 0 on restart!
+                .Some(GroupModelState { generation_id: 0, prev_generation_id: s.generation_id, ..s })
+            }
+            _ => group_model_step(m.max_generation, m.max_offset, s, a)
+        }
+    }
+    fn check(_m: Self, s: GroupModelState, mut broken: Vec<verify.FailureId>) { group_model_check(s, mut broken) }
+}
+
+impl verify.Named<GroupAction> for BrokenOffsetRestartModel {
+    fn action_name(_m: Self, a: GroupAction) -> str { group_action_name(a) }
+}
+
+impl verify.Model<GroupModelState, GroupAction> for BrokenOffsetRestartModel {
+    fn init(_m: Self, mut out: Vec<GroupModelState>) { group_model_init(mut out) }
+    fn actions(m: Self, s: GroupModelState, mut out: Vec<GroupAction>) { group_model_actions(m.max_generation, m.max_offset, s, mut out) }
+    fn step(m: Self, s: GroupModelState, a: GroupAction) -> Option<GroupModelState> {
+        match a {
+            .Restart => {
+                if !(s.state is .Empty) || (s.generation_id == 0 && s.committed_offset < 0) { return .None }
+                // Planted bug: loses committed offsets on restart!
+                .Some(GroupModelState { committed_offset: -1, prev_committed_offset: s.committed_offset, restart_intact: false, ..s })
+            }
+            _ => group_model_step(m.max_generation, m.max_offset, s, a)
+        }
+    }
+    fn check(_m: Self, s: GroupModelState, mut broken: Vec<verify.FailureId>) { group_model_check(s, mut broken) }
+}
+
+/// Real `Broker` + `GroupCoordinator` SUT for `Spec.conform`, replaying every transition over `MemFs`.
+priv struct GroupSut {
+    history: Vec<GroupAction>
+    observed: GroupModelState
+}
+
+priv fn replay_group_history_in_fs(history: Vec<GroupAction>) -> GroupModelState needs { std.sys.Fs } fails { Error } {
+    let cfg: Config = Config.default().with_data_dir("/group-sut").with_broker_id(1)
+    let slot: Option<Broker> = .Some(Broker.open(cfg)?)
+    defer close_opt_broker(move slot)
+
+    let m1_id: str = ""
+    let m2_id: str = ""
+    let now_ms: i64 = 1000
+    let prev_gen: i32 = 0
+    let prev_off: i64 = -1
+    let single_leader_consistent: bool = true
+    let restart_intact: bool = true
+    let was_deleted: bool = false
+    let deleted_gen: i32 = 0
+
+    for i in 0..history.len() {
+        let act: GroupAction = history[i]
+        let prev: Option<Broker> = std.mem.replace(mut slot, .None)
+        let .Some(b) = move prev else {
+            fail Error.InvalidConfig { reason: "missing broker handle" }
+        }
+        match act {
+            .JoinM1 => {
+                prev_gen = b.group_coordinator().group_generation("cg") ?? 0
+                let resp: nomak.protocol.JoinGroupResponse = b.handle_join_group(
+                    nomak.protocol.JoinGroupRequest {
+                        group_id: "cg",
+                        session_timeout_ms: 1000,
+                        member_id: m1_id.clone(),
+                        protocol_type: "consumer",
+                        protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [1u8] }],
+                    },
+                    "m1",
+                    "127.0.0.1",
+                    3i16,
+                    now_ms,
+                )
+                let ok: bool = resp.error_code == 0i16
+                if ok {
+                    m1_id = resp.member_id.clone()
+                    if b.group_coordinator().group_leader("cg") != .Some(resp.leader.clone()) {
+                        single_leader_consistent = false
+                    }
+                }
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "JoinM1 failed" } }
+            }
+            .JoinM2 => {
+                prev_gen = b.group_coordinator().group_generation("cg") ?? 0
+                let resp: nomak.protocol.JoinGroupResponse = b.handle_join_group(
+                    nomak.protocol.JoinGroupRequest {
+                        group_id: "cg",
+                        session_timeout_ms: 1000,
+                        member_id: m2_id.clone(),
+                        protocol_type: "consumer",
+                        protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [2u8] }],
+                    },
+                    "m2",
+                    "127.0.0.1",
+                    3i16,
+                    now_ms,
+                )
+                let ok: bool = resp.error_code == 0i16
+                if ok {
+                    m2_id = resp.member_id.clone()
+                    if b.group_coordinator().group_leader("cg") != .Some(resp.leader.clone()) {
+                        single_leader_consistent = false
+                    }
+                }
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "JoinM2 failed" } }
+            }
+            .SyncLeader => {
+                let gen: i32 = b.group_coordinator().group_generation("cg") ?? -1
+                let lid: str = b.group_coordinator().group_leader("cg") ?? ""
+                let resp: nomak.protocol.SyncGroupResponse = b.handle_sync_group(
+                    nomak.protocol.SyncGroupRequest {
+                        group_id: "cg",
+                        generation_id: gen,
+                        member_id: lid.clone(),
+                        assignments: [nomak.protocol.SyncGroupRequestAssignment { member_id: lid, assignment: [0x01u8] }],
+                    },
+                    now_ms,
+                )
+                let ok: bool = resp.error_code == 0i16
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "SyncLeader failed" } }
+            }
+            .CommitNext => {
+                let gen: i32 = b.group_coordinator().group_generation("cg") ?? -1
+                let lid: str = b.group_coordinator().group_leader("cg") ?? ""
+                let cur_off: i64 = match b.group_coordinator().committed_offset("cg", "t", 0) {
+                    .Some(co) => co.offset
+                    .None => -1
+                }
+                prev_off = cur_off
+                let next_off: i64 = if cur_off < 0 { 0 } else { cur_off + 1 }
+                let resp: nomak.protocol.OffsetCommitResponse = b.handle_offset_commit(
+                    nomak.protocol.OffsetCommitRequest {
+                        group_id: "cg",
+                        generation_id_or_member_epoch: gen,
+                        member_id: lid,
+                        topics: [nomak.protocol.OffsetCommitRequestTopic {
+                            name: "t",
+                            partitions: [nomak.protocol.OffsetCommitRequestPartition { partition_index: 0, committed_offset: next_off }],
+                        }],
+                    },
+                    9i16,
+                )
+                let ok: bool = resp.topics[0].partitions[0].error_code == 0i16
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "CommitNext failed" } }
+            }
+            .LeaveM1 => {
+                let resp: nomak.protocol.LeaveGroupResponse = b.handle_leave_group(
+                    nomak.protocol.LeaveGroupRequest { group_id: "cg", member_id: m1_id.clone() },
+                    2i16,
+                )
+                let ok: bool = resp.error_code == 0i16
+                if ok { m1_id = "" }
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "LeaveM1 failed" } }
+            }
+            .LeaveM2 => {
+                let resp: nomak.protocol.LeaveGroupResponse = b.handle_leave_group(
+                    nomak.protocol.LeaveGroupRequest { group_id: "cg", member_id: m2_id.clone() },
+                    2i16,
+                )
+                let ok: bool = resp.error_code == 0i16
+                if ok { m2_id = "" }
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "LeaveM2 failed" } }
+            }
+            .ExpireM2 => {
+                // Keep m1 alive with a heartbeat at now_ms + 800, then advance to now_ms + 1200 to expire m2!
+                let gen: i32 = b.group_coordinator().group_generation("cg") ?? -1
+                let _ = b.handle_heartbeat(
+                    nomak.protocol.HeartbeatRequest { group_id: "cg", generation_id: gen, member_id: m1_id.clone() },
+                    now_ms + 800,
+                )
+                now_ms += 1200
+                let evicted: u64 = b.expire_group_members(now_ms)
+                let ok: bool = evicted == 1
+                if ok { m2_id = "" }
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "ExpireM2 failed" } }
+            }
+            .Restart => {
+                let before_gen: Option<i32> = b.group_coordinator().group_generation("cg")
+                let before_off: Option<CommittedOffset> = b.group_coordinator().committed_offset("cg", "t", 0)
+                Broker.close(move b)?
+                let reopened: Broker = Broker.open(cfg)?
+                if reopened.group_coordinator().group_generation("cg") != before_gen
+                    || reopened.group_coordinator().committed_offset("cg", "t", 0) != before_off
+                {
+                    restart_intact = false
+                }
+                put_opt_broker(mut slot, move reopened)
+            }
+            .DeleteEmpty => {
+                let gen_before: i32 = b.group_coordinator().group_generation("cg") ?? 0
+                let resp: nomak.protocol.DeleteGroupsResponse = b.handle_delete_groups(
+                    nomak.protocol.DeleteGroupsRequest { groups_names: ["cg"] },
+                    2i16,
+                )
+                let ok: bool = resp.results[0].error_code == 0i16
+                if ok {
+                    was_deleted = true
+                    deleted_gen = gen_before
+                    prev_off = -1
+                }
+                put_opt_broker(mut slot, move b)
+                if !ok { fail Error.InvalidConfig { reason: "DeleteEmpty failed" } }
+            }
+        }
+    }
+
+    let final_opt: Option<Broker> = std.mem.replace(mut slot, .None)
+    let .Some(b) = move final_opt else {
+        fail Error.InvalidConfig { reason: "missing final broker handle" }
+    }
+    defer Broker.close_quiet(move b)
+
+    let state: GroupState = if was_deleted {
+        GroupState.Dead
+    } else {
+        b.group_coordinator().group_state("cg") ?? GroupState.Empty
+    }
+    let generation_id: i32 = if was_deleted {
+        deleted_gen
+    } else {
+        b.group_coordinator().group_generation("cg") ?? 0
+    }
+    let mids: Vec<str> = b.group_coordinator().group_member_ids("cg")
+    let m1_in: bool = !m1_id.is_empty() && mids.contains(m1_id)
+    let m2_in: bool = !m2_id.is_empty() && mids.contains(m2_id)
+    let leader_slot: u8 = match b.group_coordinator().group_leader("cg") {
+        .Some(lid) if lid == m1_id => 1u8
+        .Some(lid) if lid == m2_id => 2u8
+        _ => 0u8
+    }
+    let committed_offset: i64 = match b.group_coordinator().committed_offset("cg", "t", 0) {
+        .Some(co) => co.offset
+        .None => -1
+    }
+
+    GroupModelState {
+        state,
+        generation_id,
+        prev_generation_id: prev_gen,
+        m1_in,
+        m2_in,
+        leader_slot,
+        committed_offset,
+        prev_committed_offset: prev_off,
+        single_leader_consistent,
+        restart_intact,
+    }
+}
+
+priv fn replay_group_history(history: Vec<GroupAction>) -> Result<GroupModelState, Error> {
+    provide { std.sys.MemFs } {
+        try {
+            .Ok(replay_group_history_in_fs(history)?)
+        } catch {
+            e => .Err(e)
+        }
+    }
+}
+
+impl verify.Sut<GroupModelState, GroupAction> for GroupSut {
+    fn reset(mut sut: Self) {
+        sut.history.clear()
+        sut.observed = initial_group_model_state()
+    }
+
+    fn apply(mut sut: Self, a: GroupAction) fails { verify.Refused } {
+        sut.history.push(a)
+        match replay_group_history(sut.history) {
+            .Ok(st) => { sut.observed = st }
+            .Err(_) => {
+                let _ = try sut.history.pop()
+                fail verify.Refused {}
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> GroupModelState {
+        sut.observed
+    }
+}
+
+priv fn run_group_property_trial(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error } {
+    let cfg: Config = Config.default().with_data_dir("/group-prop").with_broker_id(1)
+    let slot: Option<Broker> = .Some(Broker.open(cfg)?)
+    defer close_opt_broker(move slot)
+
+    let m1_id: str = ""
+    let m2_id: str = ""
+    let oracle_gen: i32 = 0
+    let oracle_off: i64 = -1
+    let now_ms: i64 = 1000
+    let steps: u64 = t.uint_span(4, 24)
+
+    for _ in 0..steps {
+        let op: u64 = t.pick(8)
+        let prev: Option<Broker> = std.mem.replace(mut slot, .None)
+        let .Some(b) = move prev else { return false }
+
+        if op == 0 {
+            // Join member 1 (KIP-394 v9 flow when brand new)
+            let mid: str = m1_id.clone()
+            if mid.is_empty() {
+                let j0: nomak.protocol.JoinGroupResponse = b.handle_join_group(
+                    nomak.protocol.JoinGroupRequest {
+                        group_id: "prop-cg",
+                        session_timeout_ms: 1000,
+                        member_id: "",
+                        protocol_type: "consumer",
+                        protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [1u8] }],
+                    },
+                    "c1",
+                    "127.0.0.1",
+                    9i16,
+                    now_ms,
+                )
+                if j0.error_code != nomak.protocol.ErrorCode.MemberIdRequired.code() {
+                    put_opt_broker(mut slot, move b)
+                    return false
+                }
+                mid = j0.member_id.clone()
+            }
+            let j1: nomak.protocol.JoinGroupResponse = b.handle_join_group(
+                nomak.protocol.JoinGroupRequest {
+                    group_id: "prop-cg",
+                    session_timeout_ms: 1000,
+                    member_id: mid.clone(),
+                    protocol_type: "consumer",
+                    protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [1u8] }],
+                },
+                "c1",
+                "127.0.0.1",
+                9i16,
+                now_ms,
+            )
+            let ok: bool = j1.error_code == 0i16 && j1.generation_id == oracle_gen + 1
+            if ok {
+                oracle_gen = j1.generation_id
+                m1_id = j1.member_id.clone()
+                if b.group_coordinator().group_leader("prop-cg") != .Some(j1.leader.clone()) {
+                    put_opt_broker(mut slot, move b)
+                    return false
+                }
+            }
+            put_opt_broker(mut slot, move b)
+            if !ok { return false }
+        } else if op == 1 {
+            // Join member 2 (v3 direct join)
+            let j2: nomak.protocol.JoinGroupResponse = b.handle_join_group(
+                nomak.protocol.JoinGroupRequest {
+                    group_id: "prop-cg",
+                    session_timeout_ms: 1000,
+                    member_id: m2_id.clone(),
+                    protocol_type: "consumer",
+                    protocols: [nomak.protocol.JoinGroupRequestProtocol { name: "range", metadata: [2u8] }],
+                },
+                "c2",
+                "127.0.0.1",
+                3i16,
+                now_ms,
+            )
+            let ok: bool = j2.error_code == 0i16 && j2.generation_id == oracle_gen + 1
+            if ok {
+                oracle_gen = j2.generation_id
+                m2_id = j2.member_id.clone()
+                if b.group_coordinator().group_leader("prop-cg") != .Some(j2.leader.clone()) {
+                    put_opt_broker(mut slot, move b)
+                    return false
+                }
+            }
+            put_opt_broker(mut slot, move b)
+            if !ok { return false }
+        } else if op == 2 {
+            // Leader syncs if CompletingRebalance
+            if b.group_coordinator().group_state("prop-cg") == .Some(GroupState.CompletingRebalance) {
+                let lid: str = b.group_coordinator().group_leader("prop-cg") ?? ""
+                let sg: nomak.protocol.SyncGroupResponse = b.handle_sync_group(
+                    nomak.protocol.SyncGroupRequest {
+                        group_id: "prop-cg",
+                        generation_id: oracle_gen,
+                        member_id: lid.clone(),
+                        assignments: [nomak.protocol.SyncGroupRequestAssignment { member_id: lid, assignment: [42u8] }],
+                    },
+                    now_ms,
+                )
+                let ok: bool = sg.error_code == 0i16 && b.group_coordinator().group_state("prop-cg") == .Some(GroupState.Stable)
+                put_opt_broker(mut slot, move b)
+                if !ok { return false }
+            } else {
+                put_opt_broker(mut slot, move b)
+            }
+        } else if op == 3 || op == 4 {
+            // Monotonic offset commit when Stable
+            if b.group_coordinator().group_state("prop-cg") == .Some(GroupState.Stable) {
+                let lid: str = b.group_coordinator().group_leader("prop-cg") ?? ""
+                let next_off: i64 = oracle_off + t.uint_span(1, 5).to_i64()
+                let oc: nomak.protocol.OffsetCommitResponse = b.handle_offset_commit(
+                    nomak.protocol.OffsetCommitRequest {
+                        group_id: "prop-cg",
+                        generation_id_or_member_epoch: oracle_gen,
+                        member_id: lid,
+                        topics: [nomak.protocol.OffsetCommitRequestTopic {
+                            name: "t",
+                            partitions: [nomak.protocol.OffsetCommitRequestPartition { partition_index: 0, committed_offset: next_off }],
+                        }],
+                    },
+                    9i16,
+                )
+                let ok: bool = oc.topics[0].partitions[0].error_code == 0i16
+                if ok { oracle_off = next_off }
+                put_opt_broker(mut slot, move b)
+                if !ok { return false }
+            } else {
+                put_opt_broker(mut slot, move b)
+            }
+        } else if op == 5 {
+            // Leave m1 if present
+            if !m1_id.is_empty() {
+                let lv: nomak.protocol.LeaveGroupResponse = b.handle_leave_group(
+                    nomak.protocol.LeaveGroupRequest { group_id: "prop-cg", member_id: m1_id.clone() },
+                    2i16,
+                )
+                let ok: bool = lv.error_code == 0i16
+                if ok { m1_id = "" }
+                put_opt_broker(mut slot, move b)
+                if !ok { return false }
+            } else {
+                put_opt_broker(mut slot, move b)
+            }
+        } else if op == 6 {
+            // Advance clock and expire all timed-out members
+            now_ms += 1500
+            let _ = b.expire_group_members(now_ms)
+            let mids: Vec<str> = b.group_coordinator().group_member_ids("prop-cg")
+            if !m1_id.is_empty() && !mids.contains(m1_id) { m1_id = "" }
+            if !m2_id.is_empty() && !mids.contains(m2_id) { m2_id = "" }
+            put_opt_broker(mut slot, move b)
+        } else {
+            // Restart broker from MemFs (groups reopen Empty preserving monotonic generation & committed offsets)
+            Broker.close(move b)?
+            let reopened: Broker = Broker.open(cfg)?
+            m1_id = ""
+            m2_id = ""
+            let got_gen: i32 = reopened.group_coordinator().group_generation("prop-cg") ?? 0
+            let got_off: i64 = match reopened.group_coordinator().committed_offset("prop-cg", "t", 0) {
+                .Some(co) => co.offset
+                .None => -1
+            }
+            put_opt_broker(mut slot, move reopened)
+            if got_gen != oracle_gen || got_off != oracle_off {
+                return false
+            }
+        }
+    }
+
+    // Final check via OffsetFetch v9
+    let final_opt: Option<Broker> = std.mem.replace(mut slot, .None)
+    let .Some(b) = move final_opt else { return false }
+    defer Broker.close_quiet(move b)
+
+    let ofr: nomak.protocol.OffsetFetchResponse = b.handle_offset_fetch(
+        nomak.protocol.OffsetFetchRequest {
+            groups: [nomak.protocol.OffsetFetchRequestGroup {
+                group_id: "prop-cg",
+                topics: .Some([nomak.protocol.OffsetFetchRequestTopic { name: "t", partition_indexes: [0] }]),
+            }],
+        },
+        9i16,
+    )
+    ofr.groups[0].topics[0].partitions[0].committed_offset == oracle_off
+}
+
+test "verify.spec explore proves GroupCoordinator invariants and catches generation & offset restart mutants" {
+    let sp = verify.spec<GroupCoordinatorModel, GroupModelState, GroupAction>(
+        GroupCoordinatorModel { max_generation: 3, max_offset: 2 },
+    )
+    let explored = sp.try_explore(.{ name: "group_coordinator_model", deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() > 25
+
+    let gen_mutant = verify.spec<BrokenGenRestartModel, GroupModelState, GroupAction>(
+        BrokenGenRestartModel { max_generation: 2, max_offset: 1 },
+    ).try_explore(.{ name: "group_gen_restart_mutant", deadlock: false }).verdict
+
+    let off_mutant = verify.spec<BrokenOffsetRestartModel, GroupModelState, GroupAction>(
+        BrokenOffsetRestartModel { max_generation: 2, max_offset: 1 },
+    ).try_explore(.{ name: "group_offset_restart_mutant", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "broken_generation_restart",
+            gen_mutant,
+            op: .Some("group_coordinator"),
+            kind: .Some(.Custom("generation-regressed")),
+        ),
+        verify.breaks(
+            "broken_offset_restart",
+            off_mutant,
+            op: .Some("group_coordinator"),
+            kind: .Some(.Custom("offset-lost-on-restart")),
+        ),
+    ])
+}
+
+test "verify.spec conform proves real Broker GroupCoordinator matches model across every reachable transition" {
+    let sp = verify.spec<GroupCoordinatorModel, GroupModelState, GroupAction>(
+        GroupCoordinatorModel { max_generation: 2, max_offset: 1 },
+    )
+    let space = sp.explore(.{ name: "group_coordinator_conform", deadlock: false })
+    let sut: GroupSut = GroupSut {
+        history: [],
+        observed: initial_group_model_state(),
+    }
+    sp.conform(space, mut sut, .{ name: "group_coordinator_conform" })
+}
+
+test "verify.property randomized GroupCoordinator joins, syncs, commits, leaves, expirations, and restarts match oracle" {
+    verify.property(seed: 202605, trials: 40) { mut t =>
+        let outcome: Result<bool, Error> = provide { std.sys.MemFs } {
+            try {
+                .Ok(run_group_property_trial(mut t)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        outcome is .Ok(true)
+    }
+}

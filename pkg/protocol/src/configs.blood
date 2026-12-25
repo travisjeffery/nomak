@@ -1,0 +1,599 @@
+namespace nomak.protocol
+
+/// Supported `DescribeConfigs` (key 32) version bounds.
+pub const DESCRIBE_CONFIGS_MIN_VERSION: i16 = 0
+pub const DESCRIBE_CONFIGS_MAX_VERSION: i16 = 4
+pub const DESCRIBE_CONFIGS_FLEXIBLE_VERSION: i16 = 4
+
+/// Supported `AlterConfigs` (key 33) version bounds.
+pub const ALTER_CONFIGS_MIN_VERSION: i16 = 0
+pub const ALTER_CONFIGS_MAX_VERSION: i16 = 2
+pub const ALTER_CONFIGS_FLEXIBLE_VERSION: i16 = 2
+
+/// Supported `IncrementalAlterConfigs` (key 44) version bounds.
+pub const INCREMENTAL_ALTER_CONFIGS_MIN_VERSION: i16 = 0
+pub const INCREMENTAL_ALTER_CONFIGS_MAX_VERSION: i16 = 1
+pub const INCREMENTAL_ALTER_CONFIGS_FLEXIBLE_VERSION: i16 = 1
+
+/// Standard Kafka `ConfigResource.Type` codes.
+pub const CONFIG_RESOURCE_UNKNOWN: i8 = 0
+pub const CONFIG_RESOURCE_TOPIC: i8 = 2
+pub const CONFIG_RESOURCE_BROKER: i8 = 4
+pub const CONFIG_RESOURCE_BROKER_LOGGER: i8 = 8
+
+/// Standard Kafka `ConfigSource` codes.
+pub const CONFIG_SOURCE_UNKNOWN: i8 = 0
+pub const CONFIG_SOURCE_DYNAMIC_TOPIC: i8 = 1
+pub const CONFIG_SOURCE_DYNAMIC_BROKER: i8 = 2
+pub const CONFIG_SOURCE_DYNAMIC_DEFAULT_BROKER: i8 = 3
+pub const CONFIG_SOURCE_STATIC_BROKER: i8 = 4
+pub const CONFIG_SOURCE_DEFAULT: i8 = 5
+
+/// Standard Kafka `IncrementalAlterConfigs` operation codes.
+pub const ALTER_CONFIG_OP_SET: i8 = 0
+pub const ALTER_CONFIG_OP_DELETE: i8 = 1
+pub const ALTER_CONFIG_OP_APPEND: i8 = 2
+pub const ALTER_CONFIG_OP_SUBTRACT: i8 = 3
+
+/// One resource selector in `DescribeConfigsRequest`.
+@derive(Eq)
+pub struct DescribeConfigsResource {
+    pub resource_type: i8
+    pub resource_name: str
+    pub configuration_keys: Option<Vec<str>> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DescribeConfigsRequest` (API key 32, versions 0–4).
+@derive(Eq)
+pub struct DescribeConfigsRequest {
+    pub resources: Vec<DescribeConfigsResource> = []
+    pub include_synonyms: bool = false
+    pub include_documentation: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One config synonym entry in `DescribeConfigsResourceResult` (v1+).
+@derive(Eq)
+pub struct DescribeConfigsSynonym {
+    pub name: str
+    pub value: Option<str> = .None
+    pub source: i8 = CONFIG_SOURCE_UNKNOWN
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One configuration key/value entry in `DescribeConfigsResult`.
+@derive(Eq)
+pub struct DescribeConfigsResourceResult {
+    pub name: str
+    pub value: Option<str> = .None
+    pub read_only: bool = false
+    pub is_default: bool = false
+    pub config_source: i8 = CONFIG_SOURCE_DEFAULT
+    pub is_sensitive: bool = false
+    pub synonyms: Vec<DescribeConfigsSynonym> = []
+    pub config_type: i8 = 0
+    pub documentation: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-resource outcome in `DescribeConfigsResponse`.
+@derive(Eq)
+pub struct DescribeConfigsResult {
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub resource_type: i8 = CONFIG_RESOURCE_UNKNOWN
+    pub resource_name: str = ""
+    pub configs: Vec<DescribeConfigsResourceResult> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DescribeConfigsResponse` (API key 32, versions 0–4).
+@derive(Eq)
+pub struct DescribeConfigsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub results: Vec<DescribeConfigsResult> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One config entry in `AlterConfigsResource`.
+@derive(Eq)
+pub struct AlterableConfig {
+    pub name: str
+    pub value: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One resource update in `AlterConfigsRequest`.
+@derive(Eq)
+pub struct AlterConfigsResource {
+    pub resource_type: i8
+    pub resource_name: str
+    pub configs: Vec<AlterableConfig> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `AlterConfigsRequest` (API key 33, versions 0–2).
+@derive(Eq)
+pub struct AlterConfigsRequest {
+    pub resources: Vec<AlterConfigsResource> = []
+    pub validate_only: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-resource outcome shared by `AlterConfigsResponse` and `IncrementalAlterConfigsResponse`.
+@derive(Eq)
+pub struct AlterConfigsResourceResponse {
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub resource_type: i8 = CONFIG_RESOURCE_UNKNOWN
+    pub resource_name: str = ""
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `AlterConfigsResponse` (API key 33, versions 0–2).
+@derive(Eq)
+pub struct AlterConfigsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub responses: Vec<AlterConfigsResourceResponse> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One incremental config update entry in `IncrementalAlterConfigsResource`.
+@derive(Eq)
+pub struct IncrementalAlterableConfig {
+    pub name: str
+    pub config_operation: i8 = ALTER_CONFIG_OP_SET
+    pub value: Option<str> = .None
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One resource update in `IncrementalAlterConfigsRequest`.
+@derive(Eq)
+pub struct IncrementalAlterConfigsResource {
+    pub resource_type: i8
+    pub resource_name: str
+    pub configs: Vec<IncrementalAlterableConfig> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `IncrementalAlterConfigsRequest` (API key 44, versions 0–1).
+@derive(Eq)
+pub struct IncrementalAlterConfigsRequest {
+    pub resources: Vec<IncrementalAlterConfigsResource> = []
+    pub validate_only: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `IncrementalAlterConfigsResponse` (API key 44, versions 0–1).
+@derive(Eq)
+pub struct IncrementalAlterConfigsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub responses: Vec<AlterConfigsResourceResponse> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_describe_configs_version(version: i16) fails { Error } {
+    if version < DESCRIBE_CONFIGS_MIN_VERSION || version > DESCRIBE_CONFIGS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.DescribeConfigs.code(),
+            version,
+            min: DESCRIBE_CONFIGS_MIN_VERSION,
+            max: DESCRIBE_CONFIGS_MAX_VERSION,
+        }
+    }
+}
+
+priv fn check_alter_configs_version(version: i16) fails { Error } {
+    if version < ALTER_CONFIGS_MIN_VERSION || version > ALTER_CONFIGS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.AlterConfigs.code(),
+            version,
+            min: ALTER_CONFIGS_MIN_VERSION,
+            max: ALTER_CONFIGS_MAX_VERSION,
+        }
+    }
+}
+
+priv fn check_incremental_alter_configs_version(version: i16) fails { Error } {
+    if version < INCREMENTAL_ALTER_CONFIGS_MIN_VERSION || version > INCREMENTAL_ALTER_CONFIGS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.IncrementalAlterConfigs.code(),
+            version,
+            min: INCREMENTAL_ALTER_CONFIGS_MIN_VERSION,
+            max: INCREMENTAL_ALTER_CONFIGS_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `DescribeConfigsRequest` for `version` (0–4).
+pub fn DescribeConfigsRequest.encode(req: DescribeConfigsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_describe_configs_version(version)?
+    let flex: bool = version >= DESCRIBE_CONFIGS_FLEXIBLE_VERSION
+    w.write_flex_array_len(req.resources.len(), flex)?
+    for i in 0..req.resources.len() {
+        let r: DescribeConfigsResource = req.resources[i]
+        w.write_i8(r.resource_type)
+        w.write_flex_string(r.resource_name, flex)?
+        match r.configuration_keys {
+            .None => w.write_flex_nullable_array_len(.None, flex)?
+            .Some(keys) => {
+                w.write_flex_nullable_array_len(.Some(keys.len()), flex)?
+                for j in 0..keys.len() {
+                    w.write_flex_string(keys[j], flex)?
+                }
+            }
+        }
+        if flex {
+            w.write_tagged_fields(r.tagged_fields)?
+        }
+    }
+    if version >= 1 {
+        w.write_bool(req.include_synonyms)
+    }
+    if version >= 3 {
+        w.write_bool(req.include_documentation)
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `DescribeConfigsRequest` for `version` (0–4).
+pub fn DescribeConfigsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> DescribeConfigsRequest fails { Error } {
+    check_describe_configs_version(version)?
+    let flex: bool = version >= DESCRIBE_CONFIGS_FLEXIBLE_VERSION
+    let rcount: u64 = cur.read_flex_array_len(src, flex)?
+    let resources: Vec<DescribeConfigsResource> = Vec.with_capacity<DescribeConfigsResource>(safe_array_cap(rcount, 4, cur.remaining(src)))
+    for _ in 0..rcount {
+        let resource_type: i8 = cur.read_i8(src)?
+        let resource_name: str = cur.read_flex_string(src, flex)?
+        let configuration_keys: Option<Vec<str>> = match cur.read_flex_nullable_array_len(src, flex)? {
+            .None => .None
+            .Some(kcount) => {
+                let keys: Vec<str> = Vec.with_capacity<str>(safe_array_cap(kcount, 1, cur.remaining(src)))
+                for _ in 0..kcount {
+                    keys.push(cur.read_flex_string(src, flex)?)
+                }
+                .Some(keys)
+            }
+        }
+        let rtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        resources.push(DescribeConfigsResource {
+            resource_type,
+            resource_name,
+            configuration_keys,
+            tagged_fields: rtags,
+        })
+    }
+    let include_synonyms: bool = if version >= 1 { cur.read_bool(src)? } else { false }
+    let include_documentation: bool = if version >= 3 { cur.read_bool(src)? } else { false }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DescribeConfigsRequest { resources, include_synonyms, include_documentation, tagged_fields }
+}
+
+/// Encodes `DescribeConfigsResponse` for `version` (0–4).
+pub fn DescribeConfigsResponse.encode(resp: DescribeConfigsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_describe_configs_version(version)?
+    let flex: bool = version >= DESCRIBE_CONFIGS_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    w.write_flex_array_len(resp.results.len(), flex)?
+    for i in 0..resp.results.len() {
+        let r: DescribeConfigsResult = resp.results[i]
+        w.write_i16(r.error_code)
+        w.write_flex_nullable_string(r.error_message, flex)?
+        w.write_i8(r.resource_type)
+        w.write_flex_string(r.resource_name, flex)?
+        w.write_flex_array_len(r.configs.len(), flex)?
+        for j in 0..r.configs.len() {
+            let c: DescribeConfigsResourceResult = r.configs[j]
+            w.write_flex_string(c.name, flex)?
+            w.write_flex_nullable_string(c.value, flex)?
+            w.write_bool(c.read_only)
+            if version == 0 {
+                w.write_bool(c.is_default || c.config_source == CONFIG_SOURCE_DEFAULT)
+            } else {
+                w.write_i8(c.config_source)
+            }
+            w.write_bool(c.is_sensitive)
+            if version >= 1 {
+                w.write_flex_array_len(c.synonyms.len(), flex)?
+                for k in 0..c.synonyms.len() {
+                    w.write_flex_string(c.synonyms[k].name, flex)?
+                    w.write_flex_nullable_string(c.synonyms[k].value, flex)?
+                    w.write_i8(c.synonyms[k].source)
+                    if flex {
+                        w.write_tagged_fields(c.synonyms[k].tagged_fields)?
+                    }
+                }
+            }
+            if version >= 3 {
+                w.write_i8(c.config_type)
+                w.write_flex_nullable_string(c.documentation, flex)?
+            }
+            if flex {
+                w.write_tagged_fields(c.tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(r.tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `DescribeConfigsResponse` for `version` (0–4).
+pub fn DescribeConfigsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> DescribeConfigsResponse fails { Error } {
+    check_describe_configs_version(version)?
+    let flex: bool = version >= DESCRIBE_CONFIGS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let rcount: u64 = cur.read_flex_array_len(src, flex)?
+    let results: Vec<DescribeConfigsResult> = Vec.with_capacity<DescribeConfigsResult>(safe_array_cap(rcount, 6, cur.remaining(src)))
+    for _ in 0..rcount {
+        let error_code: i16 = cur.read_i16(src)?
+        let error_message: Option<str> = cur.read_flex_nullable_string(src, flex)?
+        let resource_type: i8 = cur.read_i8(src)?
+        let resource_name: str = cur.read_flex_string(src, flex)?
+        let ccount: u64 = cur.read_flex_array_len(src, flex)?
+        let configs: Vec<DescribeConfigsResourceResult> = Vec.with_capacity<DescribeConfigsResourceResult>(safe_array_cap(ccount, 5, cur.remaining(src)))
+        for _ in 0..ccount {
+            let name: str = cur.read_flex_string(src, flex)?
+            let value: Option<str> = cur.read_flex_nullable_string(src, flex)?
+            let read_only: bool = cur.read_bool(src)?
+            let is_default: bool = if version == 0 { cur.read_bool(src)? } else { false }
+            let config_source: i8 = if version == 0 {
+                if is_default { CONFIG_SOURCE_DEFAULT } else { CONFIG_SOURCE_UNKNOWN }
+            } else {
+                cur.read_i8(src)?
+            }
+            let is_sensitive: bool = cur.read_bool(src)?
+            let synonyms: Vec<DescribeConfigsSynonym> = if version >= 1 {
+                let scount: u64 = cur.read_flex_array_len(src, flex)?
+                let out: Vec<DescribeConfigsSynonym> = Vec.with_capacity<DescribeConfigsSynonym>(safe_array_cap(scount, 3, cur.remaining(src)))
+                for _ in 0..scount {
+                    let sname: str = cur.read_flex_string(src, flex)?
+                    let sval: Option<str> = cur.read_flex_nullable_string(src, flex)?
+                    let ssrc: i8 = cur.read_i8(src)?
+                    let stags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+                    out.push(DescribeConfigsSynonym { name: sname, value: sval, source: ssrc, tagged_fields: stags })
+                }
+                out
+            } else {
+                []
+            }
+            let config_type: i8 = if version >= 3 { cur.read_i8(src)? } else { 0 }
+            let documentation: Option<str> = if version >= 3 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+            let ctags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            configs.push(DescribeConfigsResourceResult {
+                name,
+                value,
+                read_only,
+                is_default,
+                config_source,
+                is_sensitive,
+                synonyms,
+                config_type,
+                documentation,
+                tagged_fields: ctags,
+            })
+        }
+        let rtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        results.push(DescribeConfigsResult {
+            error_code,
+            error_message,
+            resource_type,
+            resource_name,
+            configs,
+            tagged_fields: rtags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DescribeConfigsResponse { throttle_time_ms, results, tagged_fields }
+}
+
+/// Encodes `AlterConfigsRequest` for `version` (0–2).
+pub fn AlterConfigsRequest.encode(req: AlterConfigsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_alter_configs_version(version)?
+    let flex: bool = version >= ALTER_CONFIGS_FLEXIBLE_VERSION
+    w.write_flex_array_len(req.resources.len(), flex)?
+    for i in 0..req.resources.len() {
+        let r: AlterConfigsResource = req.resources[i]
+        w.write_i8(r.resource_type)
+        w.write_flex_string(r.resource_name, flex)?
+        w.write_flex_array_len(r.configs.len(), flex)?
+        for j in 0..r.configs.len() {
+            w.write_flex_string(r.configs[j].name, flex)?
+            w.write_flex_nullable_string(r.configs[j].value, flex)?
+            if flex {
+                w.write_tagged_fields(r.configs[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(r.tagged_fields)?
+        }
+    }
+    w.write_bool(req.validate_only)
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `AlterConfigsRequest` for `version` (0–2).
+pub fn AlterConfigsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> AlterConfigsRequest fails { Error } {
+    check_alter_configs_version(version)?
+    let flex: bool = version >= ALTER_CONFIGS_FLEXIBLE_VERSION
+    let rcount: u64 = cur.read_flex_array_len(src, flex)?
+    let resources: Vec<AlterConfigsResource> = Vec.with_capacity<AlterConfigsResource>(safe_array_cap(rcount, 4, cur.remaining(src)))
+    for _ in 0..rcount {
+        let resource_type: i8 = cur.read_i8(src)?
+        let resource_name: str = cur.read_flex_string(src, flex)?
+        let ccount: u64 = cur.read_flex_array_len(src, flex)?
+        let configs: Vec<AlterableConfig> = Vec.with_capacity<AlterableConfig>(safe_array_cap(ccount, 2, cur.remaining(src)))
+        for _ in 0..ccount {
+            let name: str = cur.read_flex_string(src, flex)?
+            let value: Option<str> = cur.read_flex_nullable_string(src, flex)?
+            let ctags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            configs.push(AlterableConfig { name, value, tagged_fields: ctags })
+        }
+        let rtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        resources.push(AlterConfigsResource { resource_type, resource_name, configs, tagged_fields: rtags })
+    }
+    let validate_only: bool = cur.read_bool(src)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    AlterConfigsRequest { resources, validate_only, tagged_fields }
+}
+
+priv fn encode_alter_resource_responses(
+    responses: Vec<AlterConfigsResourceResponse>,
+    flex: bool,
+    mut w: Writer,
+) fails { Error } {
+    w.write_flex_array_len(responses.len(), flex)?
+    for i in 0..responses.len() {
+        w.write_i16(responses[i].error_code)
+        w.write_flex_nullable_string(responses[i].error_message, flex)?
+        w.write_i8(responses[i].resource_type)
+        w.write_flex_string(responses[i].resource_name, flex)?
+        if flex {
+            w.write_tagged_fields(responses[i].tagged_fields)?
+        }
+    }
+}
+
+priv fn decode_alter_resource_responses(
+    src: [u8],
+    mut cur: Cursor,
+    flex: bool,
+) -> Vec<AlterConfigsResourceResponse> fails { Error } {
+    let count: u64 = cur.read_flex_array_len(src, flex)?
+    let out: Vec<AlterConfigsResourceResponse> = Vec.with_capacity<AlterConfigsResourceResponse>(safe_array_cap(count, 5, cur.remaining(src)))
+    for _ in 0..count {
+        let error_code: i16 = cur.read_i16(src)?
+        let error_message: Option<str> = cur.read_flex_nullable_string(src, flex)?
+        let resource_type: i8 = cur.read_i8(src)?
+        let resource_name: str = cur.read_flex_string(src, flex)?
+        let rtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        out.push(AlterConfigsResourceResponse {
+            error_code,
+            error_message,
+            resource_type,
+            resource_name,
+            tagged_fields: rtags,
+        })
+    }
+    out
+}
+
+/// Encodes `AlterConfigsResponse` for `version` (0–2).
+pub fn AlterConfigsResponse.encode(resp: AlterConfigsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_alter_configs_version(version)?
+    let flex: bool = version >= ALTER_CONFIGS_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    encode_alter_resource_responses(resp.responses, flex, mut w)?
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `AlterConfigsResponse` for `version` (0–2).
+pub fn AlterConfigsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> AlterConfigsResponse fails { Error } {
+    check_alter_configs_version(version)?
+    let flex: bool = version >= ALTER_CONFIGS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let responses: Vec<AlterConfigsResourceResponse> = decode_alter_resource_responses(src, mut cur, flex)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    AlterConfigsResponse { throttle_time_ms, responses, tagged_fields }
+}
+
+/// Encodes `IncrementalAlterConfigsRequest` for `version` (0–1).
+pub fn IncrementalAlterConfigsRequest.encode(
+    req: IncrementalAlterConfigsRequest,
+    version: i16,
+    mut w: Writer,
+) fails { Error } {
+    check_incremental_alter_configs_version(version)?
+    let flex: bool = version >= INCREMENTAL_ALTER_CONFIGS_FLEXIBLE_VERSION
+    w.write_flex_array_len(req.resources.len(), flex)?
+    for i in 0..req.resources.len() {
+        let r: IncrementalAlterConfigsResource = req.resources[i]
+        w.write_i8(r.resource_type)
+        w.write_flex_string(r.resource_name, flex)?
+        w.write_flex_array_len(r.configs.len(), flex)?
+        for j in 0..r.configs.len() {
+            w.write_flex_string(r.configs[j].name, flex)?
+            w.write_i8(r.configs[j].config_operation)
+            w.write_flex_nullable_string(r.configs[j].value, flex)?
+            if flex {
+                w.write_tagged_fields(r.configs[j].tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(r.tagged_fields)?
+        }
+    }
+    w.write_bool(req.validate_only)
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `IncrementalAlterConfigsRequest` for `version` (0–1).
+pub fn IncrementalAlterConfigsRequest.decode(
+    src: [u8],
+    mut cur: Cursor,
+    version: i16,
+) -> IncrementalAlterConfigsRequest fails { Error } {
+    check_incremental_alter_configs_version(version)?
+    let flex: bool = version >= INCREMENTAL_ALTER_CONFIGS_FLEXIBLE_VERSION
+    let rcount: u64 = cur.read_flex_array_len(src, flex)?
+    let resources: Vec<IncrementalAlterConfigsResource> = Vec.with_capacity<IncrementalAlterConfigsResource>(safe_array_cap(rcount, 4, cur.remaining(src)))
+    for _ in 0..rcount {
+        let resource_type: i8 = cur.read_i8(src)?
+        let resource_name: str = cur.read_flex_string(src, flex)?
+        let ccount: u64 = cur.read_flex_array_len(src, flex)?
+        let configs: Vec<IncrementalAlterableConfig> = Vec.with_capacity<IncrementalAlterableConfig>(safe_array_cap(ccount, 3, cur.remaining(src)))
+        for _ in 0..ccount {
+            let name: str = cur.read_flex_string(src, flex)?
+            let config_operation: i8 = cur.read_i8(src)?
+            let value: Option<str> = cur.read_flex_nullable_string(src, flex)?
+            let ctags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            configs.push(IncrementalAlterableConfig { name, config_operation, value, tagged_fields: ctags })
+        }
+        let rtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        resources.push(IncrementalAlterConfigsResource { resource_type, resource_name, configs, tagged_fields: rtags })
+    }
+    let validate_only: bool = cur.read_bool(src)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    IncrementalAlterConfigsRequest { resources, validate_only, tagged_fields }
+}
+
+/// Encodes `IncrementalAlterConfigsResponse` for `version` (0–1).
+pub fn IncrementalAlterConfigsResponse.encode(
+    resp: IncrementalAlterConfigsResponse,
+    version: i16,
+    mut w: Writer,
+) fails { Error } {
+    check_incremental_alter_configs_version(version)?
+    let flex: bool = version >= INCREMENTAL_ALTER_CONFIGS_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    encode_alter_resource_responses(resp.responses, flex, mut w)?
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `IncrementalAlterConfigsResponse` for `version` (0–1).
+pub fn IncrementalAlterConfigsResponse.decode(
+    src: [u8],
+    mut cur: Cursor,
+    version: i16,
+) -> IncrementalAlterConfigsResponse fails { Error } {
+    check_incremental_alter_configs_version(version)?
+    let flex: bool = version >= INCREMENTAL_ALTER_CONFIGS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let responses: Vec<AlterConfigsResourceResponse> = decode_alter_resource_responses(src, mut cur, flex)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    IncrementalAlterConfigsResponse { throttle_time_ms, responses, tagged_fields }
+}

@@ -130,7 +130,12 @@ pub fn RecordBatchHeader.is_control_batch(h: RecordBatchHeader) -> bool {
     (h.attributes & 0x20) != 0
 }
 
-/// A decoded Kafka RecordBatch v2 with its uncompressed records.
+/// A decoded Kafka RecordBatch v2.
+///
+/// For uncompressed batches (`Compression.None`), individual entries live in `records` and
+/// `compressed_records` is `.None`. For compressed batches (`Gzip`, `Snappy`, `Lz4`, `Zstd`),
+/// the broker performs zero-decompression passthrough: `records` is empty, `records_count` holds
+/// the header's record count, and `compressed_records` preserves the exact CRC-validated wire bytes.
 @derive(Eq)
 pub struct RecordBatch {
     pub base_offset: i64 = 0
@@ -143,6 +148,15 @@ pub struct RecordBatch {
     pub producer_epoch: i16 = NO_PRODUCER_EPOCH
     pub base_sequence: i32 = NO_SEQUENCE
     pub records: Vec<Record> = []
+    /// Logical record count for compressed passthrough batches (`-1` uses `records.len()`).
+    pub records_count: i32 = -1
+    /// Raw compressed records payload for compressed RecordBatch v2 passthrough (`Gzip`/`Snappy`/`Lz4`/`Zstd`).
+    pub compressed_records: Option<Vec<u8>> = .None
+}
+
+/// Returns the effective logical record count for this batch (`records_count` when set, else `records.len()`).
+pub fn RecordBatch.effective_records_count(b: RecordBatch) -> i32 {
+    if b.records_count >= 0 { b.records_count } else { b.records.len().to_i32() }
 }
 
 /// Encodes one Kafka Record v2 entry (`[length: varint][body]`) into `w`.
@@ -271,15 +285,45 @@ pub fn Record.decode(src: [u8], mut cur: Cursor) -> Record fails { Error } {
     Record { attributes, timestamp_delta, offset_delta, key, value, headers }
 }
 
-/// Encodes an uncompressed Kafka RecordBatch v2 into `w` with computed `batchLength` and CRC-32C.
+/// Encodes a Kafka RecordBatch v2 into `w` with computed `batchLength` and CRC-32C.
+///
+/// Supports both uncompressed `Record` encoding (`Compression.None`) and zero-decompression
+/// passthrough encoding of compressed payloads (`Gzip`, `Snappy`, `Lz4`, `Zstd`) supplied in
+/// `compressed_records`.
 pub fn RecordBatch.encode_into(b: RecordBatch, mut w: Writer) fails { Error } {
     let comp: Compression = Compression.from_attributes(b.attributes)?
-    if !(comp is .None) {
-        fail Error.InvalidRecordBatch { reason: "compressed record batch encoding is not supported" }
-    }
     if b.last_offset_delta < 0 {
         fail Error.InvalidRecordBatch { reason: "negative last_offset_delta" }
     }
+
+    if !(comp is .None) {
+        let .Some(raw_payload) = b.compressed_records else {
+            fail Error.InvalidRecordBatch { reason: "compressed record batch requires compressed_records payload" }
+        }
+        let rc: i32 = b.effective_records_count()
+        if rc < 0 {
+            fail Error.InvalidRecordBatch { reason: "negative records_count" }
+        }
+        if rc > 0 && raw_payload.is_empty() {
+            fail Error.InvalidRecordBatch { reason: "compressed record batch with records_count > 0 has empty payload" }
+        }
+        encode_passthrough_record_batch_into(
+            b.base_offset,
+            b.partition_leader_epoch,
+            b.attributes,
+            b.last_offset_delta,
+            b.base_timestamp,
+            b.max_timestamp,
+            b.producer_id,
+            b.producer_epoch,
+            b.base_sequence,
+            rc,
+            raw_payload.view_of(),
+            mut w,
+        )?
+        return
+    }
+
     if b.records.len() > 2_147_483_647 {
         fail Error.EncodeOverflow { value: b.records.len(), max: 2_147_483_647, context: "record batch records" }
     }
@@ -311,6 +355,89 @@ pub fn RecordBatch.encode_into(b: RecordBatch, mut w: Writer) fails { Error } {
     w.write_i8(RECORD_BATCH_MAGIC)
     w.write_u32_be(crc)
     w.write_raw_bytes(tail.view_of())
+}
+
+/// Encodes a raw (uncompressed or compressed) Kafka RecordBatch v2 frame directly into `w`,
+/// computing `batchLength` and Castagnoli CRC-32C without decompressing `raw_payload`.
+pub fn encode_passthrough_record_batch_into(
+    base_offset: i64,
+    partition_leader_epoch: i32,
+    attributes: i16,
+    last_offset_delta: i32,
+    base_timestamp: i64,
+    max_timestamp: i64,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    records_count: i32,
+    raw_payload: [u8],
+    mut w: Writer,
+) fails { Error } {
+    let _ = Compression.from_attributes(attributes)?
+    if last_offset_delta < 0 {
+        fail Error.InvalidRecordBatch { reason: "negative last_offset_delta" }
+    }
+    if records_count < 0 {
+        fail Error.InvalidRecordBatch { reason: "negative records_count" }
+    }
+    if records_count > 0 && raw_payload.is_empty() {
+        fail Error.InvalidRecordBatch { reason: "non-empty records_count with empty records payload" }
+    }
+    let tail: Writer = Writer.with_capacity(40 + raw_payload.len())
+    tail.write_i16(attributes)
+    tail.write_i32(last_offset_delta)
+    tail.write_i64(base_timestamp)
+    tail.write_i64(max_timestamp)
+    tail.write_i64(producer_id)
+    tail.write_i16(producer_epoch)
+    tail.write_i32(base_sequence)
+    tail.write_i32(records_count)
+    tail.write_raw_bytes(raw_payload)
+
+    let batch_len_u64: u64 = 9 + tail.len()
+    if batch_len_u64 > 2_147_483_647 {
+        fail Error.EncodeOverflow { value: batch_len_u64, max: 2_147_483_647, context: "record batch" }
+    }
+    let crc: u32 = std.hash.crc32c(tail.view_of())
+
+    w.write_i64(base_offset)
+    w.write_i32(batch_len_u64.to_i32())
+    w.write_i32(partition_leader_epoch)
+    w.write_i8(RECORD_BATCH_MAGIC)
+    w.write_u32_be(crc)
+    w.write_raw_bytes(tail.view_of())
+}
+
+/// Encodes a raw (uncompressed or compressed) Kafka RecordBatch v2 frame into a `Vec<u8>`.
+pub fn encode_passthrough_record_batch(
+    base_offset: i64,
+    partition_leader_epoch: i32,
+    attributes: i16,
+    last_offset_delta: i32,
+    base_timestamp: i64,
+    max_timestamp: i64,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    records_count: i32,
+    raw_payload: [u8],
+) -> Vec<u8> fails { Error } {
+    let w: Writer = Writer.with_capacity(RECORD_BATCH_HEADER_LEN + raw_payload.len())
+    encode_passthrough_record_batch_into(
+        base_offset,
+        partition_leader_epoch,
+        attributes,
+        last_offset_delta,
+        base_timestamp,
+        max_timestamp,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        records_count,
+        raw_payload,
+        mut w,
+    )?
+    Writer.into_vec(move w)
 }
 
 /// Encodes a Kafka RecordBatch v2 into a newly allocated `Vec<u8>`.
@@ -357,6 +484,9 @@ pub fn decode_record_batch_header(src: [u8], at: u64, verify_crc: bool) -> Recor
     if records_count < 0 {
         fail Error.InvalidRecordBatch { reason: "negative records_count" }
     }
+    if records_count > 0 && batch_length == RECORD_BATCH_MIN_LENGTH {
+        fail Error.InvalidRecordBatch { reason: "non-empty records_count with empty records payload" }
+    }
 
     let total_len: u64 = RECORD_BATCH_PREFIX_LEN + batch_length.to_u64()
     if src.len() - at < total_len {
@@ -402,16 +532,38 @@ pub fn validate_record_batches(src: [u8]) -> Vec<RecordBatchHeader> fails { Erro
     out
 }
 
-/// Decodes one uncompressed Kafka RecordBatch v2 from `src` at `cur`, verifying CRC-32C.
+/// Decodes one Kafka RecordBatch v2 from `src` at `cur`, verifying framing and CRC-32C.
+///
+/// Uncompressed batches decode individual `Record` entries into `records`. Compressed batches
+/// (`Gzip`, `Snappy`, `Lz4`, `Zstd`) preserve the validated raw payload in `compressed_records`
+/// and the header record count in `records_count` without decompressing.
 pub fn RecordBatch.decode(src: [u8], mut cur: Cursor) -> RecordBatch fails { Error } {
     let start: u64 = cur.pos
     let hdr: RecordBatchHeader = decode_record_batch_header(src, start, true)?
     let comp: Compression = hdr.compression()?
-    if !(comp is .None) {
-        fail Error.InvalidRecordBatch { reason: "compressed record batch decoding is not supported" }
-    }
     let batch_end: u64 = start + hdr.total_len()
     let records_slice: [u8] = src[(start + RECORD_BATCH_HEADER_LEN)..batch_end]
+    if !(comp is .None) {
+        let raw_payload: Vec<u8> = Vec.with_capacity<u8>(records_slice.len())
+        if !records_slice.is_empty() {
+            raw_payload.push_bytes(records_slice)
+        }
+        cur.pos = batch_end
+        return RecordBatch {
+            base_offset: hdr.base_offset,
+            partition_leader_epoch: hdr.partition_leader_epoch,
+            attributes: hdr.attributes,
+            last_offset_delta: hdr.last_offset_delta,
+            base_timestamp: hdr.base_timestamp,
+            max_timestamp: hdr.max_timestamp,
+            producer_id: hdr.producer_id,
+            producer_epoch: hdr.producer_epoch,
+            base_sequence: hdr.base_sequence,
+            records: [],
+            records_count: hdr.records_count,
+            compressed_records: .Some(raw_payload),
+        }
+    }
     let rcur: Cursor = Cursor.new()
     let rc: u64 = hdr.records_count.to_u64()
     let records: Vec<Record> = Vec.with_capacity<Record>(safe_array_cap(rc, 6, records_slice.len()))
@@ -435,7 +587,8 @@ pub fn RecordBatch.decode(src: [u8], mut cur: Cursor) -> RecordBatch fails { Err
     }
 }
 
-/// Decodes all contiguous uncompressed Kafka RecordBatch v2 frames from `src`, verifying CRC-32C.
+/// Decodes all contiguous Kafka RecordBatch v2 frames (uncompressed or compressed passthrough)
+/// from `src`, verifying framing and CRC-32C.
 pub fn decode_record_batches(src: [u8]) -> Vec<RecordBatch> fails { Error } {
     let cur: Cursor = Cursor.new()
     let out: Vec<RecordBatch> = []

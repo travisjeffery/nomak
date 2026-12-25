@@ -88,7 +88,7 @@ test "ApiVersions v0-v3 and KIP-511 v0 fallback on unsupported version" {
             assert hdr.correlation_id == 100 + v.to_i32()
             let nomak.protocol.ResponseBody.ApiVersions(resp) = body else { assert false; return }
             assert resp.error_code == nomak.protocol.ErrorCode.None.code()
-            assert resp.api_keys.len() == 6
+            assert resp.api_keys == nomak.protocol.default_supported_apis()
         }
 
         // KIP-511: ApiVersions v4 (unsupported) must return a v0 UNSUPPORTED_VERSION (35) response.

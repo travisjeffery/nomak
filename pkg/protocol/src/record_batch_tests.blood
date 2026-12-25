@@ -204,8 +204,93 @@ test "RecordBatch v2 rejects invalid batch_length, negative counts, and unsuppor
     } catch { e => .Err(e) }
     assert r2 is .Err(.InvalidRecordBatch { .. })
 
-    // Compressed batch encoding fails cleanly
+    // Compressed batch encoding without compressed_records payload still fails cleanly
     let gzip_batch: RecordBatch = RecordBatch { attributes: 1 }
     let r3: Result<Vec<u8>, Error> = try { .Ok(gzip_batch.encode()?) } catch { e => .Err(e) }
     assert r3 is .Err(.InvalidRecordBatch { .. })
+}
+
+test "RecordBatch v2 zero-decompression passthrough supports gzip, snappy, lz4, and zstd with strict CRC-32C" {
+    let codecs: Vec<(i16, Compression, Vec<u8>)> = [
+        (1i16, Compression.Gzip, [0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]),
+        (2i16, Compression.Snappy, [0x82u8, 0x53u8, 0x4eu8, 0x41u8, 0x50u8, 0x50u8, 0x59u8, 0x00u8]),
+        (3i16, Compression.Lz4, [0x04u8, 0x22u8, 0x4du8, 0x18u8, 0x64u8, 0x40u8, 0xa7u8, 0x00u8]),
+        (4i16, Compression.Zstd, [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0x58u8, 0x01u8, 0x00u8]),
+    ]
+
+    for i in 0..codecs.len() {
+        let (attr, expected_comp, payload) = codecs[i]
+        let batch: RecordBatch = RecordBatch {
+            base_offset: 100 + i.to_i64() * 10,
+            partition_leader_epoch: 2,
+            attributes: attr,
+            last_offset_delta: 2,
+            base_timestamp: 1_700_000_000_000,
+            max_timestamp: 1_700_000_000_500,
+            producer_id: 7,
+            producer_epoch: 0i16,
+            base_sequence: i.to_i32() * 3,
+            records: [],
+            records_count: 3,
+            compressed_records: .Some(payload.clone()),
+        }
+
+        let raw: Vec<u8> = batch.encode()?
+        // Also matches encode_passthrough_record_batch byte-for-byte
+        let raw2: Vec<u8> = encode_passthrough_record_batch(
+            batch.base_offset,
+            batch.partition_leader_epoch,
+            batch.attributes,
+            batch.last_offset_delta,
+            batch.base_timestamp,
+            batch.max_timestamp,
+            batch.producer_id,
+            batch.producer_epoch,
+            batch.base_sequence,
+            3,
+            payload.view_of(),
+        )?
+        assert raw == raw2
+
+        // Validate header + CRC-32C without decompression
+        let hdrs: Vec<RecordBatchHeader> = validate_record_batches(raw.view_of())?
+        assert hdrs.len() == 1
+        assert hdrs[0].compression()? == expected_comp
+        assert hdrs[0].records_count == 3
+        assert hdrs[0].last_offset_delta == 2
+        assert hdrs[0].next_offset() == batch.base_offset + 3
+
+        // RecordBatch.decode preserves raw compressed bytes without rejecting
+        let decoded: Vec<RecordBatch> = decode_record_batches(raw.view_of())?
+        assert decoded.len() == 1
+        assert decoded[0] == batch
+        assert decoded[0].effective_records_count() == 3
+        assert decoded[0].compressed_records == .Some(payload.clone())
+
+        // Patching base_offset + leader_epoch preserves valid CRC-32C without decompression
+        let patched: std.bytes.Bytes = std.bytes.Bytes.from_vec(raw.clone())
+        patch_record_batch_base_offset(mut patched, 0, 5000 + i.to_i64(), 11)?
+        let phdr: RecordBatchHeader = decode_record_batch_header(patched.view_of(), 0, true)?
+        assert phdr.base_offset == 5000 + i.to_i64()
+        assert phdr.partition_leader_epoch == 11
+        assert phdr.compression()? == expected_comp
+
+        // Flipping any bit in compressed payload MUST still fail CRC-32C
+        let tampered: Vec<u8> = raw.clone()
+        let last: u64 = tampered.len() - 1
+        tampered[last] = tampered[last] ^ 0x80u8
+        let bad: Result<Vec<RecordBatchHeader>, Error> = try {
+            .Ok(validate_record_batches(tampered.view_of())?)
+        } catch { e => .Err(e) }
+        assert bad is .Err(.CrcMismatch { .. })
+    }
+
+    // Reject records_count > 0 with empty compressed payload
+    let empty_comp: RecordBatch = RecordBatch {
+        attributes: 1i16,
+        records_count: 1,
+        compressed_records: .Some([]),
+    }
+    let bad_empty: Result<Vec<u8>, Error> = try { .Ok(empty_comp.encode()?) } catch { e => .Err(e) }
+    assert bad_empty is .Err(.InvalidRecordBatch { .. })
 }

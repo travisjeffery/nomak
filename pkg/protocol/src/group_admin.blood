@@ -1,0 +1,425 @@
+namespace nomak.protocol
+
+/// Supported `DescribeGroups` (key 15) version bounds.
+pub const DESCRIBE_GROUPS_MIN_VERSION: i16 = 0
+pub const DESCRIBE_GROUPS_MAX_VERSION: i16 = 5
+pub const DESCRIBE_GROUPS_FLEXIBLE_VERSION: i16 = 5
+
+/// Supported `ListGroups` (key 16) version bounds.
+pub const LIST_GROUPS_MIN_VERSION: i16 = 0
+pub const LIST_GROUPS_MAX_VERSION: i16 = 5
+pub const LIST_GROUPS_FLEXIBLE_VERSION: i16 = 3
+
+/// Supported `DeleteGroups` (key 42) version bounds.
+pub const DELETE_GROUPS_MIN_VERSION: i16 = 0
+pub const DELETE_GROUPS_MAX_VERSION: i16 = 2
+pub const DELETE_GROUPS_FLEXIBLE_VERSION: i16 = 2
+
+/// Kafka `DescribeGroupsRequest` (API key 15, versions 0–5).
+@derive(Eq)
+pub struct DescribeGroupsRequest {
+    pub groups: Vec<str> = []
+    pub include_authorized_operations: bool = false
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One member in a described consumer group.
+@derive(Eq)
+pub struct DescribedGroupMember {
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub client_id: str = ""
+    pub client_host: str = ""
+    pub member_metadata: Vec<u8> = []
+    pub member_assignment: Vec<u8> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One described consumer group in `DescribeGroupsResponse`.
+@derive(Eq)
+pub struct DescribedGroup {
+    pub error_code: i16 = 0
+    pub group_id: str = ""
+    pub group_state: str = ""
+    pub protocol_type: str = ""
+    pub protocol_data: str = ""
+    pub members: Vec<DescribedGroupMember> = []
+    pub authorized_operations: i32 = -2147483648
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DescribeGroupsResponse` (API key 15, versions 0–5).
+@derive(Eq)
+pub struct DescribeGroupsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub groups: Vec<DescribedGroup> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `ListGroupsRequest` (API key 16, versions 0–5).
+@derive(Eq)
+pub struct ListGroupsRequest {
+    pub states_filter: Vec<str> = []
+    pub types_filter: Vec<str> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One listed consumer group in `ListGroupsResponse`.
+@derive(Eq)
+pub struct ListedGroup {
+    pub group_id: str = ""
+    pub protocol_type: str = ""
+    pub group_state: str = ""
+    pub group_type: str = ""
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `ListGroupsResponse` (API key 16, versions 0–5).
+@derive(Eq)
+pub struct ListGroupsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub groups: Vec<ListedGroup> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DeleteGroupsRequest` (API key 42, versions 0–2).
+@derive(Eq)
+pub struct DeleteGroupsRequest {
+    pub groups_names: Vec<str> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-group deletion outcome in `DeleteGroupsResponse`.
+@derive(Eq)
+pub struct DeletableGroupResult {
+    pub group_id: str = ""
+    pub error_code: i16 = 0
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DeleteGroupsResponse` (API key 42, versions 0–2).
+@derive(Eq)
+pub struct DeleteGroupsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub results: Vec<DeletableGroupResult> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_describe_groups_version(version: i16) fails { Error } {
+    if version < DESCRIBE_GROUPS_MIN_VERSION || version > DESCRIBE_GROUPS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.DescribeGroups.code(),
+            version,
+            min: DESCRIBE_GROUPS_MIN_VERSION,
+            max: DESCRIBE_GROUPS_MAX_VERSION,
+        }
+    }
+}
+
+priv fn check_list_groups_version(version: i16) fails { Error } {
+    if version < LIST_GROUPS_MIN_VERSION || version > LIST_GROUPS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.ListGroups.code(),
+            version,
+            min: LIST_GROUPS_MIN_VERSION,
+            max: LIST_GROUPS_MAX_VERSION,
+        }
+    }
+}
+
+priv fn check_delete_groups_version(version: i16) fails { Error } {
+    if version < DELETE_GROUPS_MIN_VERSION || version > DELETE_GROUPS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.DeleteGroups.code(),
+            version,
+            min: DELETE_GROUPS_MIN_VERSION,
+            max: DELETE_GROUPS_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `DescribeGroupsRequest` for `version` (0–5).
+pub fn DescribeGroupsRequest.encode(req: DescribeGroupsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_describe_groups_version(version)?
+    let flex: bool = version >= DESCRIBE_GROUPS_FLEXIBLE_VERSION
+    w.write_flex_array_len(req.groups.len(), flex)?
+    for i in 0..req.groups.len() {
+        w.write_flex_string(req.groups[i], flex)?
+    }
+    if version >= 3 {
+        w.write_bool(req.include_authorized_operations)
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `DescribeGroupsRequest` for `version` (0–5).
+pub fn DescribeGroupsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> DescribeGroupsRequest fails { Error } {
+    check_describe_groups_version(version)?
+    let flex: bool = version >= DESCRIBE_GROUPS_FLEXIBLE_VERSION
+    let count: u64 = cur.read_flex_array_len(src, flex)?
+    let groups: Vec<str> = Vec.with_capacity<str>(safe_array_cap(count, 1, cur.remaining(src)))
+    for _ in 0..count {
+        groups.push(cur.read_flex_string(src, flex)?)
+    }
+    let include_authorized_operations: bool = if version >= 3 { cur.read_bool(src)? } else { false }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DescribeGroupsRequest { groups, include_authorized_operations, tagged_fields }
+}
+
+/// Encodes `DescribeGroupsResponse` for `version` (0–5).
+pub fn DescribeGroupsResponse.encode(resp: DescribeGroupsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_describe_groups_version(version)?
+    let flex: bool = version >= DESCRIBE_GROUPS_FLEXIBLE_VERSION
+    if version >= 1 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_flex_array_len(resp.groups.len(), flex)?
+    for i in 0..resp.groups.len() {
+        let g: DescribedGroup = resp.groups[i]
+        w.write_i16(g.error_code)
+        w.write_flex_string(g.group_id, flex)?
+        w.write_flex_string(g.group_state, flex)?
+        w.write_flex_string(g.protocol_type, flex)?
+        w.write_flex_string(g.protocol_data, flex)?
+        w.write_flex_array_len(g.members.len(), flex)?
+        for j in 0..g.members.len() {
+            let m: DescribedGroupMember = g.members[j]
+            w.write_flex_string(m.member_id, flex)?
+            if version >= 4 {
+                w.write_flex_nullable_string(m.group_instance_id, flex)?
+            }
+            w.write_flex_string(m.client_id, flex)?
+            w.write_flex_string(m.client_host, flex)?
+            w.write_flex_bytes(m.member_metadata.view_of(), flex)?
+            w.write_flex_bytes(m.member_assignment.view_of(), flex)?
+            if flex {
+                w.write_tagged_fields(m.tagged_fields)?
+            }
+        }
+        if version >= 3 {
+            w.write_i32(g.authorized_operations)
+        }
+        if flex {
+            w.write_tagged_fields(g.tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `DescribeGroupsResponse` for `version` (0–5).
+pub fn DescribeGroupsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> DescribeGroupsResponse fails { Error } {
+    check_describe_groups_version(version)?
+    let flex: bool = version >= DESCRIBE_GROUPS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { 0 }
+    let gcount: u64 = cur.read_flex_array_len(src, flex)?
+    let groups: Vec<DescribedGroup> = Vec.with_capacity<DescribedGroup>(safe_array_cap(gcount, 7, cur.remaining(src)))
+    for _ in 0..gcount {
+        let error_code: i16 = cur.read_i16(src)?
+        let group_id: str = cur.read_flex_string(src, flex)?
+        let group_state: str = cur.read_flex_string(src, flex)?
+        let protocol_type: str = cur.read_flex_string(src, flex)?
+        let protocol_data: str = cur.read_flex_string(src, flex)?
+        let mcount: u64 = cur.read_flex_array_len(src, flex)?
+        let members: Vec<DescribedGroupMember> = Vec.with_capacity<DescribedGroupMember>(safe_array_cap(mcount, 5, cur.remaining(src)))
+        for _ in 0..mcount {
+            let member_id: str = cur.read_flex_string(src, flex)?
+            let group_instance_id: Option<str> = if version >= 4 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+            let client_id: str = cur.read_flex_string(src, flex)?
+            let client_host: str = cur.read_flex_string(src, flex)?
+            let member_metadata: Vec<u8> = cur.read_flex_bytes(src, flex)?
+            let member_assignment: Vec<u8> = cur.read_flex_bytes(src, flex)?
+            let mtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            members.push(DescribedGroupMember {
+                member_id,
+                group_instance_id,
+                client_id,
+                client_host,
+                member_metadata,
+                member_assignment,
+                tagged_fields: mtags,
+            })
+        }
+        let authorized_operations: i32 = if version >= 3 { cur.read_i32(src)? } else { -2147483648 }
+        let gtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        groups.push(DescribedGroup {
+            error_code,
+            group_id,
+            group_state,
+            protocol_type,
+            protocol_data,
+            members,
+            authorized_operations,
+            tagged_fields: gtags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DescribeGroupsResponse { throttle_time_ms, groups, tagged_fields }
+}
+
+/// Encodes `ListGroupsRequest` for `version` (0–5).
+pub fn ListGroupsRequest.encode(req: ListGroupsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_list_groups_version(version)?
+    let flex: bool = version >= LIST_GROUPS_FLEXIBLE_VERSION
+    if version >= 4 {
+        w.write_compact_array_len(req.states_filter.len())?
+        for i in 0..req.states_filter.len() {
+            w.write_compact_string(req.states_filter[i])?
+        }
+    }
+    if version >= 5 {
+        w.write_compact_array_len(req.types_filter.len())?
+        for i in 0..req.types_filter.len() {
+            w.write_compact_string(req.types_filter[i])?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `ListGroupsRequest` for `version` (0–5).
+pub fn ListGroupsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> ListGroupsRequest fails { Error } {
+    check_list_groups_version(version)?
+    let flex: bool = version >= LIST_GROUPS_FLEXIBLE_VERSION
+    let states_filter: Vec<str> = if version >= 4 {
+        let count: u64 = cur.read_compact_array_len(src)?
+        let out: Vec<str> = Vec.with_capacity<str>(safe_array_cap(count, 1, cur.remaining(src)))
+        for _ in 0..count {
+            out.push(cur.read_compact_string(src)?)
+        }
+        out
+    } else {
+        []
+    }
+    let types_filter: Vec<str> = if version >= 5 {
+        let count: u64 = cur.read_compact_array_len(src)?
+        let out: Vec<str> = Vec.with_capacity<str>(safe_array_cap(count, 1, cur.remaining(src)))
+        for _ in 0..count {
+            out.push(cur.read_compact_string(src)?)
+        }
+        out
+    } else {
+        []
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    ListGroupsRequest { states_filter, types_filter, tagged_fields }
+}
+
+/// Encodes `ListGroupsResponse` for `version` (0–5).
+pub fn ListGroupsResponse.encode(resp: ListGroupsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_list_groups_version(version)?
+    let flex: bool = version >= LIST_GROUPS_FLEXIBLE_VERSION
+    if version >= 1 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_i16(resp.error_code)
+    w.write_flex_array_len(resp.groups.len(), flex)?
+    for i in 0..resp.groups.len() {
+        w.write_flex_string(resp.groups[i].group_id, flex)?
+        w.write_flex_string(resp.groups[i].protocol_type, flex)?
+        if version >= 4 {
+            w.write_compact_string(resp.groups[i].group_state)?
+        }
+        if version >= 5 {
+            w.write_compact_string(resp.groups[i].group_type)?
+        }
+        if flex {
+            w.write_tagged_fields(resp.groups[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `ListGroupsResponse` for `version` (0–5).
+pub fn ListGroupsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> ListGroupsResponse fails { Error } {
+    check_list_groups_version(version)?
+    let flex: bool = version >= LIST_GROUPS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { 0 }
+    let error_code: i16 = cur.read_i16(src)?
+    let gcount: u64 = cur.read_flex_array_len(src, flex)?
+    let groups: Vec<ListedGroup> = Vec.with_capacity<ListedGroup>(safe_array_cap(gcount, 2, cur.remaining(src)))
+    for _ in 0..gcount {
+        let group_id: str = cur.read_flex_string(src, flex)?
+        let protocol_type: str = cur.read_flex_string(src, flex)?
+        let group_state: str = if version >= 4 { cur.read_compact_string(src)? } else { "" }
+        let group_type: str = if version >= 5 { cur.read_compact_string(src)? } else { "" }
+        let gtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        groups.push(ListedGroup {
+            group_id,
+            protocol_type,
+            group_state,
+            group_type,
+            tagged_fields: gtags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    ListGroupsResponse { throttle_time_ms, error_code, groups, tagged_fields }
+}
+
+/// Encodes `DeleteGroupsRequest` for `version` (0–2).
+pub fn DeleteGroupsRequest.encode(req: DeleteGroupsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_delete_groups_version(version)?
+    let flex: bool = version >= DELETE_GROUPS_FLEXIBLE_VERSION
+    w.write_flex_array_len(req.groups_names.len(), flex)?
+    for i in 0..req.groups_names.len() {
+        w.write_flex_string(req.groups_names[i], flex)?
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `DeleteGroupsRequest` for `version` (0–2).
+pub fn DeleteGroupsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> DeleteGroupsRequest fails { Error } {
+    check_delete_groups_version(version)?
+    let flex: bool = version >= DELETE_GROUPS_FLEXIBLE_VERSION
+    let count: u64 = cur.read_flex_array_len(src, flex)?
+    let groups_names: Vec<str> = Vec.with_capacity<str>(safe_array_cap(count, 1, cur.remaining(src)))
+    for _ in 0..count {
+        groups_names.push(cur.read_flex_string(src, flex)?)
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DeleteGroupsRequest { groups_names, tagged_fields }
+}
+
+/// Encodes `DeleteGroupsResponse` for `version` (0–2).
+pub fn DeleteGroupsResponse.encode(resp: DeleteGroupsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_delete_groups_version(version)?
+    let flex: bool = version >= DELETE_GROUPS_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    w.write_flex_array_len(resp.results.len(), flex)?
+    for i in 0..resp.results.len() {
+        w.write_flex_string(resp.results[i].group_id, flex)?
+        w.write_i16(resp.results[i].error_code)
+        if flex {
+            w.write_tagged_fields(resp.results[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `DeleteGroupsResponse` for `version` (0–2).
+pub fn DeleteGroupsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> DeleteGroupsResponse fails { Error } {
+    check_delete_groups_version(version)?
+    let flex: bool = version >= DELETE_GROUPS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let count: u64 = cur.read_flex_array_len(src, flex)?
+    let results: Vec<DeletableGroupResult> = Vec.with_capacity<DeletableGroupResult>(safe_array_cap(count, 3, cur.remaining(src)))
+    for _ in 0..count {
+        let group_id: str = cur.read_flex_string(src, flex)?
+        let error_code: i16 = cur.read_i16(src)?
+        let rtags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        results.push(DeletableGroupResult { group_id, error_code, tagged_fields: rtags })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DeleteGroupsResponse { throttle_time_ms, results, tagged_fields }
+}

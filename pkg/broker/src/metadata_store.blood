@@ -9,12 +9,28 @@ pub const METADATA_FORMAT_VERSION: u32 = 1u32
 /// Maximum length of a valid Kafka topic name.
 pub const MAX_TOPIC_NAME_LEN: u64 = 249
 
+/// One persisted dynamic configuration key/value entry.
+@derive(Eq, std.Json)
+pub struct PersistedConfigEntry {
+    pub name: str
+    pub value: str
+}
+
+/// One persisted transactional producer ID/epoch allocation.
+@derive(Eq, std.Json)
+pub struct PersistedProducerEntry {
+    pub transactional_id: str
+    pub producer_id: i64
+    pub producer_epoch: i16
+}
+
 /// Persisted topic record written to `<data_dir>/metadata.json`.
 @derive(Eq, std.Json)
 pub struct PersistedTopic {
     pub name: str
     pub topic_id_hex: str
     pub num_partitions: i32
+    pub configs: Vec<PersistedConfigEntry> = []
 }
 
 /// Durable broker metadata persisted across restarts in `<data_dir>/metadata.json`.
@@ -24,6 +40,11 @@ pub struct PersistedMetadata {
     pub broker_id: i32 = DEFAULT_BROKER_ID
     pub cluster_id: str = DEFAULT_CLUSTER_ID
     pub last_applied_raft_index: u64 = 0
+    pub next_producer_id: i64 = 1
+    pub transactional_producers: Vec<PersistedProducerEntry> = []
+    pub broker_configs: Vec<PersistedConfigEntry> = []
+    pub groups: Vec<PersistedGroupMeta> = []
+    pub committed_offsets: Vec<PersistedCommittedOffset> = []
     pub topics: Vec<PersistedTopic> = []
 }
 
@@ -112,11 +133,15 @@ pub fn metadata_path(data_dir: str) -> str {
     std.path.join(data_dir, METADATA_FILE_NAME)
 }
 
+/// Path to a topic's directory: `<data_dir>/topics/<topic>`.
+pub fn topic_dir(data_dir: str, topic: str) -> str {
+    let topics_dir: str = std.path.join(data_dir, "topics")
+    std.path.join(topics_dir, topic)
+}
+
 /// Path to a partition's `CommitLog` directory: `<data_dir>/topics/<topic>/<partition>`.
 pub fn partition_dir(data_dir: str, topic: str, partition: i32) -> str {
-    let topics_dir: str = std.path.join(data_dir, "topics")
-    let topic_dir: str = std.path.join(topics_dir, topic)
-    std.path.join(topic_dir, "$partition")
+    std.path.join(topic_dir(data_dir, topic), "$partition")
 }
 
 /// Loads `<data_dir>/metadata.json` if it exists, or returns `.None` on a fresh data directory.

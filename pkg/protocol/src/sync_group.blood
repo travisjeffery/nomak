@@ -1,0 +1,149 @@
+namespace nomak.protocol
+
+/// Supported `SyncGroup` (key 14) version bounds.
+pub const SYNC_GROUP_MIN_VERSION: i16 = 0
+pub const SYNC_GROUP_MAX_VERSION: i16 = 5
+pub const SYNC_GROUP_FLEXIBLE_VERSION: i16 = 4
+
+/// One member partition assignment sent by the group leader in `SyncGroupRequest`.
+@derive(Eq)
+pub struct SyncGroupRequestAssignment {
+    pub member_id: str
+    pub assignment: Vec<u8> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `SyncGroupRequest` (API key 14, versions 0–5).
+@derive(Eq)
+pub struct SyncGroupRequest {
+    pub group_id: str
+    pub generation_id: i32 = -1
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub protocol_type: Option<str> = .None
+    pub protocol_name: Option<str> = .None
+    pub assignments: Vec<SyncGroupRequestAssignment> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `SyncGroupResponse` (API key 14, versions 0–5).
+@derive(Eq)
+pub struct SyncGroupResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub protocol_type: Option<str> = .None
+    pub protocol_name: Option<str> = .None
+    pub assignment: Vec<u8> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_sync_group_version(version: i16) fails { Error } {
+    if version < SYNC_GROUP_MIN_VERSION || version > SYNC_GROUP_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.SyncGroup.code(),
+            version,
+            min: SYNC_GROUP_MIN_VERSION,
+            max: SYNC_GROUP_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `SyncGroupRequest` for `version` (0–5).
+pub fn SyncGroupRequest.encode(req: SyncGroupRequest, version: i16, mut w: Writer) fails { Error } {
+    check_sync_group_version(version)?
+    let flex: bool = version >= SYNC_GROUP_FLEXIBLE_VERSION
+    w.write_flex_string(req.group_id, flex)?
+    w.write_i32(req.generation_id)
+    w.write_flex_string(req.member_id, flex)?
+    if version >= 3 {
+        w.write_flex_nullable_string(req.group_instance_id, flex)?
+    }
+    if version >= 5 {
+        w.write_compact_nullable_string(req.protocol_type)?
+        w.write_compact_nullable_string(req.protocol_name)?
+    }
+    w.write_flex_array_len(req.assignments.len(), flex)?
+    for i in 0..req.assignments.len() {
+        w.write_flex_string(req.assignments[i].member_id, flex)?
+        w.write_flex_bytes(req.assignments[i].assignment.view_of(), flex)?
+        if flex {
+            w.write_tagged_fields(req.assignments[i].tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `SyncGroupRequest` for `version` (0–5).
+pub fn SyncGroupRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> SyncGroupRequest fails { Error } {
+    check_sync_group_version(version)?
+    let flex: bool = version >= SYNC_GROUP_FLEXIBLE_VERSION
+    let group_id: str = cur.read_flex_string(src, flex)?
+    let generation_id: i32 = cur.read_i32(src)?
+    let member_id: str = cur.read_flex_string(src, flex)?
+    let group_instance_id: Option<str> = if version >= 3 { cur.read_flex_nullable_string(src, flex)? } else { .None }
+    let protocol_type: Option<str> = if version >= 5 { cur.read_compact_nullable_string(src)? } else { .None }
+    let protocol_name: Option<str> = if version >= 5 { cur.read_compact_nullable_string(src)? } else { .None }
+    let acount: u64 = cur.read_flex_array_len(src, flex)?
+    let assignments: Vec<SyncGroupRequestAssignment> = Vec.with_capacity<SyncGroupRequestAssignment>(safe_array_cap(acount, 2, cur.remaining(src)))
+    for _ in 0..acount {
+        let mid: str = cur.read_flex_string(src, flex)?
+        let assignment: Vec<u8> = cur.read_flex_bytes(src, flex)?
+        let atags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        assignments.push(SyncGroupRequestAssignment {
+            member_id: mid,
+            assignment,
+            tagged_fields: atags,
+        })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    SyncGroupRequest {
+        group_id,
+        generation_id,
+        member_id,
+        group_instance_id,
+        protocol_type,
+        protocol_name,
+        assignments,
+        tagged_fields,
+    }
+}
+
+/// Encodes `SyncGroupResponse` for `version` (0–5).
+pub fn SyncGroupResponse.encode(resp: SyncGroupResponse, version: i16, mut w: Writer) fails { Error } {
+    check_sync_group_version(version)?
+    let flex: bool = version >= SYNC_GROUP_FLEXIBLE_VERSION
+    if version >= 1 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_i16(resp.error_code)
+    if version >= 5 {
+        w.write_compact_nullable_string(resp.protocol_type)?
+        w.write_compact_nullable_string(resp.protocol_name)?
+    }
+    w.write_flex_bytes(resp.assignment.view_of(), flex)?
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `SyncGroupResponse` for `version` (0–5).
+pub fn SyncGroupResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> SyncGroupResponse fails { Error } {
+    check_sync_group_version(version)?
+    let flex: bool = version >= SYNC_GROUP_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = if version >= 1 { cur.read_i32(src)? } else { 0 }
+    let error_code: i16 = cur.read_i16(src)?
+    let protocol_type: Option<str> = if version >= 5 { cur.read_compact_nullable_string(src)? } else { .None }
+    let protocol_name: Option<str> = if version >= 5 { cur.read_compact_nullable_string(src)? } else { .None }
+    let assignment: Vec<u8> = cur.read_flex_bytes(src, flex)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    SyncGroupResponse {
+        throttle_time_ms,
+        error_code,
+        protocol_type,
+        protocol_name,
+        assignment,
+        tagged_fields,
+    }
+}

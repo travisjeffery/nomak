@@ -1,0 +1,1221 @@
+namespace nomak.broker
+
+/// Default minimum allowed consumer group session timeout in milliseconds.
+pub const DEFAULT_MIN_SESSION_TIMEOUT_MS: i32 = 100
+
+/// Default maximum allowed consumer group session timeout in milliseconds.
+pub const DEFAULT_MAX_SESSION_TIMEOUT_MS: i32 = 300_000
+
+/// Classic Kafka consumer group lifecycle state machine.
+@derive(Copy, Eq, Hash)
+pub enum GroupState {
+    Empty
+    PreparingRebalance
+    CompletingRebalance
+    Stable
+    Dead
+}
+
+/// Returns the canonical Apache Kafka group state string.
+pub fn GroupState.as_str(s: GroupState) -> str {
+    match s {
+        .Empty => "Empty"
+        .PreparingRebalance => "PreparingRebalance"
+        .CompletingRebalance => "CompletingRebalance"
+        .Stable => "Stable"
+        .Dead => "Dead"
+    }
+}
+
+/// One protocol option offered by a consumer group member during `JoinGroup`.
+@derive(Eq)
+pub struct GroupProtocolEntry {
+    pub name: str
+    pub metadata: Vec<u8> = []
+}
+
+/// One active member in a classic consumer group.
+@derive(Eq)
+pub struct GroupMember {
+    pub member_id: str
+    pub group_instance_id: Option<str> = .None
+    pub client_id: str = ""
+    pub client_host: str = ""
+    pub session_timeout_ms: i32 = 30000
+    pub rebalance_timeout_ms: i32 = 60000
+    pub protocols: Vec<GroupProtocolEntry> = []
+    pub assignment: Vec<u8> = []
+    pub last_heartbeat_ms: i64 = 0
+}
+
+/// Returns this member's metadata bytes for `protocol_name` (falling back to first protocol or empty).
+pub fn GroupMember.protocol_metadata(m: GroupMember, protocol_name: str) -> Vec<u8> {
+    for i in 0..m.protocols.len() {
+        if m.protocols[i].name == protocol_name {
+            return m.protocols[i].metadata.clone()
+        }
+    }
+    if !m.protocols.is_empty() {
+        return m.protocols[0].metadata.clone()
+    }
+    []
+}
+
+/// Returns true if this member advertises support for `protocol_name`.
+pub fn GroupMember.supports_protocol(m: GroupMember, protocol_name: str) -> bool {
+    for i in 0..m.protocols.len() {
+        if m.protocols[i].name == protocol_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Classic consumer group runtime state managed by [[GroupCoordinator]].
+@derive(Eq)
+pub struct ConsumerGroup {
+    pub group_id: str
+    pub state: GroupState = GroupState.Empty
+    pub protocol_type: str = ""
+    pub protocol_name: str = ""
+    pub generation_id: i32 = 0
+    pub leader_id: Option<str> = .None
+    pub members: Vec<GroupMember> = []
+    pub static_members: Map<str, str> = Map.new()
+    pub pending_member_ids: Set<str> = Set.new()
+}
+
+/// Composite lookup key for a committed consumer group offset `(group_id, topic, partition)`.
+@derive(Eq, Hash)
+pub struct OffsetKey {
+    pub group_id: str
+    pub topic: str
+    pub partition: i32
+}
+
+/// Committed offset value stored per `(group_id, topic, partition)`.
+@derive(Eq)
+pub struct CommittedOffset {
+    pub offset: i64
+    pub leader_epoch: i32 = -1
+    pub metadata: Option<str> = .None
+}
+
+/// Persisted consumer group metadata written to `<data_dir>/metadata.json`.
+@derive(Eq, std.Json)
+pub struct PersistedGroupMeta {
+    pub group_id: str
+    pub protocol_type: str = ""
+    pub generation_id: i32 = 0
+}
+
+/// Persisted committed consumer offset entry written to `<data_dir>/metadata.json`.
+@derive(Eq, std.Json)
+pub struct PersistedCommittedOffset {
+    pub group_id: str
+    pub topic: str
+    pub partition: i32
+    pub offset: i64
+    pub leader_epoch: i32 = -1
+    pub metadata: Option<str> = .None
+}
+
+/// Pure, deterministic classic Kafka consumer group coordinator managing group membership,
+/// leader election, protocol selection, generation monotonicity, session timeout eviction,
+/// and durable offset commits/fetches.
+pub struct GroupCoordinator {
+    priv groups: Map<str, ConsumerGroup>
+    priv offsets: Map<OffsetKey, CommittedOffset>
+    priv next_member_seq: u64
+    priv min_session_timeout_ms: i32
+    priv max_session_timeout_ms: i32
+}
+
+/// Creates an empty [[GroupCoordinator]] with default session timeout bounds.
+pub fn GroupCoordinator.new() -> GroupCoordinator {
+    GroupCoordinator {
+        groups: Map.new(),
+        offsets: Map.new(),
+        next_member_seq: 1u64,
+        min_session_timeout_ms: DEFAULT_MIN_SESSION_TIMEOUT_MS,
+        max_session_timeout_ms: DEFAULT_MAX_SESSION_TIMEOUT_MS,
+    }
+}
+
+/// Restores a [[GroupCoordinator]] from persisted group metadata and committed offsets.
+/// Restored groups start in `Empty` state while preserving their monotonic `generation_id`
+/// and all committed offsets.
+pub fn GroupCoordinator.restore(
+    persisted_groups: Vec<PersistedGroupMeta>,
+    persisted_offsets: Vec<PersistedCommittedOffset>,
+) -> GroupCoordinator {
+    let gc: GroupCoordinator = GroupCoordinator.new()
+    for i in 0..persisted_groups.len() {
+        let pg: PersistedGroupMeta = persisted_groups[i]
+        if pg.group_id.is_empty() {
+            continue
+        }
+        let gen_id: i32 = if pg.generation_id < 0 { 0 } else { pg.generation_id }
+        gc.groups.insert(
+            pg.group_id.clone(),
+            ConsumerGroup {
+                group_id: pg.group_id.clone(),
+                state: GroupState.Empty,
+                protocol_type: pg.protocol_type.clone(),
+                protocol_name: "",
+                generation_id: gen_id,
+                leader_id: .None,
+                members: [],
+                static_members: Map.new(),
+                pending_member_ids: Set.new(),
+            },
+        )
+    }
+    for i in 0..persisted_offsets.len() {
+        let po: PersistedCommittedOffset = persisted_offsets[i]
+        if po.group_id.is_empty() || po.topic.is_empty() || po.partition < 0 || po.offset < 0 {
+            continue
+        }
+        if !gc.groups.contains(po.group_id) {
+            gc.groups.insert(
+                po.group_id.clone(),
+                ConsumerGroup {
+                    group_id: po.group_id.clone(),
+                    state: GroupState.Empty,
+                },
+            )
+        }
+        gc.offsets.insert(
+            OffsetKey { group_id: po.group_id.clone(), topic: po.topic.clone(), partition: po.partition },
+            CommittedOffset {
+                offset: po.offset,
+                leader_epoch: po.leader_epoch,
+                metadata: po.metadata.clone(),
+            },
+        )
+    }
+    gc
+}
+
+/// Exports durable group metadata snapshots (sorted by `group_id`) for persistence.
+pub fn GroupCoordinator.snapshot_groups(gc: GroupCoordinator) -> Vec<PersistedGroupMeta> {
+    let keys: Vec<str> = []
+    let kv: [str] = gc.groups.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort()
+    let out: Vec<PersistedGroupMeta> = Vec.with_capacity<PersistedGroupMeta>(keys.len())
+    for i in 0..keys.len() {
+        if gc.groups.lookup(keys[i]) is .Some(g) {
+            if !(g.state is .Dead) {
+                out.push(PersistedGroupMeta {
+                    group_id: g.group_id.clone(),
+                    protocol_type: g.protocol_type.clone(),
+                    generation_id: g.generation_id,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Exports all committed offsets for durable persistence in `metadata.json`.
+pub fn GroupCoordinator.snapshot_offsets(gc: GroupCoordinator) -> Vec<PersistedCommittedOffset> {
+    let out: Vec<PersistedCommittedOffset> = Vec.with_capacity<PersistedCommittedOffset>(gc.offsets.len())
+    let kv: [OffsetKey] = gc.offsets.keys_view()
+    for i in 0..kv.len() {
+        let k: OffsetKey = kv[i]
+        if gc.offsets.lookup(k) is .Some(v) {
+            out.push(PersistedCommittedOffset {
+                group_id: k.group_id.clone(),
+                topic: k.topic.clone(),
+                partition: k.partition,
+                offset: v.offset,
+                leader_epoch: v.leader_epoch,
+                metadata: v.metadata.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Returns the current lifecycle state of `group_id`, if known.
+pub fn GroupCoordinator.group_state(gc: GroupCoordinator, group_id: str) -> Option<GroupState> {
+    match gc.groups.lookup(group_id) {
+        .Some(g) => .Some(g.state)
+        .None => .None
+    }
+}
+
+/// Returns the current generation ID of `group_id`, if known.
+pub fn GroupCoordinator.group_generation(gc: GroupCoordinator, group_id: str) -> Option<i32> {
+    match gc.groups.lookup(group_id) {
+        .Some(g) => .Some(g.generation_id)
+        .None => .None
+    }
+}
+
+/// Returns the current elected leader member ID of `group_id`, if any.
+pub fn GroupCoordinator.group_leader(gc: GroupCoordinator, group_id: str) -> Option<str> {
+    match gc.groups.lookup(group_id) {
+        .Some(g) => g.leader_id.clone()
+        .None => .None
+    }
+}
+
+/// Returns the active member count of `group_id`.
+pub fn GroupCoordinator.group_member_count(gc: GroupCoordinator, group_id: str) -> u64 {
+    match gc.groups.lookup(group_id) {
+        .Some(g) => g.members.len()
+        .None => 0
+    }
+}
+
+/// Returns active member IDs of `group_id` in deterministic order.
+pub fn GroupCoordinator.group_member_ids(gc: GroupCoordinator, group_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if gc.groups.lookup(group_id) is .Some(g) {
+        for i in 0..g.members.len() {
+            out.push(g.members[i].member_id.clone())
+        }
+    }
+    out
+}
+
+/// Looks up one committed offset for `(group_id, topic, partition)`.
+pub fn GroupCoordinator.committed_offset(
+    gc: GroupCoordinator,
+    group_id: str,
+    topic: str,
+    partition: i32,
+) -> Option<CommittedOffset> {
+    gc.offsets.lookup(OffsetKey { group_id: group_id.clone(), topic: topic.clone(), partition })
+}
+
+priv fn find_member_idx(members: Vec<GroupMember>, member_id: str) -> Option<u64> {
+    for i in 0..members.len() {
+        if members[i].member_id == member_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn select_common_protocol(members: Vec<GroupMember>, leader_id: str) -> Option<str> {
+    if members.is_empty() {
+        return .None
+    }
+    // Prefer the leader's protocol ordering, picking the first protocol supported by all members.
+    let leader_idx: u64 = find_member_idx(members, leader_id) ?? 0
+    let cand_protocols: Vec<GroupProtocolEntry> = members[leader_idx].protocols
+    for i in 0..cand_protocols.len() {
+        let pname: str = cand_protocols[i].name
+        let supported_by_all: bool = for j in 0..members.len() {
+            if !members[j].supports_protocol(pname) {
+                break false
+            }
+        } else {
+            true
+        }
+        if supported_by_all {
+            return .Some(pname.clone())
+        }
+    }
+    .None
+}
+
+priv fn alloc_member_id(mut gc: GroupCoordinator, client_id: str) -> str {
+    let prefix: str = if client_id.is_empty() { "consumer" } else { client_id }
+    let seq: u64 = gc.next_member_seq
+    gc.next_member_seq += 1
+    "${prefix}-${seq}"
+}
+
+priv fn convert_join_protocols(raw: Vec<nomak.protocol.JoinGroupRequestProtocol>) -> Vec<GroupProtocolEntry> {
+    let out: Vec<GroupProtocolEntry> = Vec.with_capacity<GroupProtocolEntry>(raw.len())
+    for i in 0..raw.len() {
+        out.push(GroupProtocolEntry {
+            name: raw[i].name.clone(),
+            metadata: raw[i].metadata.clone(),
+        })
+    }
+    out
+}
+
+priv fn join_error_response(error_code: nomak.protocol.ErrorCode, member_id: str) -> nomak.protocol.JoinGroupResponse {
+    nomak.protocol.JoinGroupResponse {
+        throttle_time_ms: 0,
+        error_code: error_code.code(),
+        generation_id: -1,
+        protocol_type: .None,
+        protocol_name: .None,
+        leader: "",
+        skip_assignment: false,
+        member_id: member_id.clone(),
+        members: [],
+    }
+}
+
+/// Handles Kafka `JoinGroupRequest` (v0–v9) according to classic consumer group semantics,
+/// including KIP-394 `MEMBER_ID_REQUIRED` (v4+) and KIP-345 static membership fencing.
+///
+/// Returns `(JoinGroupResponse, persisted_changed)` where `persisted_changed` is true whenever
+/// a group's persisted metadata or monotonic generation changed.
+pub fn GroupCoordinator.handle_join_group(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.JoinGroupRequest,
+    client_id: str,
+    client_host: str,
+    version: i16,
+    now_ms: i64,
+) -> (nomak.protocol.JoinGroupResponse, bool) {
+    if req.group_id.is_empty() {
+        return (join_error_response(nomak.protocol.ErrorCode.InvalidGroupId, ""), false)
+    }
+    if req.session_timeout_ms < gc.min_session_timeout_ms || req.session_timeout_ms > gc.max_session_timeout_ms {
+        return (join_error_response(nomak.protocol.ErrorCode.InvalidSessionTimeout, req.member_id), false)
+    }
+    if req.protocols.is_empty() {
+        return (join_error_response(nomak.protocol.ErrorCode.InconsistentGroupProtocol, req.member_id), false)
+    }
+
+    let group: ConsumerGroup = match gc.groups.lookup(req.group_id) {
+        .Some(existing) => existing
+        .None => ConsumerGroup {
+            group_id: req.group_id.clone(),
+            state: GroupState.Empty,
+        }
+    }
+    if group.state is .Dead {
+        group.state = GroupState.Empty
+        group.members.clear()
+        group.leader_id = .None
+        group.static_members = Map.new()
+        group.pending_member_ids = Set.new()
+        group.protocol_type = ""
+        group.protocol_name = ""
+    }
+
+    if !group.members.is_empty() && !group.protocol_type.is_empty() && req.protocol_type != group.protocol_type {
+        return (join_error_response(nomak.protocol.ErrorCode.InconsistentGroupProtocol, req.member_id), false)
+    }
+
+    let eff_client_id: str = if client_id.is_empty() { "consumer" } else { client_id }
+    let eff_client_host: str = if client_host.is_empty() { "127.0.0.1" } else { client_host }
+
+    // KIP-394 (JoinGroup v4+): dynamic members joining with empty member_id first receive
+    // MEMBER_ID_REQUIRED (79) with a broker-generated member_id and retry.
+    if version >= 4 && req.member_id.is_empty() && req.group_instance_id is .None {
+        let assigned_id: str = alloc_member_id(mut gc, eff_client_id)
+        let _ = group.pending_member_ids.insert(assigned_id.clone())
+        gc.groups.insert(req.group_id.clone(), group)
+        return (join_error_response(nomak.protocol.ErrorCode.MemberIdRequired, assigned_id), false)
+    }
+
+    // Resolve effective member_id and handle KIP-345 static membership replacement/fencing.
+    let eff_member_id: str = req.member_id.clone()
+    if req.group_instance_id is .Some(inst_id) {
+        if eff_member_id.is_empty() {
+            eff_member_id = "${inst_id}-${gc.next_member_seq}"
+            gc.next_member_seq += 1
+        }
+        if group.static_members.lookup(inst_id) is .Some(old_mid) && old_mid != eff_member_id {
+            // Fence the prior member sharing the same static group_instance_id.
+            let kept: Vec<GroupMember> = []
+            for i in 0..group.members.len() {
+                if group.members[i].member_id != old_mid {
+                    kept.push(group.members[i].clone())
+                }
+            }
+            group.members = kept
+            if group.leader_id is .Some(lid) && lid == old_mid {
+                group.leader_id = .None
+            }
+        }
+        group.static_members.insert(inst_id.clone(), eff_member_id.clone())
+    } else if eff_member_id.is_empty() {
+        eff_member_id = alloc_member_id(mut gc, eff_client_id)
+    } else {
+        let known_member: bool = find_member_idx(group.members, eff_member_id) is .Some(_)
+        let was_pending: bool = group.pending_member_ids.remove(eff_member_id)
+        if !known_member && !was_pending {
+            return (join_error_response(nomak.protocol.ErrorCode.UnknownMemberId, ""), false)
+        }
+    }
+
+    // Stage transition through PreparingRebalance on a working copy so protocol mismatch fails atomically.
+    let next_members: Vec<GroupMember> = group.members.clone()
+    let member_entry: GroupMember = GroupMember {
+        member_id: eff_member_id.clone(),
+        group_instance_id: req.group_instance_id.clone(),
+        client_id: eff_client_id.clone(),
+        client_host: eff_client_host.clone(),
+        session_timeout_ms: req.session_timeout_ms,
+        rebalance_timeout_ms: if req.rebalance_timeout_ms > 0 { req.rebalance_timeout_ms } else { req.session_timeout_ms },
+        protocols: convert_join_protocols(req.protocols),
+        assignment: [],
+        last_heartbeat_ms: now_ms,
+    }
+    match find_member_idx(next_members, eff_member_id) {
+        .Some(idx) => {
+            next_members[idx] = member_entry
+        }
+        .None => {
+            next_members.push(member_entry)
+        }
+    }
+
+    // Elect deterministic single leader: preserve existing leader if still present, else pick first member.
+    let next_leader: str = match group.leader_id {
+        .Some(lid) if find_member_idx(next_members, lid) is .Some(_) => lid.clone()
+        _ => next_members[0].member_id.clone()
+    }
+
+    let .Some(selected_protocol) = select_common_protocol(next_members, next_leader) else {
+        return (join_error_response(nomak.protocol.ErrorCode.InconsistentGroupProtocol, eff_member_id), false)
+    }
+
+    // Commit transition: PreparingRebalance -> CompletingRebalance with strictly monotonic generation_id.
+    group.state = GroupState.PreparingRebalance
+    group.members = next_members
+    group.leader_id = .Some(next_leader.clone())
+    group.protocol_type = req.protocol_type.clone()
+    group.protocol_name = selected_protocol.clone()
+    group.generation_id += 1
+    group.state = GroupState.CompletingRebalance
+
+    let is_leader: bool = eff_member_id == next_leader
+    let resp_members: Vec<nomak.protocol.JoinGroupResponseMember> = if is_leader {
+        let ms: Vec<nomak.protocol.JoinGroupResponseMember> = Vec.with_capacity<nomak.protocol.JoinGroupResponseMember>(group.members.len())
+        for i in 0..group.members.len() {
+            ms.push(nomak.protocol.JoinGroupResponseMember {
+                member_id: group.members[i].member_id.clone(),
+                group_instance_id: group.members[i].group_instance_id.clone(),
+                metadata: group.members[i].protocol_metadata(selected_protocol),
+            })
+        }
+        ms
+    } else {
+        []
+    }
+
+    let resp: nomak.protocol.JoinGroupResponse = nomak.protocol.JoinGroupResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        generation_id: group.generation_id,
+        protocol_type: .Some(group.protocol_type.clone()),
+        protocol_name: .Some(selected_protocol),
+        leader: next_leader,
+        skip_assignment: false,
+        member_id: eff_member_id,
+        members: resp_members,
+    }
+    gc.groups.insert(req.group_id.clone(), group)
+    (resp, true)
+}
+
+/// Handles Kafka `SyncGroupRequest` (v0–v5).
+///
+/// The leader supplies member assignments to transition `CompletingRebalance -> Stable`,
+/// and every member receives its assigned partition bytes.
+pub fn GroupCoordinator.handle_sync_group(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.SyncGroupRequest,
+    now_ms: i64,
+) -> nomak.protocol.SyncGroupResponse {
+    if req.group_id.is_empty() {
+        return nomak.protocol.SyncGroupResponse {
+            error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+        }
+    }
+    let .Some(group) = gc.groups.lookup(req.group_id) else {
+        return nomak.protocol.SyncGroupResponse {
+            error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
+        }
+    }
+    if group.state is .Dead || group.state is .Empty {
+        return nomak.protocol.SyncGroupResponse {
+            error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
+        }
+    }
+    if req.group_instance_id is .Some(inst_id) {
+        if group.static_members.lookup(inst_id) is .Some(mapped_mid) && mapped_mid != req.member_id {
+            return nomak.protocol.SyncGroupResponse {
+                error_code: nomak.protocol.ErrorCode.FencedInstanceId.code(),
+            }
+        }
+    }
+    let .Some(m_idx) = find_member_idx(group.members, req.member_id) else {
+        return nomak.protocol.SyncGroupResponse {
+            error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
+        }
+    }
+    if group.state is .PreparingRebalance {
+        return nomak.protocol.SyncGroupResponse {
+            error_code: nomak.protocol.ErrorCode.RebalanceInProgress.code(),
+        }
+    }
+    if req.generation_id != group.generation_id {
+        return nomak.protocol.SyncGroupResponse {
+            error_code: nomak.protocol.ErrorCode.IllegalGeneration.code(),
+        }
+    }
+
+    group.members[m_idx].last_heartbeat_ms = now_ms
+
+    let is_leader: bool = group.leader_id is .Some(lid) && lid == req.member_id
+    if is_leader && group.state is .CompletingRebalance {
+        // Apply leader's assignments to every member in the current generation.
+        for m in mut group.members {
+            m.assignment = []
+        }
+        for i in 0..req.assignments.len() {
+            if find_member_idx(group.members, req.assignments[i].member_id) is .Some(target_idx) {
+                group.members[target_idx].assignment = req.assignments[i].assignment.clone()
+            }
+        }
+        group.state = GroupState.Stable
+    }
+
+    let member_assignment: Vec<u8> = group.members[m_idx].assignment.clone()
+    let ptype: Option<str> = if group.protocol_type.is_empty() { .None } else { .Some(group.protocol_type.clone()) }
+    let pname: Option<str> = if group.protocol_name.is_empty() { .None } else { .Some(group.protocol_name.clone()) }
+    gc.groups.insert(req.group_id.clone(), group)
+    nomak.protocol.SyncGroupResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        protocol_type: ptype,
+        protocol_name: pname,
+        assignment: member_assignment,
+    }
+}
+
+/// Handles Kafka `HeartbeatRequest` (v0–v4), refreshing `last_heartbeat_ms` and signaling
+/// `REBALANCE_IN_PROGRESS` or `ILLEGAL_GENERATION` when the member must rejoin.
+pub fn GroupCoordinator.handle_heartbeat(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.HeartbeatRequest,
+    now_ms: i64,
+) -> nomak.protocol.HeartbeatResponse {
+    if req.group_id.is_empty() {
+        return nomak.protocol.HeartbeatResponse { error_code: nomak.protocol.ErrorCode.InvalidGroupId.code() }
+    }
+    let .Some(group) = gc.groups.lookup(req.group_id) else {
+        return nomak.protocol.HeartbeatResponse { error_code: nomak.protocol.ErrorCode.UnknownMemberId.code() }
+    }
+    if group.state is .Dead || group.state is .Empty {
+        return nomak.protocol.HeartbeatResponse { error_code: nomak.protocol.ErrorCode.UnknownMemberId.code() }
+    }
+    if req.group_instance_id is .Some(inst_id) {
+        if group.static_members.lookup(inst_id) is .Some(mapped_mid) && mapped_mid != req.member_id {
+            return nomak.protocol.HeartbeatResponse { error_code: nomak.protocol.ErrorCode.FencedInstanceId.code() }
+        }
+    }
+    let .Some(m_idx) = find_member_idx(group.members, req.member_id) else {
+        return nomak.protocol.HeartbeatResponse { error_code: nomak.protocol.ErrorCode.UnknownMemberId.code() }
+    }
+    if group.state is .PreparingRebalance {
+        return nomak.protocol.HeartbeatResponse { error_code: nomak.protocol.ErrorCode.RebalanceInProgress.code() }
+    }
+    if req.generation_id != group.generation_id {
+        return nomak.protocol.HeartbeatResponse { error_code: nomak.protocol.ErrorCode.IllegalGeneration.code() }
+    }
+    group.members[m_idx].last_heartbeat_ms = now_ms
+    gc.groups.insert(req.group_id.clone(), group)
+    nomak.protocol.HeartbeatResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+    }
+}
+
+/// Removes one member from `group` by `member_id` (or `group_instance_id` fallback), returning true
+/// if a member was actually removed.
+priv fn remove_member_from_group(
+    mut group: ConsumerGroup,
+    member_id: str,
+    group_instance_id: Option<str>,
+) -> bool {
+    let target_mid: Option<str> = if !member_id.is_empty() {
+        if find_member_idx(group.members, member_id) is .Some(_) {
+            .Some(member_id.clone())
+        } else {
+            .None
+        }
+    } else if group_instance_id is .Some(inst_id) {
+        group.static_members.lookup(inst_id)
+    } else {
+        .None
+    }
+
+    let .Some(mid) = target_mid else {
+        return false
+    }
+
+    let kept: Vec<GroupMember> = []
+    for i in 0..group.members.len() {
+        if group.members[i].member_id == mid {
+            if group.members[i].group_instance_id is .Some(inst_id) {
+                let _ = group.static_members.remove(inst_id)
+            }
+        } else {
+            kept.push(group.members[i].clone())
+        }
+    }
+    group.members = kept
+    true
+}
+
+priv fn finalize_group_after_member_removal(mut group: ConsumerGroup) {
+    if group.members.is_empty() {
+        group.leader_id = .None
+        group.state = GroupState.Empty
+    } else {
+        let leader_alive: bool = group.leader_id is .Some(lid) && find_member_idx(group.members, lid) is .Some(_)
+        if !leader_alive {
+            group.leader_id = .Some(group.members[0].member_id.clone())
+        }
+        group.state = GroupState.PreparingRebalance
+    }
+}
+
+/// Handles Kafka `LeaveGroupRequest` (v0–v5, supporting both v0–v2 single leave and v3–v5 batched leave).
+pub fn GroupCoordinator.handle_leave_group(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.LeaveGroupRequest,
+    version: i16,
+) -> nomak.protocol.LeaveGroupResponse {
+    if req.group_id.is_empty() {
+        return nomak.protocol.LeaveGroupResponse {
+            error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+        }
+    }
+    let .Some(group) = gc.groups.lookup(req.group_id) else {
+        if version <= 2 {
+            return nomak.protocol.LeaveGroupResponse {
+                error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
+            }
+        }
+        let mresps: Vec<nomak.protocol.LeaveGroupMemberResponse> = Vec.with_capacity<nomak.protocol.LeaveGroupMemberResponse>(req.members.len())
+        for i in 0..req.members.len() {
+            mresps.push(nomak.protocol.LeaveGroupMemberResponse {
+                member_id: req.members[i].member_id.clone(),
+                group_instance_id: req.members[i].group_instance_id.clone(),
+                error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
+            })
+        }
+        return nomak.protocol.LeaveGroupResponse {
+            throttle_time_ms: 0,
+            error_code: nomak.protocol.ErrorCode.None.code(),
+            members: mresps,
+        }
+    }
+
+    if version <= 2 {
+        let removed: bool = remove_member_from_group(mut group, req.member_id, .None)
+        if !removed {
+            return nomak.protocol.LeaveGroupResponse {
+                error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
+            }
+        }
+        finalize_group_after_member_removal(mut group)
+        gc.groups.insert(req.group_id.clone(), group)
+        return nomak.protocol.LeaveGroupResponse {
+            throttle_time_ms: 0,
+            error_code: nomak.protocol.ErrorCode.None.code(),
+        }
+    }
+
+    let mresps: Vec<nomak.protocol.LeaveGroupMemberResponse> = Vec.with_capacity<nomak.protocol.LeaveGroupMemberResponse>(req.members.len())
+    let any_removed: bool = false
+    for i in 0..req.members.len() {
+        let m: nomak.protocol.LeaveGroupMemberIdentity = req.members[i]
+        let removed: bool = remove_member_from_group(mut group, m.member_id, m.group_instance_id)
+        if removed {
+            any_removed = true
+        }
+        let ec: i16 = if removed {
+            nomak.protocol.ErrorCode.None.code()
+        } else {
+            nomak.protocol.ErrorCode.UnknownMemberId.code()
+        }
+        mresps.push(nomak.protocol.LeaveGroupMemberResponse {
+            member_id: m.member_id.clone(),
+            group_instance_id: m.group_instance_id.clone(),
+            error_code: ec,
+        })
+    }
+    if any_removed {
+        finalize_group_after_member_removal(mut group)
+    }
+    gc.groups.insert(req.group_id.clone(), group)
+    nomak.protocol.LeaveGroupResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        members: mresps,
+    }
+}
+
+/// Evicts any group member whose session timeout has elapsed (`now_ms - last_heartbeat_ms > session_timeout_ms`).
+/// Returns the total number of evicted members across all groups.
+pub fn GroupCoordinator.expire_members(mut gc: GroupCoordinator, now_ms: i64) -> u64 {
+    let keys: Vec<str> = []
+    let kv: [str] = gc.groups.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    let evicted: u64 = 0
+    for i in 0..keys.len() {
+        let gid: str = keys[i]
+        if gc.groups.lookup(gid) is .Some(group) {
+            if group.members.is_empty() {
+                continue
+            }
+            let kept: Vec<GroupMember> = []
+            let group_evicted: u64 = 0
+            for j in 0..group.members.len() {
+                let m: GroupMember = group.members[j]
+                let elapsed: i64 = now_ms - m.last_heartbeat_ms
+                if elapsed > m.session_timeout_ms.to_i64() {
+                    group_evicted += 1
+                    if m.group_instance_id is .Some(inst_id) {
+                        let _ = group.static_members.remove(inst_id)
+                    }
+                } else {
+                    kept.push(m.clone())
+                }
+            }
+            if group_evicted > 0 {
+                evicted += group_evicted
+                group.members = kept
+                finalize_group_after_member_removal(mut group)
+                gc.groups.insert(gid.clone(), group)
+            }
+        }
+    }
+    evicted
+}
+
+priv fn offset_commit_all_error(
+    req: nomak.protocol.OffsetCommitRequest,
+    ec: nomak.protocol.ErrorCode,
+) -> nomak.protocol.OffsetCommitResponse {
+    let topics: Vec<nomak.protocol.OffsetCommitResponseTopic> = Vec.with_capacity<nomak.protocol.OffsetCommitResponseTopic>(req.topics.len())
+    for i in 0..req.topics.len() {
+        let parts: Vec<nomak.protocol.OffsetCommitResponsePartition> = Vec.with_capacity<nomak.protocol.OffsetCommitResponsePartition>(req.topics[i].partitions.len())
+        for j in 0..req.topics[i].partitions.len() {
+            parts.push(nomak.protocol.OffsetCommitResponsePartition {
+                partition_index: req.topics[i].partitions[j].partition_index,
+                error_code: ec.code(),
+            })
+        }
+        topics.push(nomak.protocol.OffsetCommitResponseTopic {
+            name: req.topics[i].name.clone(),
+            partitions: parts,
+        })
+    }
+    nomak.protocol.OffsetCommitResponse { throttle_time_ms: 0, topics }
+}
+
+/// Handles Kafka `OffsetCommitRequest` (v2–v9), validating member/generation for active-member
+/// commits (`generation_id >= 0`) and supporting simple/admin commits (`generation_id == -1`).
+///
+/// Returns `(OffsetCommitResponse, persisted_changed)`.
+pub fn GroupCoordinator.handle_offset_commit(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.OffsetCommitRequest,
+    _version: i16,
+) -> (nomak.protocol.OffsetCommitResponse, bool) {
+    if req.group_id.is_empty() {
+        return (offset_commit_all_error(req, nomak.protocol.ErrorCode.InvalidGroupId), false)
+    }
+
+    if req.generation_id_or_member_epoch >= 0 {
+        let .Some(group) = gc.groups.lookup(req.group_id) else {
+            return (offset_commit_all_error(req, nomak.protocol.ErrorCode.UnknownMemberId), false)
+        }
+        if group.state is .Dead || group.state is .Empty {
+            return (offset_commit_all_error(req, nomak.protocol.ErrorCode.UnknownMemberId), false)
+        }
+        if req.group_instance_id is .Some(inst_id) {
+            if group.static_members.lookup(inst_id) is .Some(mapped_mid) && mapped_mid != req.member_id {
+                return (offset_commit_all_error(req, nomak.protocol.ErrorCode.FencedInstanceId), false)
+            }
+        }
+        if find_member_idx(group.members, req.member_id) is .None {
+            return (offset_commit_all_error(req, nomak.protocol.ErrorCode.UnknownMemberId), false)
+        }
+        if req.generation_id_or_member_epoch != group.generation_id {
+            return (offset_commit_all_error(req, nomak.protocol.ErrorCode.IllegalGeneration), false)
+        }
+    } else if !gc.groups.contains(req.group_id) {
+        gc.groups.insert(
+            req.group_id.clone(),
+            ConsumerGroup {
+                group_id: req.group_id.clone(),
+                state: GroupState.Empty,
+            },
+        )
+    }
+
+    let changed: bool = false
+    let topics_out: Vec<nomak.protocol.OffsetCommitResponseTopic> = Vec.with_capacity<nomak.protocol.OffsetCommitResponseTopic>(req.topics.len())
+    for i in 0..req.topics.len() {
+        let rt: nomak.protocol.OffsetCommitRequestTopic = req.topics[i]
+        let parts_out: Vec<nomak.protocol.OffsetCommitResponsePartition> = Vec.with_capacity<nomak.protocol.OffsetCommitResponsePartition>(rt.partitions.len())
+        for j in 0..rt.partitions.len() {
+            let rp: nomak.protocol.OffsetCommitRequestPartition = rt.partitions[j]
+            if rp.partition_index < 0 || rp.committed_offset < 0 {
+                parts_out.push(nomak.protocol.OffsetCommitResponsePartition {
+                    partition_index: rp.partition_index,
+                    error_code: nomak.protocol.ErrorCode.InvalidRequest.code(),
+                })
+                continue
+            }
+            gc.offsets.insert(
+                OffsetKey {
+                    group_id: req.group_id.clone(),
+                    topic: rt.name.clone(),
+                    partition: rp.partition_index,
+                },
+                CommittedOffset {
+                    offset: rp.committed_offset,
+                    leader_epoch: rp.committed_leader_epoch,
+                    metadata: rp.committed_metadata.clone(),
+                },
+            )
+            changed = true
+            parts_out.push(nomak.protocol.OffsetCommitResponsePartition {
+                partition_index: rp.partition_index,
+                error_code: nomak.protocol.ErrorCode.None.code(),
+            })
+        }
+        topics_out.push(nomak.protocol.OffsetCommitResponseTopic {
+            name: rt.name.clone(),
+            partitions: parts_out,
+        })
+    }
+
+    (nomak.protocol.OffsetCommitResponse { throttle_time_ms: 0, topics: topics_out }, changed)
+}
+
+priv fn fetch_offsets_for_group(
+    gc: GroupCoordinator,
+    group_id: str,
+    requested_topics: Option<Vec<nomak.protocol.OffsetFetchRequestTopic>>,
+) -> Vec<nomak.protocol.OffsetFetchResponseTopic> {
+    match requested_topics {
+        .Some(topics) => {
+            let out: Vec<nomak.protocol.OffsetFetchResponseTopic> = Vec.with_capacity<nomak.protocol.OffsetFetchResponseTopic>(topics.len())
+            for i in 0..topics.len() {
+                let t: nomak.protocol.OffsetFetchRequestTopic = topics[i]
+                let parts: Vec<nomak.protocol.OffsetFetchResponsePartition> = Vec.with_capacity<nomak.protocol.OffsetFetchResponsePartition>(t.partition_indexes.len())
+                for j in 0..t.partition_indexes.len() {
+                    let pidx: i32 = t.partition_indexes[j]
+                    match gc.offsets.lookup(OffsetKey { group_id: group_id.clone(), topic: t.name.clone(), partition: pidx }) {
+                        .Some(co) => {
+                            parts.push(nomak.protocol.OffsetFetchResponsePartition {
+                                partition_index: pidx,
+                                committed_offset: co.offset,
+                                committed_leader_epoch: co.leader_epoch,
+                                metadata: co.metadata.clone(),
+                                error_code: nomak.protocol.ErrorCode.None.code(),
+                            })
+                        }
+                        .None => {
+                            parts.push(nomak.protocol.OffsetFetchResponsePartition {
+                                partition_index: pidx,
+                                committed_offset: -1,
+                                committed_leader_epoch: -1,
+                                metadata: .None,
+                                error_code: nomak.protocol.ErrorCode.None.code(),
+                            })
+                        }
+                    }
+                }
+                out.push(nomak.protocol.OffsetFetchResponseTopic { name: t.name.clone(), partitions: parts })
+            }
+            out
+        }
+        .None => {
+            // Return all committed topic-partitions for this group, grouped by sorted topic name.
+            let topic_set: Set<str> = Set.new()
+            let kv: [OffsetKey] = gc.offsets.keys_view()
+            for i in 0..kv.len() {
+                if kv[i].group_id == group_id {
+                    let _ = topic_set.insert(kv[i].topic.clone())
+                }
+            }
+            let topic_names: Vec<str> = []
+            let tv: [str] = topic_set.items_view()
+            for i in 0..tv.len() {
+                topic_names.push(tv[i].clone())
+            }
+            topic_names.sort()
+
+            let out: Vec<nomak.protocol.OffsetFetchResponseTopic> = Vec.with_capacity<nomak.protocol.OffsetFetchResponseTopic>(topic_names.len())
+            for i in 0..topic_names.len() {
+                let tname: str = topic_names[i]
+                let pids: Vec<i32> = []
+                for j in 0..kv.len() {
+                    if kv[j].group_id == group_id && kv[j].topic == tname {
+                        pids.push(kv[j].partition)
+                    }
+                }
+                pids.sort()
+                let parts: Vec<nomak.protocol.OffsetFetchResponsePartition> = Vec.with_capacity<nomak.protocol.OffsetFetchResponsePartition>(pids.len())
+                for j in 0..pids.len() {
+                    let pidx: i32 = pids[j]
+                    if gc.offsets.lookup(OffsetKey { group_id: group_id.clone(), topic: tname.clone(), partition: pidx }) is .Some(co) {
+                        parts.push(nomak.protocol.OffsetFetchResponsePartition {
+                            partition_index: pidx,
+                            committed_offset: co.offset,
+                            committed_leader_epoch: co.leader_epoch,
+                            metadata: co.metadata.clone(),
+                            error_code: nomak.protocol.ErrorCode.None.code(),
+                        })
+                    }
+                }
+                out.push(nomak.protocol.OffsetFetchResponseTopic { name: tname.clone(), partitions: parts })
+            }
+            out
+        }
+    }
+}
+
+/// Handles Kafka `OffsetFetchRequest` (v1–v9, both single-group v1–v7 and multi-group v8–v9).
+pub fn GroupCoordinator.handle_offset_fetch(
+    gc: GroupCoordinator,
+    req: nomak.protocol.OffsetFetchRequest,
+    version: i16,
+) -> nomak.protocol.OffsetFetchResponse {
+    if version <= 7 {
+        if req.group_id.is_empty() {
+            return nomak.protocol.OffsetFetchResponse {
+                throttle_time_ms: 0,
+                topics: [],
+                error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+            }
+        }
+        let topics: Vec<nomak.protocol.OffsetFetchResponseTopic> = fetch_offsets_for_group(gc, req.group_id, req.topics)
+        return nomak.protocol.OffsetFetchResponse {
+            throttle_time_ms: 0,
+            topics,
+            error_code: nomak.protocol.ErrorCode.None.code(),
+        }
+    }
+
+    let groups_out: Vec<nomak.protocol.OffsetFetchResponseGroup> = Vec.with_capacity<nomak.protocol.OffsetFetchResponseGroup>(req.groups.len())
+    for i in 0..req.groups.len() {
+        let g: nomak.protocol.OffsetFetchRequestGroup = req.groups[i]
+        if g.group_id.is_empty() {
+            groups_out.push(nomak.protocol.OffsetFetchResponseGroup {
+                group_id: g.group_id.clone(),
+                topics: [],
+                error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+            })
+            continue
+        }
+        let topics: Vec<nomak.protocol.OffsetFetchResponseTopic> = fetch_offsets_for_group(gc, g.group_id, g.topics)
+        groups_out.push(nomak.protocol.OffsetFetchResponseGroup {
+            group_id: g.group_id.clone(),
+            topics,
+            error_code: nomak.protocol.ErrorCode.None.code(),
+        })
+    }
+    nomak.protocol.OffsetFetchResponse {
+        throttle_time_ms: 0,
+        groups: groups_out,
+    }
+}
+
+/// Handles Kafka `DescribeGroupsRequest` (v0–v5).
+pub fn GroupCoordinator.handle_describe_groups(
+    gc: GroupCoordinator,
+    req: nomak.protocol.DescribeGroupsRequest,
+    _version: i16,
+) -> nomak.protocol.DescribeGroupsResponse {
+    let out: Vec<nomak.protocol.DescribedGroup> = Vec.with_capacity<nomak.protocol.DescribedGroup>(req.groups.len())
+    for i in 0..req.groups.len() {
+        let gid: str = req.groups[i]
+        if gid.is_empty() {
+            out.push(nomak.protocol.DescribedGroup {
+                error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+                group_id: gid.clone(),
+                group_state: "Dead",
+                protocol_type: "",
+                protocol_data: "",
+                members: [],
+            })
+            continue
+        }
+        match gc.groups.lookup(gid) {
+            .Some(g) => {
+                let members: Vec<nomak.protocol.DescribedGroupMember> = Vec.with_capacity<nomak.protocol.DescribedGroupMember>(g.members.len())
+                for j in 0..g.members.len() {
+                    let m: GroupMember = g.members[j]
+                    members.push(nomak.protocol.DescribedGroupMember {
+                        member_id: m.member_id.clone(),
+                        group_instance_id: m.group_instance_id.clone(),
+                        client_id: m.client_id.clone(),
+                        client_host: m.client_host.clone(),
+                        member_metadata: m.protocol_metadata(g.protocol_name),
+                        member_assignment: m.assignment.clone(),
+                    })
+                }
+                out.push(nomak.protocol.DescribedGroup {
+                    error_code: nomak.protocol.ErrorCode.None.code(),
+                    group_id: g.group_id.clone(),
+                    group_state: g.state.as_str(),
+                    protocol_type: g.protocol_type.clone(),
+                    protocol_data: g.protocol_name.clone(),
+                    members,
+                })
+            }
+            .None => {
+                // Per Apache Kafka spec, unknown groups describe as Dead with error_code 0.
+                out.push(nomak.protocol.DescribedGroup {
+                    error_code: nomak.protocol.ErrorCode.None.code(),
+                    group_id: gid.clone(),
+                    group_state: "Dead",
+                    protocol_type: "",
+                    protocol_data: "",
+                    members: [],
+                })
+            }
+        }
+    }
+    nomak.protocol.DescribeGroupsResponse { throttle_time_ms: 0, groups: out }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn matches_filter_ci(filter: Vec<str>, candidate: str) -> bool {
+    if filter.is_empty() {
+        return true
+    }
+    let cand_l: str = ascii_lower(candidate)
+    for i in 0..filter.len() {
+        if ascii_lower(filter[i]) == cand_l {
+            return true
+        }
+    }
+    false
+}
+
+/// Handles Kafka `ListGroupsRequest` (v0–v5), including v4 `states_filter` and v5 `types_filter`.
+pub fn GroupCoordinator.handle_list_groups(
+    gc: GroupCoordinator,
+    req: nomak.protocol.ListGroupsRequest,
+    _version: i16,
+) -> nomak.protocol.ListGroupsResponse {
+    let keys: Vec<str> = []
+    let kv: [str] = gc.groups.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort()
+
+    let out: Vec<nomak.protocol.ListedGroup> = []
+    for i in 0..keys.len() {
+        if gc.groups.lookup(keys[i]) is .Some(g) {
+            if g.state is .Dead {
+                continue
+            }
+            let state_str: str = g.state.as_str()
+            if !matches_filter_ci(req.states_filter, state_str) {
+                continue
+            }
+            if !matches_filter_ci(req.types_filter, "classic") {
+                continue
+            }
+            out.push(nomak.protocol.ListedGroup {
+                group_id: g.group_id.clone(),
+                protocol_type: g.protocol_type.clone(),
+                group_state: state_str,
+                group_type: "classic",
+            })
+        }
+    }
+    nomak.protocol.ListGroupsResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        groups: out,
+    }
+}
+
+/// Handles Kafka `DeleteGroupsRequest` (v0–v2), rejecting non-empty groups (`NON_EMPTY_GROUP`)
+/// and unknown groups (`GROUP_ID_NOT_FOUND`), and removing deleted groups and all their offsets.
+///
+/// Returns `(DeleteGroupsResponse, persisted_changed)`.
+pub fn GroupCoordinator.handle_delete_groups(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.DeleteGroupsRequest,
+    _version: i16,
+) -> (nomak.protocol.DeleteGroupsResponse, bool) {
+    let results: Vec<nomak.protocol.DeletableGroupResult> = Vec.with_capacity<nomak.protocol.DeletableGroupResult>(req.groups_names.len())
+    let changed: bool = false
+
+    for i in 0..req.groups_names.len() {
+        let gid: str = req.groups_names[i]
+        if gid.is_empty() {
+            results.push(nomak.protocol.DeletableGroupResult {
+                group_id: gid.clone(),
+                error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+            })
+            continue
+        }
+        match gc.groups.lookup(gid) {
+            .None => {
+                results.push(nomak.protocol.DeletableGroupResult {
+                    group_id: gid.clone(),
+                    error_code: nomak.protocol.ErrorCode.GroupIdNotFound.code(),
+                })
+            }
+            .Some(g) => {
+                if g.state is .Dead {
+                    results.push(nomak.protocol.DeletableGroupResult {
+                        group_id: gid.clone(),
+                        error_code: nomak.protocol.ErrorCode.GroupIdNotFound.code(),
+                    })
+                } else if !g.members.is_empty() {
+                    results.push(nomak.protocol.DeletableGroupResult {
+                        group_id: gid.clone(),
+                        error_code: nomak.protocol.ErrorCode.NonEmptyGroup.code(),
+                    })
+                } else {
+                    let _ = gc.groups.remove(gid)
+                    // Delete all committed offsets belonging to this group.
+                    let to_remove: Vec<OffsetKey> = []
+                    let kv: [OffsetKey] = gc.offsets.keys_view()
+                    for j in 0..kv.len() {
+                        if kv[j].group_id == gid {
+                            to_remove.push(kv[j].clone())
+                        }
+                    }
+                    for j in 0..to_remove.len() {
+                        let _ = gc.offsets.remove(to_remove[j])
+                    }
+                    changed = true
+                    results.push(nomak.protocol.DeletableGroupResult {
+                        group_id: gid.clone(),
+                        error_code: nomak.protocol.ErrorCode.None.code(),
+                    })
+                }
+            }
+        }
+    }
+
+    (nomak.protocol.DeleteGroupsResponse { throttle_time_ms: 0, results }, changed)
+}
