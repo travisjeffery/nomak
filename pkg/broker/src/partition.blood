@@ -26,6 +26,7 @@ priv linear struct PartitionSegment {
     last_indexed_rel: u32
     has_index_entries: bool
     cursor_at_eof: bool
+    index_cursor_at_eof: bool
     pending_index: std.bytes.Bytes
     log_fd: std.os.Fd
     index_fd: std.os.Fd
@@ -159,10 +160,19 @@ priv fn PartitionSegment.flush_index(mut seg: PartitionSegment) needs { std.sys.
         return
     }
     let len: u64 = seg.pending_index.len()
-    try {
-        std.sys.Fs.write_all(seg.index_fd, seg.pending_index.view_of())?
-    } catch {
-        e => fail wrap_io(e)
+    if seg.index_cursor_at_eof {
+        let res: Result<(), Error> = try {
+            std.sys.Fs.write_all(seg.index_fd, seg.pending_index.view_of())?
+            .Ok(())
+        } catch {
+            e => .Err(wrap_io(e))
+        }
+        if res is .Err(e) {
+            seg.index_cursor_at_eof = false
+            fail e
+        }
+    } else {
+        part_write_all_at(seg.index_fd, seg.index_file_len, seg.pending_index.view_of())?
     }
     seg.index_file_len += len
     seg.pending_index.clear()
@@ -295,6 +305,7 @@ priv fn PartitionSegment.open_and_recover(
         last_indexed_rel: 0,
         has_index_entries: false,
         cursor_at_eof: false,
+        index_cursor_at_eof: true,
         pending_index: std.bytes.Bytes.new(),
         log_fd,
         index_fd,
@@ -594,6 +605,7 @@ pub fn Partition.append_batches_in_place(
                 e => .Err(e)
             }
             if idx_res is .Err(_) {
+                p.segments[last_seg_idx].cursor_at_eof = false
                 return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
             }
             p.segments[last_seg_idx].bytes_since_last_index = 0
@@ -733,6 +745,7 @@ pub fn Partition.append_batches_in_place(
                     e => .Err(e)
                 }
                 if idx_res is .Err(_) {
+                    p.segments[last_seg_idx].cursor_at_eof = false
                     return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
                 }
                 p.segments[last_seg_idx].bytes_since_last_index = 0
