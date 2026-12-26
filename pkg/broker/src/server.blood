@@ -5,7 +5,10 @@ priv const WAKER_TOKEN: u64 = 2u64
 priv const EXTRA_WAKE_TOKEN: u64 = 3u64
 priv const FIRST_CONN_TOKEN: u64 = 16u64
 priv const POLL_SLICE_NS: u64 = 25_000_000u64
-priv const READ_CHUNK_BYTES: u64 = 262_144u64
+priv const READ_CHUNK_BYTES: u64 = 65_536u64
+priv const RX_COMPACT_POS: u64 = 32_768u64
+priv const RX_COMPACT_MAX_TAIL: u64 = 16_384u64
+priv const MAX_RECV_ITERS_PER_EVENT: u64 = 8u64
 priv const GROUP_EXPIRE_INTERVAL_MS: i64 = 25
 
 /// Per-client non-blocking TCP connection state owned linearly by the server reactor.
@@ -17,6 +20,7 @@ priv linear struct Conn {
     tx_buf: std.bytes.Bytes
     tx_items: Vec<TxChunk>
     tx_head: u64
+    dirty_sync: Vec<(u64, u64)>
     wants_write: bool
     read_eof: bool
     closed: bool
@@ -112,6 +116,15 @@ priv fn is_atomic_true(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
 priv fn atomic_inc(counter: std.sync.Shared<std.sync.Atomic<u64>>) {
     counter.with { a =>
         let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+}
+
+priv fn atomic_add(counter: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) {
+    if n == 0 {
+        return
+    }
+    counter.with { a =>
+        let _ = a.fetch_add(n, std.sync.Ordering.AcqRel)
     }
 }
 
@@ -319,11 +332,12 @@ priv fn accept_pending(
                     conns.push_linear(Conn {
                         token: tok,
                         fd,
-                        rx: std.bytes.Bytes.new(),
+                        rx: std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES),
                         rx_pos: 0,
-                        tx_buf: std.bytes.Bytes.new(),
-                        tx_items: [],
+                        tx_buf: std.bytes.Bytes.with_capacity(4_096),
+                        tx_items: Vec.with_capacity<TxChunk>(8),
                         tx_head: 0,
+                        dirty_sync: Vec.with_capacity<(u64, u64)>(8),
                         wants_write: false,
                         read_eof: false,
                         closed: false,
@@ -342,7 +356,8 @@ priv fn drain_conn_frames(
     now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs } {
-    let dirty_sync: Vec<(u64, u64)> = []
+    conn.dirty_sync.clear()
+    let processed: u64 = 0
     while !conn.closed && conn.rx_pos < conn.rx.len() {
         let rx_base: u64 = conn.rx_pos
         let status_res: Result<nomak.protocol.FrameStatus, nomak.protocol.Error> = try {
@@ -354,7 +369,7 @@ priv fn drain_conn_frames(
             .Ok(.Incomplete { .. }) => break
             .Ok(.Complete { payload_start, payload_end, next_pos }) => {
                 let has_more_rx: bool = rx_base + next_pos < conn.rx.len()
-                let defer_sync: bool = has_more_rx || !dirty_sync.is_empty()
+                let defer_sync: bool = has_more_rx || !conn.dirty_sync.is_empty()
                 let outcome: StreamFrameOutcome = broker.process_frame_payload_stream(
                     mut conn.rx,
                     rx_base + payload_start,
@@ -364,12 +379,12 @@ priv fn drain_conn_frames(
                     mut conn.tx_items,
                     conn.tx_head,
                     defer_sync,
-                    mut dirty_sync,
+                    mut conn.dirty_sync,
                 )
                 conn.rx_pos = rx_base + next_pos
                 match outcome {
                     .Enqueued | .NoReply => {
-                        atomic_inc(total_requests)
+                        processed += 1
                     }
                     .ProtocolError { .. } => {
                         conn.closed = true
@@ -384,15 +399,17 @@ priv fn drain_conn_frames(
             }
         }
     }
+    atomic_add(total_requests, processed)
 
-    // Strictly fsync every dirty acks=all partition before any response bytes leave the socket.
-    if !dirty_sync.is_empty() && !conn.closed {
+    // Strictly sync every dirty acks=all partition before any response bytes leave the socket.
+    if !conn.dirty_sync.is_empty() && !conn.closed {
         let sync_res: Result<(), Error> = try {
-            broker.sync_dirty_partitions(dirty_sync)?
+            broker.sync_dirty_partitions(conn.dirty_sync)?
             .Ok(())
         } catch {
             e => .Err(e)
         }
+        conn.dirty_sync.clear()
         if sync_res is .Err(_) {
             conn.closed = true
             conn.tx_items.clear()
@@ -401,10 +418,11 @@ priv fn drain_conn_frames(
         }
     }
 
-    if conn.rx_pos == conn.rx.len() {
+    let rx_len: u64 = conn.rx.len()
+    if conn.rx_pos == rx_len {
         conn.rx.clear()
         conn.rx_pos = 0
-    } else if conn.rx_pos >= READ_CHUNK_BYTES && conn.rx_pos * 2 >= conn.rx.len() {
+    } else if conn.rx_pos >= RX_COMPACT_POS && (rx_len - conn.rx_pos <= RX_COMPACT_MAX_TAIL || conn.rx_pos * 2 >= rx_len) {
         conn.rx.consume(conn.rx_pos)
         conn.rx_pos = 0
     }
@@ -517,7 +535,9 @@ priv fn service_conn_event(
     }
 
     if (ev.readable || ev.hangup) && !conn.read_eof && !conn.closed {
-        loop {
+        let recv_iters: u64 = 0
+        while recv_iters < MAX_RECV_ITERS_PER_EVENT {
+            recv_iters += 1
             let recv_res: Result<u64, std.sys.IoError> = try {
                 .Ok(std.sys.Net.recv_upto(conn.fd, mut conn.rx, READ_CHUNK_BYTES)?)
             } catch {
@@ -528,12 +548,12 @@ priv fn service_conn_event(
                     conn.read_eof = true
                     break
                 }
-                .Ok(got) => {
+                .Ok(_) => {
                     drain_conn_frames(mut conn, mut broker, max_frame_size, now_ms, total_requests)
                     if !conn.closed && conn_has_pending_tx(conn) {
                         flush_conn_tx(mut conn, broker)
                     }
-                    if conn.closed || got < READ_CHUNK_BYTES {
+                    if conn.closed {
                         break
                     }
                 }
