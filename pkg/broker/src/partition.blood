@@ -25,6 +25,7 @@ priv linear struct PartitionSegment {
     index_file_len: u64
     last_indexed_rel: u32
     has_index_entries: bool
+    cursor_at_eof: bool
     pending_index: std.bytes.Bytes
     log_fd: std.os.Fd
     index_fd: std.os.Fd
@@ -132,12 +133,37 @@ priv fn part_read_up_to_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes
     total
 }
 
+priv fn PartitionSegment.append_log_bytes(
+    mut seg: PartitionSegment,
+    write_pos: u64,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { Error } {
+    if seg.cursor_at_eof {
+        let res: Result<(), Error> = try {
+            std.sys.Fs.write_all(seg.log_fd, bytes)?
+            .Ok(())
+        } catch {
+            e => .Err(wrap_io(e))
+        }
+        if res is .Err(e) {
+            seg.cursor_at_eof = false
+            fail e
+        }
+        return
+    }
+    part_write_all_at(seg.log_fd, write_pos, bytes)?
+}
+
 priv fn PartitionSegment.flush_index(mut seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
     if seg.pending_index.is_empty() {
         return
     }
     let len: u64 = seg.pending_index.len()
-    part_write_all_at(seg.index_fd, seg.index_file_len, seg.pending_index.view_of())?
+    try {
+        std.sys.Fs.write_all(seg.index_fd, seg.pending_index.view_of())?
+    } catch {
+        e => fail wrap_io(e)
+    }
     seg.index_file_len += len
     seg.pending_index.clear()
 }
@@ -215,7 +241,7 @@ priv fn close_part_segments_quiet(move segs: Vec<PartitionSegment>) needs { std.
 
 priv fn PartitionSegment.sync_log(seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
     try {
-        std.sys.Fs.sync(seg.log_fd, std.os.SyncMode.Stable)?
+        std.sys.Fs.sync(seg.log_fd, std.os.SyncMode.Ordered)?
     } catch {
         e => fail wrap_io(e)
     }
@@ -268,6 +294,7 @@ priv fn PartitionSegment.open_and_recover(
         index_file_len: 0,
         last_indexed_rel: 0,
         has_index_entries: false,
+        cursor_at_eof: false,
         pending_index: std.bytes.Bytes.new(),
         log_fd,
         index_fd,
@@ -350,6 +377,7 @@ priv fn PartitionSegment.open_and_recover(
         seg.size_bytes = pos
         seg.next_offset = next_off
         seg.bytes_since_last_index = since_idx
+        seg.cursor_at_eof = pos == 0
         .Ok(())
     } catch {
         e => .Err(e)
@@ -549,7 +577,7 @@ pub fn Partition.append_batches_in_place(
 
         let write_pos: u64 = p.segments[last_seg_idx].size_bytes
         let write_res: Result<(), Error> = try {
-            part_write_all_at(p.segments[last_seg_idx].log_fd, write_pos, raw_buf.view_range(start, end))?
+            p.segments[last_seg_idx].append_log_bytes(write_pos, raw_buf.view_range(start, end))?
             .Ok(())
         } catch {
             e => .Err(e)
@@ -681,7 +709,7 @@ pub fn Partition.append_batches_in_place(
 
         let write_pos: u64 = p.segments[last_seg_idx].size_bytes
         let write_res: Result<(), Error> = try {
-            part_write_all_at(p.segments[last_seg_idx].log_fd, write_pos, data[run_start_byte..(run_start_byte + run_bytes)])?
+            p.segments[last_seg_idx].append_log_bytes(write_pos, data[run_start_byte..(run_start_byte + run_bytes)])?
             .Ok(())
         } catch {
             e => .Err(e)
