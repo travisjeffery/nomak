@@ -3,6 +3,7 @@
 /target/
 /nomak
 bench/results/
+bench/results-multi/
 *.o
 *.a
 *.so

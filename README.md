@@ -169,6 +169,43 @@ Longer runs amortize the ~0.24 s cold-JVM overhead inside `kafka-producer-perf-t
 - **Broker CPU & syscall efficiency (steady-state probe):** Hardware SSE4.2 3-way CRC-32C (with runtime detection & pure-Blood fallback), zero-allocation single-topic `Produce` fast path, `@inline` wire/error helpers, short-read `recv_upto` early exit, coalesced `acks=all` `fdatasync`/`send`, and `EXTRA_WAKE_TOKEN`-gated `signalfd` reads cut broker CPU ticks by **12.3%–22.8%**, reduced `syscr` by **66% (3.0× fewer)** on produce and **33%** on consume, and dropped CRC-32C's CPU profile share on 1024 B `acks=1` from **27.0% to 5.2%**.
 - **Bottleneck note:** At steady state, the single-threaded Java load generator's main thread runs at ~99% CPU while Nomak uses <35% of one core, so single-producer wall-clock throughput tracks client/host speed (`+0.5%` to `+4.8%` on standard 200k produce; **2.59M rec/s** 100 B `acks=1` and **9.39M fetch rec/s** / **2.22 GB/s** steady-state consume, ahead of Kafka across every cell).
 
+### Multi-client scaling (2026-12-31)
+
+`bench/run_multi.py` runs N = 1, 2, 4, 8 copies of the stock
+`kafka-producer-perf-test.sh` / `kafka-consumer-perf-test.sh` at once against a
+16-partition topic. The broker is pinned with `taskset` to one CCD of the
+Ryzen 9 7950X and all load generators to the other, identically for Nomak,
+Jocko, and Kafka 4.0.2. Each producer sends the steady-state count (6,000,000
+records at 100 B, 2,000,000 at 1024 B); consume uses N consumers in separate
+consumer groups, each reading the whole topic. Figures are medians of 3 repeats;
+rec/s is the sum of the per-process rates.
+
+| Produce rec/s | N=1 | N=2 | N=4 | N=8 |
+|---|---:|---:|---:|---:|
+| 100 B acks=1, Nomak | 2,532,714 | 4,447,010 | 6,609,871 | 7,437,097 |
+| 100 B acks=1, Jocko | 2,502,085 | 4,457,674 | 6,559,170 | 7,511,912 |
+| 100 B acks=1, Kafka | 2,315,708 | 3,906,999 | 5,412,022 | 2,387,922 |
+| 1024 B acks=1, Nomak | 469,484 | 865,146 | 1,345,713 | 1,563,205 |
+| 1024 B acks=1, Jocko | 470,367 | 859,154 | 1,356,429 | 1,683,318 |
+| 1024 B acks=1, Kafka | 409,836 | 394,599 | 229,487 | 301,135 |
+
+| Consume rec/s (sum) | N=1 | N=2 | N=4 | N=8 |
+|---|---:|---:|---:|---:|
+| 100 B acks=1, Nomak | 6,976,744 | 11,430,324 | 13,984,107 | 14,117,724 |
+| 100 B acks=1, Jocko | 6,849,315 | 11,421,258 | 14,332,529 | 14,879,319 |
+| 100 B acks=1, Kafka | 6,550,218 | 11,257,283 | 14,365,351 | 14,526,680 |
+| 1024 B acks=1, Nomak | 1,654,260 | 2,709,490 | 3,429,839 | 3,574,510 |
+| 1024 B acks=1, Jocko | 1,715,266 | 2,649,908 | 3,524,975 | 3,647,613 |
+| 1024 B acks=1, Kafka | 1,627,339 | 2,668,589 | 3,463,018 | 3,529,809 |
+
+With several clients, Nomak's single broker thread stays below 61% of one core
+while the load generators reach about 1,350% CPU at N=8, so the clients are
+still the busy side. Nomak and Jocko stay within about 2.5% on produce through
+N=4; at N=8, 1024 B, Jocko is about 8% ahead. Kafka's produce throughput falls
+at high N. Consume throughput levels off between N=4 and N=8 for all three
+brokers. Full tables, including acks=all, wall-clock throughput, and CPU per
+cell, are in **[docs/benchmarks.md](docs/benchmarks.md#multi-client-scaling-benchmark-2026-12-31)**.
+
 ### Key Caveats
 
 - **Single-node, `RF=1`:** Measures a single broker's hot path rather than Raft/KRaft replication, failover, or multi-broker scaling; with one replica, `acks=all` only waits for the leader.

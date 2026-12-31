@@ -45,6 +45,10 @@ BENCH_MEM=12g python3 bench/run.py --steady-state --skip-build
 # Custom per-record-size counts (same flag applied identically to all three systems)
 BENCH_MEM=12g python3 bench/run.py --num-records-by-size 100:6000000,1024:2000000 --warmup-records 200000 --repeats 3
 
+# Multi-client scaling preset: N = 1, 2, 4, 8 copies of the stock Kafka
+# perf tools in parallel, broker pinned to CCD 0 and load generators to CCD 1
+BENCH_CPUS=32 BENCH_MEM=40g python3 bench/run_multi.py --skip-build
+
 # Parser and harness unit tests (no containers)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s bench/tests -v
 ```
@@ -322,6 +326,191 @@ from `595,238` (`0.57 ms` avg / `12 ms` p99) to `607,903` (`0.33 ms` avg /
 `13 ms`) to `527,704` (`0.41 ms` / `8 ms`, `+2.1%`), `1024 B acks=1` consume
 fetch from `803,984` to `878,070` (`+9.2%`), and `1024 B acks=all` consume
 fetch from `800,596` to `858,884` (`+7.3%`).
+
+## Multi-client scaling benchmark (2026-12-31)
+
+The single-client harness above drives each broker with one
+`kafka-producer-perf-test.sh` process, and that one Java process is the
+busiest part of the system. This preset keeps Apache's stock client tools but
+runs **N copies of them at the same time**, so the measurement is less about
+one client process.
+
+### How to run
+
+```sh
+# Build Nomak and the Jocko image first (or reuse bench/run.py's builds), then:
+BENCH_CPUS=32 BENCH_MEM=40g python3 bench/run_multi.py --skip-build
+
+# Short smoke run (smaller record counts, 1 repeat)
+BENCH_CPUS=32 BENCH_MEM=40g python3 bench/run_multi.py --skip-build --smoke
+```
+
+`BENCH_CPUS=32` lifts the compose file's default 4-CPU quota so that CPU
+pinning, not the quota, decides where processes run. Results land in
+`bench/results-multi/<timestamp>/` as `results.json`, `results.md`, and the
+raw output of every client process.
+
+### Method
+
+- **Stock clients only:** N copies of `kafka-producer-perf-test.sh` (produce)
+  or `kafka-consumer-perf-test.sh` (consume) from the pinned Apache Kafka
+  4.0.2 image, N = 1, 2, 4, 8. No custom load generator.
+- **Topic:** 16 partitions, replication factor 1, for every N and every broker.
+- **Pinning:** the broker container is pinned with `taskset` to CCD 0
+  (CPUs 0-7 and SMT siblings 16-23); every load-generator process is pinned to
+  CCD 1 (CPUs 8-15 and 24-31). Each client wrapper waits on a barrier until it
+  has been pinned, and the harness fails the run if any process is not pinned
+  as intended. Pinning is identical for Nomak, Jocko, and Kafka. Rootless
+  Podman cannot use cpuset cgroups here, and processes started by
+  `docker exec` do not inherit the container init's affinity, hence the
+  barrier.
+- **Run size:** each producer process sends 6,000,000 records at 100 B or
+  2,000,000 at 1024 B (the steady-state sizes), after a discarded warmup of
+  200,000 records per producer on the same topic. Producer settings match the
+  single-client harness: `batch.size=16384`, `compression.type=none`,
+  `--throughput -1`.
+- **Fresh topic per produce repeat:** each measured produce repeat gets a new
+  topic, deleted afterwards. Letting repeats accumulate in one topic filled the
+  tmpfs data directory (31 GiB, half of host RAM) at N=8, 1024 B, and the
+  producers then retried storage errors indefinitely.
+- **Consume:** one producer fills the topic with 6,000,000 (100 B) or
+  2,000,000 (1024 B) records. Then N consumers read it at the same time, each
+  in **its own consumer group**, and each reads the whole topic, so total
+  records read = N x topic records. Three repeats, fresh group names each time.
+- **Why not one shared consumer group:** with two
+  `kafka-consumer-perf-test.sh` processes in the same group, started together
+  behind the barrier, one Nomak member failed to join with
+  `IllegalStateException: ... insufficient bytes available to read assignment
+  from the sync-group response (actual byte size 0)`. On Jocko and Kafka both
+  members finished and each read about half the records, but one of the two
+  took about 20-23 s (fetch phase), against about 0.3 s for the other. Those
+  runs would measure group-join behaviour, not broker read throughput, so the
+  consume sweep uses separate groups. The Nomak shared-group failure is worth
+  investigating separately.
+- **Metrics:**
+  - *rec/s* is the sum of the per-process records/sec printed by the Kafka
+    tools (end-to-end `nMsg.sec` for consume).
+  - *wall rec/s* (produce) is total records divided by the span from the first
+    client's start to the last client's finish, timestamped inside the
+    container immediately before and after each tool, so it includes JVM
+    startup and shutdown.
+  - *Fetch rec/s* (consume) is the sum of per-process `fetch.nMsg.sec`.
+  - *Broker CPU%* and *load-gen CPU%* come from each container's cgroup
+    `cpu.stat` `usage_usec` over the run; 100% = one logical CPU.
+  - Every figure is the median of 3 repeats.
+- **Host:** AMD Ryzen 9 7950X, 16 cores / 32 threads, two CCDs, 61 GiB RAM;
+  Nomak built from `4c8e8d1` (Round 3) with `blood 0.0.22`; Jocko image
+  `nomak-bench-jocko:latest`; `apache/kafka:4.0.2`. Data directories are
+  tmpfs. The desktop was otherwise in normal desktop use; load average at the
+  start of cells ranged from about 2 to 21, mostly from the benchmark itself.
+
+### Results
+
+#### Produce: 100 B, acks=1
+
+| N | Nomak rec/s | Jocko rec/s | Kafka rec/s | Nomak wall rec/s | Jocko wall rec/s | Kafka wall rec/s | Broker CPU% (Nomak/Jocko/Kafka) | Load-gen CPU% (Nomak/Jocko/Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2,532,714 | 2,502,085 | 2,315,708 | 1,882,493 | 1,869,296 | 1,752,687 | 16 / 16 / 67 | 264 / 262 / 270 |
+| 2 | 4,447,010 | 4,457,674 | 3,906,999 | 3,367,049 | 3,356,312 | 3,031,690 | 26 / 28 / 74 | 577 / 563 / 551 |
+| 4 | 6,609,871 | 6,559,170 | 5,412,022 | 5,157,615 | 5,153,093 | 4,401,900 | 35 / 41 / 86 | 1012 / 1026 / 1017 |
+| 8 | 7,437,097 | 7,511,912 | 2,387,922 | 5,993,766 | 6,076,765 | 2,141,079 | 37 / 48 / 48 | 1348 / 1360 / 594 |
+
+#### Produce: 100 B, acks=all
+
+| N | Nomak rec/s | Jocko rec/s | Kafka rec/s | Nomak wall rec/s | Jocko wall rec/s | Kafka wall rec/s | Broker CPU% (Nomak/Jocko/Kafka) | Load-gen CPU% (Nomak/Jocko/Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2,443,992 | 2,445,984 | 2,314,815 | 1,833,028 | 1,832,045 | 1,752,996 | 16 / 15 / 52 | 295 / 292 / 288 |
+| 2 | 4,186,305 | 4,217,926 | 3,870,013 | 3,212,049 | 3,229,081 | 3,001,776 | 26 / 27 / 82 | 643 / 623 / 598 |
+| 4 | 5,887,509 | 6,032,614 | 5,218,754 | 4,700,283 | 4,778,303 | 4,271,399 | 33 / 39 / 98 | 1064 / 1049 / 1055 |
+| 8 | 6,663,305 | 6,680,902 | 3,009,953 | 5,574,634 | 5,561,040 | 2,736,175 | 36 / 46 / 61 | 1361 / 1379 / 874 |
+
+#### Produce: 1024 B, acks=1
+
+| N | Nomak rec/s | Jocko rec/s | Kafka rec/s | Nomak wall rec/s | Jocko wall rec/s | Kafka wall rec/s | Broker CPU% (Nomak/Jocko/Kafka) | Load-gen CPU% (Nomak/Jocko/Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 469,484 | 470,367 | 409,836 | 394,603 | 394,957 | 350,637 | 30 / 30 / 59 | 233 / 230 / 230 |
+| 2 | 865,146 | 859,154 | 394,599 | 728,906 | 718,431 | 362,799 | 50 / 52 / 52 | 497 / 493 / 293 |
+| 4 | 1,345,713 | 1,356,429 | 229,487 | 1,143,297 | 1,152,722 | 222,551 | 58 / 90 / 36 | 893 / 890 / 195 |
+| 8 | 1,563,205 | 1,683,318 | 301,135 | 1,378,237 | 1,454,402 | 292,203 | 60 / 120 / 58 | 1383 / 1320 / 320 |
+
+#### Produce: 1024 B, acks=all
+
+| N | Nomak rec/s | Jocko rec/s | Kafka rec/s | Nomak wall rec/s | Jocko wall rec/s | Kafka wall rec/s | Broker CPU% (Nomak/Jocko/Kafka) | Load-gen CPU% (Nomak/Jocko/Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 464,468 | 461,680 | 275,103 | 391,563 | 389,231 | 246,911 | 30 / 29 / 33 | 243 / 249 / 198 |
+| 2 | 838,760 | 841,574 | 254,226 | 709,766 | 712,451 | 240,794 | 50 / 52 / 41 | 548 / 537 / 205 |
+| 4 | 1,328,495 | 1,325,044 | 250,808 | 1,108,227 | 1,114,609 | 241,785 | 57 / 86 / 44 | 895 / 905 / 231 |
+| 8 | 1,478,862 | 1,604,839 | 388,721 | 1,292,363 | 1,402,712 | 374,033 | 60 / 115 / 75 | 1385 / 1338 / 425 |
+
+#### Consume: 100 B, acks=1
+
+| N | Nomak rec/s | Jocko rec/s | Kafka rec/s | Nomak fetch rec/s | Jocko fetch rec/s | Kafka fetch rec/s | Broker CPU% (Nomak/Jocko/Kafka) | Load-gen CPU% (Nomak/Jocko/Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6,976,744 | 6,849,315 | 6,550,218 | 8,510,638 | 8,287,293 | 8,086,253 | 2 / 2 / 9 | 224 / 178 / 173 |
+| 2 | 11,430,324 | 11,421,258 | 11,257,283 | 13,524,256 | 13,522,906 | 13,333,481 | 4 / 4 / 11 | 487 / 381 / 402 |
+| 4 | 13,984,107 | 14,332,529 | 14,365,351 | 15,725,500 | 16,160,438 | 16,233,975 | 6 / 7 / 18 | 937 / 784 / 762 |
+| 8 | 14,117,724 | 14,879,319 | 14,526,680 | 15,386,587 | 16,274,597 | 15,924,807 | 8 / 8 / 17 | 1306 / 1190 / 1176 |
+
+#### Consume: 100 B, acks=all
+
+| N | Nomak rec/s | Jocko rec/s | Kafka rec/s | Nomak fetch rec/s | Jocko fetch rec/s | Kafka fetch rec/s | Broker CPU% (Nomak/Jocko/Kafka) | Load-gen CPU% (Nomak/Jocko/Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6,726,457 | 6,936,416 | 6,696,429 | 8,130,081 | 8,415,147 | 8,141,113 | 2 / 2 / 5 | 217 / 173 / 182 |
+| 2 | 11,461,579 | 11,375,430 | 11,472,286 | 13,575,286 | 13,463,107 | 13,690,927 | 4 / 4 / 8 | 479 / 380 / 391 |
+| 4 | 13,920,550 | 14,261,060 | 14,350,879 | 15,657,116 | 16,070,520 | 16,248,171 | 6 / 7 / 11 | 923 / 758 / 790 |
+| 8 | 13,625,322 | 14,296,918 | 13,945,929 | 14,801,194 | 15,633,174 | 15,217,319 | 9 / 8 / 15 | 1304 / 1167 / 1117 |
+
+#### Consume: 1024 B, acks=1
+
+| N | Nomak rec/s | Jocko rec/s | Kafka rec/s | Nomak fetch rec/s | Jocko fetch rec/s | Kafka fetch rec/s | Broker CPU% (Nomak/Jocko/Kafka) | Load-gen CPU% (Nomak/Jocko/Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,654,260 | 1,715,266 | 1,627,339 | 1,902,950 | 1,970,443 | 1,867,414 | 6 / 5 / 10 | 180 / 151 / 166 |
+| 2 | 2,709,490 | 2,649,908 | 2,668,589 | 3,043,522 | 2,971,809 | 3,005,413 | 11 / 9 / 17 | 363 / 304 / 329 |
+| 4 | 3,429,839 | 3,524,975 | 3,463,018 | 3,736,719 | 3,851,452 | 3,782,427 | 18 / 16 / 33 | 725 / 658 / 727 |
+| 8 | 3,574,510 | 3,647,613 | 3,529,809 | 3,818,009 | 3,898,534 | 3,764,750 | 22 / 21 / 33 | 1230 / 1137 / 1232 |
+
+#### Consume: 1024 B, acks=all
+
+| N | Nomak rec/s | Jocko rec/s | Kafka rec/s | Nomak fetch rec/s | Jocko fetch rec/s | Kafka fetch rec/s | Broker CPU% (Nomak/Jocko/Kafka) | Load-gen CPU% (Nomak/Jocko/Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,665,279 | 1,710,864 | 1,643,385 | 1,904,762 | 1,968,504 | 1,886,792 | 6 / 6 / 9 | 190 / 153 / 171 |
+| 2 | 2,772,164 | 2,771,043 | 2,716,852 | 3,122,791 | 3,122,568 | 3,071,398 | 10 / 9 / 15 | 361 / 306 / 338 |
+| 4 | 3,564,566 | 3,545,480 | 3,474,190 | 3,893,478 | 3,871,490 | 3,786,944 | 17 / 16 / 25 | 703 / 628 / 757 |
+| 8 | 3,557,949 | 3,619,954 | 3,575,180 | 3,794,041 | 3,870,202 | 3,819,029 | 22 / 21 / 33 | 1222 / 1150 / 1243 |
+
+Consume aggregate wall-clock throughput (total records read by all consumers /
+first-start-to-last-finish span), median of 3, Nomak / Jocko / Kafka:
+
+| Size | acks | N=1 | N=2 | N=4 | N=8 |
+|---:|---|---|---|---|---|
+| 100 B | 1 | 3,530,770 / 2,723,144 / 2,665,216 | 6,211,005 / 4,915,614 / 4,923,411 | 8,797,129 / 7,528,373 / 7,540,465 | 9,837,188 / 9,205,816 / 8,886,802 |
+| 100 B | all | 3,485,634 / 2,724,623 / 2,694,004 | 6,200,156 / 4,938,907 / 4,952,704 | 8,739,027 / 7,504,846 / 7,543,218 | 9,620,358 / 9,103,632 / 8,976,092 |
+| 1024 B | 1 | 977,353 / 797,998 / 779,000 | 1,693,096 / 1,388,091 / 1,381,354 | 2,382,372 / 2,106,335 / 2,091,202 | 2,718,856 / 2,550,113 / 2,473,064 |
+| 1024 B | all | 985,179 / 798,160 / 786,609 | 1,725,074 / 1,419,729 / 1,407,607 | 2,448,679 / 2,124,410 / 2,108,623 | 2,707,606 / 2,534,087 / 2,509,622 |
+
+### Which side saturates
+
+- **Produce, Nomak and Jocko:** the load generators are the busiest side in
+  every cell. At N=8 their combined CPU is about 1,320-1,385% (of 1,600%
+  available on the client CCD). Nomak's single broker thread peaks at 60% of
+  one core (1024 B, N=8); Jocko's broker reaches 115-120%. Nomak and Jocko are
+  within about 2.5% of each other through N=4. At N=8, 1024 B, Jocko is ahead:
+  1,683,318 vs 1,563,205 rec/s at acks=1 (+7.7%) and 1,604,839 vs 1,478,862 at
+  acks=all (+8.5%). At N=8, 100 B, they are within about 1%.
+- **Produce, Kafka:** Kafka trails at every N and collapses at high N. At
+  1024 B its aggregate throughput does not grow with N (for example 409,836 at
+  N=1 and 301,135 at N=8, acks=1). Its clients slow down together, with average
+  produce latency of 670-1,150 ms per client at N=8, 1024 B, while Kafka's
+  broker CPU stays at 36-75% and its load generators at 195-425%. So neither
+  side is CPU-saturated; the limit shows up as broker-side latency. Kafka's
+  high-N produce repeats also vary widely (for example 1,994,200-3,314,672 at
+  100 B, acks=1, N=8), so treat its medians as rough.
+- **Consume:** all three brokers are close at every N, and throughput stops
+  growing between N=4 and N=8 (100 B: about 14M rec/s summed; 1024 B: about
+  3.5M). Broker CPU stays low (at most 33%), while load-generator CPU reaches
+  about 1,100-1,300% at N=8, so the consumers are the busy side. At N=8, 100 B,
+  Nomak is slightly behind Jocko (14,117,724 vs 14,879,319 at acks=1;
+  13,625,322 vs 14,296,918 at acks=all).
 
 ## Interpretation
 
