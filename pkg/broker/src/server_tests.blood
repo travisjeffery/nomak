@@ -456,7 +456,7 @@ test "loopback TCP end-to-end ApiVersions, CreateTopics, Metadata, Produce, List
                 defer handle.shutdown()
                 run_e2e_client(port)?
             }
-            let srv_res: Result<(), Error> = try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) } }
             let joined = std.tasks.Task.join(move client_task)
             match srv_res {
                 .Ok(_) => joined is .Ok(true)
@@ -484,7 +484,7 @@ test "loopback TCP handles fragmented frames, malformed peers, abrupt EOF, and c
                 defer handle.shutdown()
                 run_resilience_clients(port)?
             }
-            let srv_res: Result<(), Error> = try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) } }
             let joined = std.tasks.Task.join(move driver)
             match srv_res {
                 .Ok(_) => joined is .Ok(true)
@@ -513,7 +513,7 @@ test "loopback TCP server persists produced records across real-disk restart" {
                 defer h1.shutdown()
                 run_restart_producer(port1)?
             }
-            let srv_res: Result<(), Error> = try { Server.run(move s1)?; .Ok(()) } catch { e => .Err(e) }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move s1)?; .Ok(()) } catch { e => .Err(e) } }
             let joined = std.tasks.Task.join(move client)
             match srv_res {
                 .Ok(_) => joined is .Ok(true)
@@ -531,7 +531,7 @@ test "loopback TCP server persists produced records across real-disk restart" {
                 defer h2.shutdown()
                 run_restart_consumer(port2)?
             }
-            let srv_res: Result<(), Error> = try { Server.run(move s2)?; .Ok(()) } catch { e => .Err(e) }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move s2)?; .Ok(()) } catch { e => .Err(e) } }
             let joined = std.tasks.Task.join(move client)
             match srv_res {
                 .Ok(_) => joined is .Ok(true)

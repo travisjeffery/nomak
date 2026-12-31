@@ -8,6 +8,7 @@ priv const POLL_SLICE_NS: u64 = 25_000_000u64
 priv const READ_CHUNK_BYTES: u64 = 65_536u64
 priv const RX_COMPACT_POS: u64 = 32_768u64
 priv const RX_COMPACT_MAX_TAIL: u64 = 16_384u64
+priv const TX_FLUSH_BYTES: u64 = 65_536u64
 priv const MAX_RECV_ITERS_PER_EVENT: u64 = 8u64
 priv const GROUP_EXPIRE_INTERVAL_MS: i64 = 25
 
@@ -21,6 +22,7 @@ priv linear struct Conn {
     tx_items: Vec<TxChunk>
     tx_head: u64
     dirty_sync: Vec<(u64, u64)>
+    scratch_parts: Vec<ProducePartSpan>
     wants_write: bool
     read_eof: bool
     closed: bool
@@ -338,6 +340,7 @@ priv fn accept_pending(
                         tx_items: Vec.with_capacity<TxChunk>(8),
                         tx_head: 0,
                         dirty_sync: Vec.with_capacity<(u64, u64)>(8),
+                        scratch_parts: Vec.with_capacity<ProducePartSpan>(8),
                         wants_write: false,
                         read_eof: false,
                         closed: false,
@@ -349,14 +352,34 @@ priv fn accept_pending(
     }
 }
 
+priv fn flush_conn_dirty_sync(mut conn: Conn, broker: Broker) needs { std.sys.Fs } {
+    if !conn.dirty_sync.is_empty() && !conn.closed {
+        let sync_res: Result<(), Error> = try {
+            broker.sync_dirty_partitions(conn.dirty_sync)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        conn.dirty_sync.clear()
+        if sync_res is .Err(_) {
+            conn.closed = true
+            conn.tx_items.clear()
+            conn.tx_head = 0
+            conn.tx_buf.clear()
+        }
+    } else if conn.closed {
+        conn.dirty_sync.clear()
+    }
+}
+
 priv fn drain_conn_frames(
     mut conn: Conn,
     mut broker: Broker,
     max_frame_size: u64,
     now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { std.sys.Fs } {
-    conn.dirty_sync.clear()
+    defer_batch_sync: bool,
+) needs { std.sys.Fs, NativeCrc } {
     let processed: u64 = 0
     while !conn.closed && conn.rx_pos < conn.rx.len() {
         let rx_base: u64 = conn.rx_pos
@@ -369,7 +392,7 @@ priv fn drain_conn_frames(
             .Ok(.Incomplete { .. }) => break
             .Ok(.Complete { payload_start, payload_end, next_pos }) => {
                 let has_more_rx: bool = rx_base + next_pos < conn.rx.len()
-                let defer_sync: bool = has_more_rx || !conn.dirty_sync.is_empty()
+                let defer_sync: bool = defer_batch_sync || has_more_rx || !conn.dirty_sync.is_empty()
                 let outcome: StreamFrameOutcome = broker.process_frame_payload_stream(
                     mut conn.rx,
                     rx_base + payload_start,
@@ -380,6 +403,7 @@ priv fn drain_conn_frames(
                     conn.tx_head,
                     defer_sync,
                     mut conn.dirty_sync,
+                    mut conn.scratch_parts,
                 )
                 conn.rx_pos = rx_base + next_pos
                 match outcome {
@@ -401,21 +425,8 @@ priv fn drain_conn_frames(
     }
     atomic_add(total_requests, processed)
 
-    // Strictly sync every dirty acks=all partition before any response bytes leave the socket.
-    if !conn.dirty_sync.is_empty() && !conn.closed {
-        let sync_res: Result<(), Error> = try {
-            broker.sync_dirty_partitions(conn.dirty_sync)?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-        conn.dirty_sync.clear()
-        if sync_res is .Err(_) {
-            conn.closed = true
-            conn.tx_items.clear()
-            conn.tx_head = 0
-            conn.tx_buf.clear()
-        }
+    if !defer_batch_sync || conn.closed {
+        flush_conn_dirty_sync(mut conn, broker)
     }
 
     let rx_len: u64 = conn.rx.len()
@@ -528,7 +539,7 @@ priv fn service_conn_event(
     max_frame_size: u64,
     now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, NativeCrc } {
     if ev.error {
         conn.closed = true
         return
@@ -548,12 +559,19 @@ priv fn service_conn_event(
                     conn.read_eof = true
                     break
                 }
-                .Ok(_) => {
-                    drain_conn_frames(mut conn, mut broker, max_frame_size, now_ms, total_requests)
-                    if !conn.closed && conn_has_pending_tx(conn) {
-                        flush_conn_tx(mut conn, broker)
-                    }
+                .Ok(got) => {
+                    let more_likely: bool = got >= READ_CHUNK_BYTES && recv_iters < MAX_RECV_ITERS_PER_EVENT
+                    drain_conn_frames(mut conn, mut broker, max_frame_size, now_ms, total_requests, more_likely)
                     if conn.closed {
+                        break
+                    }
+                    if !more_likely || conn.tx_buf.len() >= TX_FLUSH_BYTES {
+                        flush_conn_dirty_sync(mut conn, broker)
+                        if !conn.closed && conn_has_pending_tx(conn) {
+                            flush_conn_tx(mut conn, broker)
+                        }
+                    }
+                    if !more_likely {
                         break
                     }
                 }
@@ -566,6 +584,7 @@ priv fn service_conn_event(
         }
     }
 
+    flush_conn_dirty_sync(mut conn, broker)
     if !conn.closed && conn_has_pending_tx(conn) {
         flush_conn_tx(mut conn, broker)
     }
@@ -627,7 +646,7 @@ priv fn sweep_closed_conns(
 ///
 /// Deterministically closes all client connections, the listener socket, the poller, and every
 /// partition `CommitLog` before returning.
-pub fn Server.run(move s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn Server.run(move s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, NativeCrc } fails { Error } {
     Server.run_until(move s, .None) { false }?
 }
 
@@ -638,7 +657,7 @@ pub fn Server.run_until(
     move s: Server,
     wake_fd: Option<std.os.BorrowedFd>,
     should_stop: || -> bool from { should_stop },
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, NativeCrc } fails { Error } {
     let Server { broker, listener, poller, stopped, active_conns, total_requests, .. } = move s
     let max_frame_size: u64 = broker.config().max_frame_size
     let conns: Vec<Conn> = Vec.new_linear<Conn>()
@@ -664,7 +683,18 @@ pub fn Server.run_until(
         }
     }
 
-    while fatal_err is .None && !is_atomic_true(stopped) && !should_stop() {
+    let has_wake_fd: bool = wake_fd is .Some(_)
+    let check_stop: bool = !has_wake_fd
+    let stop_requested: bool = false
+
+    while fatal_err is .None && !is_atomic_true(stopped) && !stop_requested {
+        if check_stop {
+            if should_stop() {
+                stop_requested = true
+                break
+            }
+            check_stop = !has_wake_fd
+        }
         let wait_res: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(POLL_SLICE_NS))?)
         } catch {
@@ -677,11 +707,15 @@ pub fn Server.run_until(
                 break
             }
         }
+        if events.is_empty() {
+            check_stop = true
+        }
 
         let now_ms: i64 = (std.sys.Clock.now() / 1_000_000u64).to_i64()
         if now_ms >= next_expire_ms {
             let _ = broker.expire_group_members(now_ms)
             next_expire_ms = now_ms + GROUP_EXPIRE_INTERVAL_MS
+            check_stop = true
         }
 
         let any_closed: bool = false
@@ -690,9 +724,11 @@ pub fn Server.run_until(
             let tok: u64 = ev.token.raw
             if tok == LISTENER_TOKEN {
                 accept_pending(listener, mut poller, mut conns, mut next_token, active_conns)
-            } else if tok == WAKER_TOKEN || tok == EXTRA_WAKE_TOKEN {
-                // Loop condition re-checks `stopped` and `should_stop()`.
+            } else if tok == WAKER_TOKEN {
+                // Loop condition re-checks `stopped`.
                 ()
+            } else if tok == EXTRA_WAKE_TOKEN {
+                check_stop = true
             } else if find_conn_index(conns, tok) is .Some(idx) {
                 service_conn_event(
                     mut conns[idx],

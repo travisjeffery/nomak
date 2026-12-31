@@ -311,7 +311,7 @@ priv fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sy
     let _ = res
 }
 
-priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, nomak.broker.Error } {
+priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, nomak.broker.NativeCrc } fails { std.sys.IoError, nomak.broker.Error } {
     let cfg: nomak.broker.Config = parse_serve_config(serve_args)?
     let watcher: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer close_signal_watcher_quiet(move watcher)
@@ -385,7 +385,7 @@ priv fn format_bases(bases: Vec<u64>) -> str {
     out
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, nomak.storage.Error, nomak.broker.Error } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, nomak.broker.NativeCrc } fails { std.sys.IoError, nomak.storage.Error, nomak.broker.Error } {
     if args.is_empty() || args[0] == "demo" {
         print_line(run_demo()?)?
         return 0
@@ -455,7 +455,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
     let args: Vec<str> = std.os.args()
     try {
-        dispatch(args)?
+        provide { nomak.broker.NativeCrc } {
+            dispatch(args)?
+        }
     } catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("nomak io error ($kind) on $path")
