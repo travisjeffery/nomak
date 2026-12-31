@@ -9,6 +9,6 @@ Package {
     deps: [
         Dep { name: "nomak.storage", caps: [.Fs] }
         Dep { name: "nomak.raft", caps: [.Fs] }
-        Dep { name: "nomak.broker", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "nomak.broker", caps: [.Clock, .Fs, .Net], allow_ffi: true }
     ]
 }

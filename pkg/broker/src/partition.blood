@@ -527,128 +527,116 @@ priv fn map_batch_protocol_error(e: nomak.protocol.Error) -> nomak.protocol.Erro
     }
 }
 
-/// Validates, assigns contiguous Kafka base offsets, patches in place inside `raw_buf[start..end]`,
-/// and persists one or more concatenated RecordBatch v2 frames into this partition's active segment
-/// log without allocating or copying payload bytes.
-pub fn Partition.append_batches_in_place(
+priv fn Partition.append_single_validated(
     mut p: Partition,
     mut raw_buf: std.bytes.Bytes,
     start: u64,
     end: u64,
+    first_hdr: nomak.protocol.RecordBatchHeader,
     leader_epoch: i32,
     sync: bool,
 ) -> PartitionAppendOutcome needs { std.sys.Fs } {
-    if end <= start {
-        return PartitionAppendOutcome.Ok {
-            base_offset: p.next_offset,
-            log_start_offset: p.log_start_offset,
-        }
-    }
-
-    // Fast path for a single RecordBatch v2 (the common Produce case): avoids Vec allocation.
     let raw_len: u64 = end - start
-    let first_hdr: nomak.protocol.RecordBatchHeader = try {
-        nomak.protocol.decode_record_batch_header(raw_buf.view_range(start, end), 0, true)?
-    } catch {
-        e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
-    }
     let max_rec: u64 = p.storage_cfg.max_record_bytes
-    if first_hdr.total_len() == raw_len {
-        if first_hdr.records_count <= 0 {
-            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.InvalidRecord }
-        }
-        if raw_len > max_rec {
-            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.MessageTooLarge }
-        }
-        let assign_offset: i64 = p.next_offset
-        raw_buf.put_u64_be(start, assign_offset.to_u64())
-        raw_buf.put_u32_be(start + 12, leader_epoch.to_u32())
+    if first_hdr.records_count <= 0 {
+        return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.InvalidRecord }
+    }
+    if raw_len > max_rec {
+        return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.MessageTooLarge }
+    }
+    let assign_offset: i64 = p.next_offset
+    raw_buf.put_u64_be(start, assign_offset.to_u64())
+    raw_buf.put_u32_be(start + 12, leader_epoch.to_u32())
 
-        let last_seg_idx: u64 = p.segments.len() - 1
-        let seg_max: u64 = p.storage_cfg.segment_max_bytes
-        if p.segments[last_seg_idx].size_bytes > 0 && p.segments[last_seg_idx].size_bytes + raw_len > seg_max {
-            let roll_res: Result<PartitionSegment, Error> = try {
-                p.segments[last_seg_idx].sync_all()?
-                let next_base: u64 = p.next_offset.to_u64()
-                let empty_batches: Vec<BatchIndexEntry> = []
-                .Ok(PartitionSegment.open_and_recover(p.dir, next_base, p.segments.len(), p.storage_cfg, mut empty_batches)?)
-            } catch {
-                e => .Err(e)
+    let last_seg_idx: u64 = p.segments.len() - 1
+    let seg_max: u64 = p.storage_cfg.segment_max_bytes
+    if p.segments[last_seg_idx].size_bytes > 0 && p.segments[last_seg_idx].size_bytes + raw_len > seg_max {
+        let roll_res: Result<PartitionSegment, Error> = try {
+            p.segments[last_seg_idx].sync_all()?
+            let next_base: u64 = p.next_offset.to_u64()
+            let empty_batches: Vec<BatchIndexEntry> = []
+            .Ok(PartitionSegment.open_and_recover(p.dir, next_base, p.segments.len(), p.storage_cfg, mut empty_batches)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move roll_res {
+            .Ok(fresh) => {
+                p.segments.push_linear(move fresh)
+                last_seg_idx = p.segments.len() - 1
             }
-            match move roll_res {
-                .Ok(fresh) => {
-                    p.segments.push_linear(move fresh)
-                    last_seg_idx = p.segments.len() - 1
-                }
-                .Err(_) => {
-                    return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
-                }
+            .Err(_) => {
+                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
             }
         }
+    }
 
-        let write_pos: u64 = p.segments[last_seg_idx].size_bytes
-        let write_res: Result<(), Error> = try {
-            p.segments[last_seg_idx].append_log_bytes(write_pos, raw_buf.view_range(start, end))?
+    let write_pos: u64 = p.segments[last_seg_idx].size_bytes
+    let write_res: Result<(), Error> = try {
+        p.segments[last_seg_idx].append_log_bytes(write_pos, raw_buf.view_range(start, end))?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if write_res is .Err(_) {
+        return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+    }
+
+    if write_pos == 0 || p.segments[last_seg_idx].bytes_since_last_index >= p.storage_cfg.index_interval_bytes {
+        let idx_res: Result<(), Error> = try {
+            p.segments[last_seg_idx].record_index_entry(assign_offset.to_u64(), write_pos)?
             .Ok(())
         } catch {
             e => .Err(e)
         }
-        if write_res is .Err(_) {
+        if idx_res is .Err(_) {
+            p.segments[last_seg_idx].cursor_at_eof = false
             return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
         }
-
-        if write_pos == 0 || p.segments[last_seg_idx].bytes_since_last_index >= p.storage_cfg.index_interval_bytes {
-            let idx_res: Result<(), Error> = try {
-                p.segments[last_seg_idx].record_index_entry(assign_offset.to_u64(), write_pos)?
-                .Ok(())
-            } catch {
-                e => .Err(e)
-            }
-            if idx_res is .Err(_) {
-                p.segments[last_seg_idx].cursor_at_eof = false
-                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
-            }
-            p.segments[last_seg_idx].bytes_since_last_index = 0
-        }
-
-        let last_offset: i64 = assign_offset + first_hdr.last_offset_delta.to_i64()
-        p.batches.push(BatchIndexEntry {
-            segment_idx: last_seg_idx,
-            file_pos: write_pos,
-            base_offset: assign_offset,
-            last_offset,
-            base_timestamp: first_hdr.base_timestamp,
-            max_timestamp: first_hdr.max_timestamp,
-            size_bytes: raw_len,
-        })
-        p.segments[last_seg_idx].size_bytes = write_pos + raw_len
-        p.segments[last_seg_idx].bytes_since_last_index += raw_len
-        p.next_offset = last_offset + 1
-        p.segments[last_seg_idx].next_offset = p.next_offset.to_u64()
-
-        if sync || p.storage_cfg.sync_on_append {
-            let sync_res: Result<(), Error> = try {
-                p.segments[last_seg_idx].sync_log()?
-                .Ok(())
-            } catch {
-                e => .Err(e)
-            }
-            if sync_res is .Err(_) {
-                return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
-            }
-        }
-        return PartitionAppendOutcome.Ok {
-            base_offset: assign_offset,
-            log_start_offset: p.log_start_offset,
-        }
+        p.segments[last_seg_idx].bytes_since_last_index = 0
     }
 
-    let headers: Vec<nomak.protocol.RecordBatchHeader> = try {
-        nomak.protocol.validate_record_batches(raw_buf.view_range(start, end))?
-    } catch {
-        e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
-    }
+    let last_offset: i64 = assign_offset + first_hdr.last_offset_delta.to_i64()
+    p.batches.push(BatchIndexEntry {
+        segment_idx: last_seg_idx,
+        file_pos: write_pos,
+        base_offset: assign_offset,
+        last_offset,
+        base_timestamp: first_hdr.base_timestamp,
+        max_timestamp: first_hdr.max_timestamp,
+        size_bytes: raw_len,
+    })
+    p.segments[last_seg_idx].size_bytes = write_pos + raw_len
+    p.segments[last_seg_idx].bytes_since_last_index += raw_len
+    p.next_offset = last_offset + 1
+    p.segments[last_seg_idx].next_offset = p.next_offset.to_u64()
 
+    if sync || p.storage_cfg.sync_on_append {
+        let sync_res: Result<(), Error> = try {
+            p.segments[last_seg_idx].sync_log()?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if sync_res is .Err(_) {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+        }
+    }
+    PartitionAppendOutcome.Ok {
+        base_offset: assign_offset,
+        log_start_offset: p.log_start_offset,
+    }
+}
+
+priv fn Partition.append_multi_validated(
+    mut p: Partition,
+    mut raw_buf: std.bytes.Bytes,
+    start: u64,
+    end: u64,
+    headers: Vec<nomak.protocol.RecordBatchHeader>,
+    leader_epoch: i32,
+    sync: bool,
+) -> PartitionAppendOutcome needs { std.sys.Fs } {
+    let max_rec: u64 = p.storage_cfg.max_record_bytes
     for i in 0..headers.len() {
         if headers[i].records_count <= 0 {
             return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.InvalidRecord }
@@ -701,7 +689,7 @@ pub fn Partition.append_batches_in_place(
             }
         }
 
-        // Coalesce as many consecutive batches as fit in the active segment into one write_at syscall.
+        // Coalesce as many consecutive batches as fit in the active segment into one write_all syscall.
         let run_start_batch: u64 = batch_idx
         let run_start_byte: u64 = byte_pos
         let run_bytes: u64 = first_blen
@@ -785,6 +773,103 @@ pub fn Partition.append_batches_in_place(
         base_offset: first_base,
         log_start_offset: p.log_start_offset,
     }
+}
+
+priv fn validate_batch_crc_hw(
+    raw: [u8],
+    at: u64,
+    hdr: nomak.protocol.RecordBatchHeader,
+) -> bool needs { NativeCrc } {
+    let crc_start: u64 = at + nomak.protocol.RECORD_BATCH_ATTRIBUTES_OFFSET
+    let crc_end: u64 = at + hdr.total_len()
+    fast_crc32c(raw[crc_start..crc_end]) == hdr.crc
+}
+
+/// Hardware-CRC-32C variant of [[Partition.append_batches_in_place]] used on the TCP server hot path.
+/// Identical framing, validation, durability, and offset-assignment semantics; verifies each batch's
+/// Castagnoli CRC-32C via [[fast_crc32c]].
+pub fn Partition.append_batches_in_place_hw(
+    mut p: Partition,
+    mut raw_buf: std.bytes.Bytes,
+    start: u64,
+    end: u64,
+    leader_epoch: i32,
+    sync: bool,
+) -> PartitionAppendOutcome needs { std.sys.Fs, NativeCrc } {
+    if end <= start {
+        return PartitionAppendOutcome.Ok {
+            base_offset: p.next_offset,
+            log_start_offset: p.log_start_offset,
+        }
+    }
+
+    let raw_len: u64 = end - start
+    let first_hdr: nomak.protocol.RecordBatchHeader = try {
+        nomak.protocol.decode_record_batch_header(raw_buf.view_range(start, end), 0, false)?
+    } catch {
+        e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
+    }
+    if !validate_batch_crc_hw(raw_buf.view_range(start, end), 0, first_hdr) {
+        return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.CorruptMessage }
+    }
+    if first_hdr.total_len() == raw_len {
+        return p.append_single_validated(mut raw_buf, start, end, first_hdr, leader_epoch, sync)
+    }
+
+    let headers: Vec<nomak.protocol.RecordBatchHeader> = []
+    headers.push(first_hdr)
+    let pos: u64 = first_hdr.total_len()
+    let view: [u8] = raw_buf.view_range(start, end)
+    while pos < raw_len {
+        let hdr: nomak.protocol.RecordBatchHeader = try {
+            nomak.protocol.decode_record_batch_header(view, pos, false)?
+        } catch {
+            e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
+        }
+        if !validate_batch_crc_hw(view, pos, hdr) {
+            return PartitionAppendOutcome.Err { error_code: nomak.protocol.ErrorCode.CorruptMessage }
+        }
+        headers.push(hdr)
+        pos += hdr.total_len()
+    }
+    p.append_multi_validated(mut raw_buf, start, end, headers, leader_epoch, sync)
+}
+
+/// Validates, assigns contiguous Kafka base offsets, patches in place inside `raw_buf[start..end]`,
+/// and persists one or more concatenated RecordBatch v2 frames into this partition's active segment
+/// log without allocating or copying payload bytes.
+pub fn Partition.append_batches_in_place(
+    mut p: Partition,
+    mut raw_buf: std.bytes.Bytes,
+    start: u64,
+    end: u64,
+    leader_epoch: i32,
+    sync: bool,
+) -> PartitionAppendOutcome needs { std.sys.Fs } {
+    if end <= start {
+        return PartitionAppendOutcome.Ok {
+            base_offset: p.next_offset,
+            log_start_offset: p.log_start_offset,
+        }
+    }
+
+    // Fast path for a single RecordBatch v2 (the common Produce case): avoids Vec allocation.
+    let raw_len: u64 = end - start
+    let first_hdr: nomak.protocol.RecordBatchHeader = try {
+        nomak.protocol.decode_record_batch_header(raw_buf.view_range(start, end), 0, true)?
+    } catch {
+        e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
+    }
+    if first_hdr.total_len() == raw_len {
+        return p.append_single_validated(mut raw_buf, start, end, first_hdr, leader_epoch, sync)
+    }
+
+    let headers: Vec<nomak.protocol.RecordBatchHeader> = try {
+        nomak.protocol.validate_record_batches(raw_buf.view_range(start, end))?
+    } catch {
+        e => return PartitionAppendOutcome.Err { error_code: map_batch_protocol_error(e) }
+    }
+    p.append_multi_validated(mut raw_buf, start, end, headers, leader_epoch, sync)
 }
 
 /// Validates, assigns contiguous Kafka base offsets, patches in place, and persists one or more

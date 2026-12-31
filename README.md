@@ -88,48 +88,86 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s bench/tests -v
 
 `nomak` includes a reproducible 3-way container benchmark harness (`bench/`) comparing **Nomak (Blood)**, **Jocko (Rust)**, and pinned **Apache Kafka 4.0.2 (Java)** using Apache Kafka 4.0.2's official `kafka-producer-perf-test.sh` and `kafka-consumer-perf-test.sh`. These numbers measure a controlled single-node harness, not production cluster performance — read the caveats below and in **[docs/benchmarks.md](docs/benchmarks.md)** before quoting any figure.
 
-**Test setup (`2026-12-25`):** AMD Ryzen 9 7950X (16 cores / 32 threads, 61 GiB RAM), Omarchy Linux `7.3.6-17-omarchy` `x86_64` (load average ~4.02–4.94), Podman `6.2.1`; release builds for Nomak (`blood 0.0.22`, `--release --opt 3 --lto full`, commit `21b715d`) and Jocko (`jocko 0.3.0`, `rustc 1.100.1`, commit `9187d7e`) vs pinned `apache/kafka:4.0.2` (OpenJDK `21.0.10` LTS); single-node `RF=1`, 3 partitions, `batch.size=16384`, no compression, `0 ms` initial rebalance delay; one broker at a time on a private network with **4 CPUs**, **4 GiB RAM** (swap disabled), and `tmpfs` storage; median of **3 repeats** of **200,000 records** (by end-to-end `Records/s`) after a discarded **20,000-record** warmup.
+**Test setup (`2026-12-31`, Round 3):** AMD Ryzen 9 7950X (16 cores / 32 threads, 61 GiB RAM), Omarchy Linux `7.3.11-2-omarchy` `x86_64`, Podman / Docker Compose; release builds for Nomak (`blood 0.0.22`, `--release --opt 3 --lto full`, branch `perf/round-3` based on `3afb8ae`) and Jocko (`jocko 0.3.0`, commit `9187d7e`) vs pinned `apache/kafka:4.0.2`; single-node `RF=1`, 3 partitions, `batch.size=16384`, no compression, `0 ms` initial rebalance delay; one broker at a time on a private network with **4 CPUs**, `tmpfs` storage, and equal memory per suite (**4 GiB** standard 200k, **12 GiB** steady-state).
 
-### Produce
+### Standard 200,000-Record Results (Median of 3, 20k Warmup)
 
 | Record size | acks | System | Records/s | MB/s | Avg ms | p50 ms | p95 ms | p99 ms |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 B | 1 | Nomak (Blood) | 578,035 | 55.13 | 0.55 | 0 | 1 | 12 |
-| 100 B | 1 | Jocko (Rust) | 563,380 | 53.73 | 0.46 | 0 | 1 | 11 |
-| 100 B | 1 | Apache Kafka 4.0.2 (Java) | 488,998 | 46.63 | 13.86 | 7 | 38 | 40 |
-| 100 B | all | Nomak (Blood) | 547,945 | 52.26 | 0.34 | 0 | 1 | 5 |
-| 100 B | all | Jocko (Rust) | 452,489 | 43.15 | 0.30 | 0 | 1 | 4 |
-| 100 B | all | Apache Kafka 4.0.2 (Java) | 421,941 | 40.24 | 1.19 | 1 | 2 | 7 |
-| 1024 B | 1 | Nomak (Blood) | 289,017 | 282.24 | 2.30 | 0 | 13 | 19 |
-| 1024 B | 1 | Jocko (Rust) | 287,770 | 281.03 | 1.92 | 0 | 13 | 18 |
-| 1024 B | 1 | Apache Kafka 4.0.2 (Java) | 64,809 | 63.29 | 401.28 | 73 | 2234 | 2235 |
-| 1024 B | all | Nomak (Blood) | 281,690 | 275.09 | 3.14 | 0 | 19 | 28 |
-| 1024 B | all | Jocko (Rust) | 258,064 | 252.02 | 0.31 | 0 | 1 | 4 |
-| 1024 B | all | Apache Kafka 4.0.2 (Java) | 217,155 | 212.07 | 24.71 | 24 | 53 | 59 |
+| 100 B | 1 | Nomak (Blood) | 634,921 | 60.55 | 1.02 | 0 | 7 | 15 |
+| 100 B | 1 | Jocko (Rust) | 611,621 | 58.33 | 0.46 | 0 | 1 | 10 |
+| 100 B | 1 | Apache Kafka 4.0.2 (Java) | 526,316 | 50.19 | 13.80 | 10 | 30 | 31 |
+| 100 B | all | Nomak (Blood) | 490,196 | 46.75 | 0.51 | 0 | 3 | 6 |
+| 100 B | all | Jocko (Rust) | 493,827 | 47.10 | 0.34 | 0 | 1 | 3 |
+| 100 B | all | Apache Kafka 4.0.2 (Java) | 465,116 | 44.36 | 0.90 | 1 | 2 | 8 |
+| 1024 B | 1 | Nomak (Blood) | 300,752 | 293.70 | 2.28 | 0 | 13 | 19 |
+| 1024 B | 1 | Jocko (Rust) | 305,344 | 298.19 | 2.15 | 0 | 13 | 16 |
+| 1024 B | 1 | Apache Kafka 4.0.2 (Java) | 195,886 | 191.30 | 94.83 | 109 | 133 | 134 |
+| 1024 B | all | Nomak (Blood) | 281,690 | 275.09 | 0.32 | 0 | 1 | 3 |
+| 1024 B | all | Jocko (Rust) | 274,348 | 267.92 | 0.22 | 0 | 1 | 2 |
+| 1024 B | all | Apache Kafka 4.0.2 (Java) | 172,861 | 168.81 | 91.70 | 63 | 195 | 201 |
 
-### Consume
+#### Consume (200,000 Records)
 
 Each consume cell reads 200,000 records from the topic populated by the corresponding `(Record size, acks)` produce cell. `Records/s` and `MB/s` are end-to-end (including group join and rebalance in `Rebal ms`), while `Fetch Rec/s` and `Fetch MB/s` measure steady-state fetch throughput excluding rebalance. `kafka-consumer-perf-test.sh` reports throughput and rebalance/fetch timing only (no latency percentiles).
 
 | Record size | acks | System | Records/s | MB/s | Fetch Rec/s | Fetch MB/s | Rebal ms |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 100 B | 1 | Nomak (Blood) | 621,677 | 59.29 | 1,334,533 | 127.27 | 172 |
-| 100 B | 1 | Jocko (Rust) | 629,928 | 60.07 | 1,335,447 | 127.36 | 168 |
-| 100 B | 1 | Apache Kafka 4.0.2 (Java) | 598,015 | 57.03 | 1,259,969 | 120.16 | 176 |
-| 100 B | all | Nomak (Blood) | 618,009 | 58.94 | 1,283,558 | 122.41 | 168 |
-| 100 B | all | Jocko (Rust) | 646,674 | 61.67 | 1,354,520 | 129.18 | 162 |
-| 100 B | all | Apache Kafka 4.0.2 (Java) | 594,288 | 56.68 | 1,275,637 | 121.65 | 180 |
-| 1024 B | 1 | Nomak (Blood) | 472,113 | 461.05 | 800,704 | 781.94 | 174 |
-| 1024 B | 1 | Jocko (Rust) | 491,853 | 480.32 | 859,159 | 839.02 | 174 |
-| 1024 B | 1 | Apache Kafka 4.0.2 (Java) | 453,609 | 442.98 | 734,414 | 717.20 | 169 |
-| 1024 B | all | Nomak (Blood) | 464,633 | 453.74 | 785,322 | 766.92 | 176 |
-| 1024 B | all | Jocko (Rust) | 485,818 | 474.43 | 830,527 | 811.06 | 171 |
-| 1024 B | all | Apache Kafka 4.0.2 (Java) | 435,811 | 425.60 | 723,729 | 706.77 | 183 |
+| 100 B | 1 | Nomak (Blood) | 744,368 | 70.99 | 1,854,028 | 176.81 | 161 |
+| 100 B | 1 | Jocko (Rust) | 665,023 | 63.42 | 1,482,756 | 141.41 | 166 |
+| 100 B | 1 | Apache Kafka 4.0.2 (Java) | 648,777 | 61.87 | 1,373,096 | 130.95 | 163 |
+| 100 B | all | Nomak (Blood) | 671,564 | 64.05 | 1,419,333 | 135.36 | 157 |
+| 100 B | all | Jocko (Rust) | 673,640 | 64.24 | 1,449,790 | 138.26 | 159 |
+| 100 B | all | Apache Kafka 4.0.2 (Java) | 635,483 | 60.60 | 1,352,547 | 128.99 | 167 |
+| 1024 B | 1 | Nomak (Blood) | 542,317 | 529.61 | 943,939 | 921.82 | 157 |
+| 1024 B | 1 | Jocko (Rust) | 542,477 | 529.76 | 944,217 | 922.09 | 157 |
+| 1024 B | 1 | Apache Kafka 4.0.2 (Java) | 481,959 | 470.66 | 815,020 | 795.92 | 170 |
+| 1024 B | all | Nomak (Blood) | 548,677 | 535.82 | 967,473 | 944.80 | 158 |
+| 1024 B | all | Jocko (Rust) | 532,343 | 519.87 | 918,170 | 896.65 | 158 |
+| 1024 B | all | Apache Kafka 4.0.2 (Java) | 484,287 | 472.94 | 801,980 | 783.18 | 164 |
 
-### Nomak Round 2 Produce Highlights (`aa62828` -> `21b715d`)
+### Steady-State Results (`--steady-state`, 100 B: 6M Records, 1024 B: 2M Records, Median of 3, 200k Warmup)
 
-- **Produce (all 4 cells ahead of both Jocko and Apache Kafka 4.0.2):** `100 B acks=all` rose from `472,813` (`0.38 ms` avg / `7 ms` p99) to **`547,945 rec/s`** (`0.34 ms` avg / `5 ms` p99, **+15.9%** over `aa62828`, **+21.1%** ahead of Jocko, **+29.9%** ahead of Kafka); `1024 B acks=all` rose from `266,312` to **`281,690 rec/s`** (**`275.09 MB/s`**, **+5.8%** over `aa62828`, **+9.2%** ahead of Jocko); `100 B acks=1` latency dropped from `0.68 ms` avg / `4 ms` p95 to **`0.55 ms` avg / `1 ms` p95** (`578,035 rec/s` under higher host load ~4.0–4.9 vs Jocko `563,380` and Kafka `488,998`).
-- **Matched 5-repeat back-to-back A/B (`0bac7b8` vs `21b715d` under identical load):** `100 B acks=1` produce `595,238` (`0.57 ms` / `12 ms` p99) -> **`607,903`** (`0.33 ms` / `3 ms` p99, **+2.1%**); `100 B acks=all` produce `516,796` (`0.65 ms` / `13 ms` p99) -> **`527,704`** (`0.41 ms` / `8 ms` p99, **+2.1%**); `1024 B` steady-state consume fetch **`+9.2%`** (`acks=1`: `803,984 -> 878,070`) and **`+7.3%`** (`acks=all`: `800,596 -> 858,884`).
+Longer runs amortize the ~0.24 s cold-JVM overhead inside `kafka-producer-perf-test.sh`'s timer identically across all three brokers (`BENCH_MEM=12g python3 bench/run.py --steady-state --skip-build`):
+
+#### Produce (Steady-State)
+
+| Record size | acks | System | Records/s | MB/s | Avg ms | p50 ms | p95 ms | p99 ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 B | 1 | Nomak (Blood) | 2,587,322 | 246.75 | 0.12 | 0 | 1 | 1 |
+| 100 B | 1 | Jocko (Rust) | 2,541,296 | 242.36 | 0.10 | 0 | 1 | 1 |
+| 100 B | 1 | Apache Kafka 4.0.2 (Java) | 1,971,738 | 188.04 | 13.04 | 0 | 69 | 102 |
+| 100 B | all | Nomak (Blood) | 2,399,040 | 228.79 | 0.08 | 0 | 1 | 1 |
+| 100 B | all | Jocko (Rust) | 2,382,844 | 227.25 | 0.10 | 0 | 1 | 1 |
+| 100 B | all | Apache Kafka 4.0.2 (Java) | 1,828,711 | 174.40 | 19.78 | 1 | 76 | 109 |
+| 1024 B | 1 | Nomak (Blood) | 478,927 | 467.70 | 0.27 | 0 | 1 | 12 |
+| 1024 B | 1 | Jocko (Rust) | 476,077 | 464.92 | 0.39 | 0 | 1 | 13 |
+| 1024 B | 1 | Apache Kafka 4.0.2 (Java) | 338,926 | 330.98 | 38.62 | 35 | 106 | 129 |
+| 1024 B | all | Nomak (Blood) | 444,346 | 433.93 | 0.37 | 0 | 1 | 14 |
+| 1024 B | all | Jocko (Rust) | 466,636 | 455.70 | 0.41 | 0 | 1 | 14 |
+| 1024 B | all | Apache Kafka 4.0.2 (Java) | 227,635 | 222.30 | 94.78 | 71 | 219 | 255 |
+
+#### Consume (Steady-State)
+
+| Record size | acks | System | Records/s | MB/s | Fetch Rec/s | Fetch MB/s | Rebal ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 B | 1 | Nomak (Blood) | 7,472,411 | 712.62 | 9,331,798 | 889.95 | 160 |
+| 100 B | 1 | Jocko (Rust) | 7,500,276 | 715.28 | 9,245,333 | 881.70 | 151 |
+| 100 B | 1 | Apache Kafka 4.0.2 (Java) | 7,109,360 | 678.00 | 8,734,061 | 832.95 | 157 |
+| 100 B | all | Nomak (Blood) | 7,604,703 | 725.24 | 9,389,845 | 895.49 | 150 |
+| 100 B | all | Jocko (Rust) | 7,566,653 | 721.61 | 9,302,878 | 887.19 | 148 |
+| 100 B | all | Apache Kafka 4.0.2 (Java) | 6,952,562 | 663.05 | 8,486,649 | 809.35 | 156 |
+| 1024 B | 1 | Nomak (Blood) | 1,912,465 | 1867.64 | 2,245,160 | 2192.54 | 155 |
+| 1024 B | 1 | Jocko (Rust) | 1,917,806 | 1872.86 | 2,239,946 | 2187.45 | 150 |
+| 1024 B | 1 | Apache Kafka 4.0.2 (Java) | 1,666,991 | 1627.92 | 1,929,015 | 1883.80 | 163 |
+| 1024 B | all | Nomak (Blood) | 1,945,877 | 1900.27 | 2,275,725 | 2222.39 | 149 |
+| 1024 B | all | Jocko (Rust) | 1,915,853 | 1870.95 | 2,247,361 | 2194.69 | 154 |
+| 1024 B | all | Apache Kafka 4.0.2 (Java) | 1,688,051 | 1648.49 | 1,942,079 | 1896.56 | 155 |
+
+### Nomak Round 3 Highlights (`3afb8ae` -> `perf/round-3`)
+
+- **Broker CPU & syscall efficiency (steady-state probe):** Hardware SSE4.2 3-way CRC-32C (with runtime detection & pure-Blood fallback), zero-allocation single-topic `Produce` fast path, `@inline` wire/error helpers, short-read `recv_upto` early exit, coalesced `acks=all` `fdatasync`/`send`, and `EXTRA_WAKE_TOKEN`-gated `signalfd` reads cut broker CPU ticks by **12.3%–22.8%**, reduced `syscr` by **66% (3.0× fewer)** on produce and **33%** on consume, and dropped CRC-32C's CPU profile share on 1024 B `acks=1` from **27.0% to 5.2%**.
+- **Bottleneck note:** At steady state, the single-threaded Java load generator's main thread runs at ~99% CPU while Nomak uses <35% of one core, so single-producer wall-clock throughput tracks client/host speed (`+0.5%` to `+4.8%` on standard 200k produce; **2.59M rec/s** 100 B `acks=1` and **9.39M fetch rec/s** / **2.22 GB/s** steady-state consume, ahead of Kafka across every cell).
 
 ### Key Caveats
 

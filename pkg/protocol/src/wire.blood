@@ -113,7 +113,12 @@ pub fn Writer.write_uuid(mut w: Writer, u: Uuid) {
 }
 
 /// Writes an unsigned LEB128 32-bit varint (`UNSIGNED_VARINT`).
+@inline
 pub fn Writer.write_uvarint(mut w: Writer, v: u32) {
+    if v < 0x80 {
+        w.buf.push_byte(v.to_u8())
+        return
+    }
     let cur: u32 = v
     while cur >= 0x80 {
         w.buf.push_byte(((cur & 0x7f) | 0x80).to_u8())
@@ -201,19 +206,22 @@ pub fn Writer.write_compact_string(mut w: Writer, s: str) fails { Error } {
 }
 
 /// Writes a flexible Kafka `COMPACT_NULLABLE_STRING` (`0` for `None`, else `[len + 1: uvarint][utf8]`).
+@inline
 pub fn Writer.write_compact_nullable_string(mut w: Writer, s: Option<str>) fails { Error } {
     match s {
-        .None => w.write_uvarint(0)
+        .None => w.buf.push_byte(0u8)
         .Some(text) => w.write_compact_string(text)?
     }
 }
 
 /// Writes a string in either compact (`flexible = true`) or standard (`flexible = false`) encoding.
+@inline
 pub fn Writer.write_flex_string(mut w: Writer, s: str, flexible: bool) fails { Error } {
     if flexible { w.write_compact_string(s)? } else { w.write_string(s)? }
 }
 
 /// Writes a nullable string in either compact (`flexible = true`) or standard (`flexible = false`) encoding.
+@inline
 pub fn Writer.write_flex_nullable_string(mut w: Writer, s: Option<str>, flexible: bool) fails { Error } {
     if flexible { w.write_compact_nullable_string(s)? } else { w.write_nullable_string(s)? }
 }
@@ -279,6 +287,7 @@ pub fn Writer.write_nullable_array_len(mut w: Writer, len: Option<u64>) fails { 
 }
 
 /// Writes flexible non-nullable `COMPACT_ARRAY` element count (`len + 1` as `uvarint`).
+@inline
 pub fn Writer.write_compact_array_len(mut w: Writer, len: u64) fails { Error } {
     if len >= 4_294_967_295 {
         fail Error.EncodeOverflow { value: len, max: 4_294_967_294, context: "compact array" }
@@ -287,26 +296,30 @@ pub fn Writer.write_compact_array_len(mut w: Writer, len: u64) fails { Error } {
 }
 
 /// Writes flexible `COMPACT_NULLABLE_ARRAY` element count (`0` for `None`, else `len + 1` as `uvarint`).
+@inline
 pub fn Writer.write_compact_nullable_array_len(mut w: Writer, len: Option<u64>) fails { Error } {
     match len {
-        .None => w.write_uvarint(0)
+        .None => w.buf.push_byte(0u8)
         .Some(n) => w.write_compact_array_len(n)?
     }
 }
 
 /// Writes a non-nullable array length in compact (`flexible = true`) or standard (`flexible = false`) encoding.
+@inline
 pub fn Writer.write_flex_array_len(mut w: Writer, len: u64, flexible: bool) fails { Error } {
     if flexible { w.write_compact_array_len(len)? } else { w.write_array_len(len)? }
 }
 
 /// Writes a nullable array length in compact (`flexible = true`) or standard (`flexible = false`) encoding.
+@inline
 pub fn Writer.write_flex_nullable_array_len(mut w: Writer, len: Option<u64>, flexible: bool) fails { Error } {
     if flexible { w.write_compact_nullable_array_len(len)? } else { w.write_nullable_array_len(len)? }
 }
 
 /// Writes an empty `TAG_BUFFER` (single `0x00` byte).
+@inline
 pub fn Writer.write_empty_tagged_fields(mut w: Writer) {
-    w.write_uvarint(0)
+    w.buf.push_byte(0u8)
 }
 
 /// Writes a KIP-482 `TAG_BUFFER` (`[count: uvarint]([tag: uvarint][size: uvarint][data])*`).

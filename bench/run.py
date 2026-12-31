@@ -228,6 +228,36 @@ def median_row(rows):
     return ordered[len(ordered) // 2]
 
 
+DEFAULT_STEADY_STATE_RECORDS = {100: 6_000_000, 1024: 2_000_000}
+DEFAULT_STEADY_STATE_WARMUP = 200_000
+
+
+def parse_num_records_by_size(spec):
+    mapping = {}
+    if not spec:
+        return mapping
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"expected SIZE:COUNT in --num-records-by-size, got {item!r}")
+        size_s, count_s = item.split(":", 1)
+        size = int(size_s.strip())
+        count = int(count_s.strip())
+        if size <= 0 or count <= 0:
+            raise ValueError(
+                f"--num-records-by-size values must be positive, got {item!r}"
+            )
+        mapping[size] = count
+    return mapping
+
+
+def records_for_size(args, record_size):
+    mapping = getattr(args, "num_records_by_size", None) or {}
+    return mapping.get(record_size, args.num_records)
+
+
 def bench_system(system, args, raw_dir):
     cfg = SYSTEMS[system]
     nomak_bin = getattr(args, "nomak_bin", DEFAULT_NOMAK_BIN)
@@ -237,6 +267,7 @@ def bench_system(system, args, raw_dir):
     results = []
     try:
         for record_size in args.record_sizes:
+            cell_records = records_for_size(args, record_size)
             for acks in args.acks:
                 topic = f"bench-{record_size}-{acks.replace('-', 'm')}"
                 exec_loadgen(
@@ -246,10 +277,10 @@ def bench_system(system, args, raw_dir):
                     timeout=120,
                     nomak_bin=nomak_bin,
                 )
-                warm = min(args.warmup_records, args.num_records)
+                warm = min(args.warmup_records, cell_records)
                 runs = [("warmup", warm, None)] if warm > 0 else []
                 runs += [
-                    (f"measured-{i}", args.num_records, i)
+                    (f"measured-{i}", cell_records, i)
                     for i in range(args.repeats)
                 ]
                 for label, count, repeat in runs:
@@ -283,6 +314,7 @@ def bench_system(system, args, raw_dir):
                             acks=acks,
                             batch_size_bytes=batch_size,
                             partitions=args.partitions,
+                            num_records=cell_records,
                             repeat=repeat,
                         )
                         results.append(row)
@@ -292,7 +324,7 @@ def bench_system(system, args, raw_dir):
                     out = exec_loadgen(
                         f"{KAFKA_BIN}/kafka-consumer-perf-test.sh"
                         f" --bootstrap-server {cfg['bootstrap']} --topic {topic}"
-                        f" --messages {args.num_records}"
+                        f" --messages {cell_records}"
                         f" --group bench-{topic}-{repeat} --timeout 300000",
                         timeout=args.timeout,
                         nomak_bin=nomak_bin,
@@ -306,7 +338,7 @@ def bench_system(system, args, raw_dir):
                     row = parse_consumer_perf(out)
                     validate_consume_row(
                         row,
-                        args.num_records,
+                        cell_records,
                         context=f"{system} consume {topic} measured-{repeat}",
                     )
                     row.update(
@@ -316,6 +348,7 @@ def bench_system(system, args, raw_dir):
                         acks=acks,
                         batch_size_bytes=batch_size,
                         partitions=args.partitions,
+                        num_records=cell_records,
                         repeat=repeat,
                     )
                     results.append(row)
@@ -337,6 +370,15 @@ def write_markdown(results, path, meta):
         if meta["warmup_records"] > 0
         else " (warmup disabled)"
     )
+    by_size = meta.get("num_records_by_size") or {}
+    if by_size:
+        size_desc = ", ".join(
+            f"{int(sz)} B: {int(cnt):,}"
+            for sz, cnt in sorted(by_size.items(), key=lambda kv: int(kv[0]))
+        )
+        records_line = f"- Records per measured run (steady-state): {size_desc}{warm_desc}"
+    else:
+        records_line = f"- Records per measured run: {meta['num_records']}{warm_desc}"
     lines = [
         "# Benchmark results",
         "",
@@ -347,7 +389,7 @@ def write_markdown(results, path, meta):
         f"- Host: {meta['host']}",
         f"- Broker limits: {meta['cpus']} CPUs, {meta['mem']} memory (swap disabled), tmpfs data dir",
         f"- Producer batch size: {meta.get('batch_size', 16384)} bytes, compression: none, partitions: {meta.get('partitions', 3)}",
-        f"- Records per measured run: {meta['num_records']}{warm_desc}",
+        records_line,
         f"- Table rows are the median of {meta['repeats']} repeat(s)"
         " by records/sec; every repeat is in results.json.",
         "- Consume Records/s and MB/s are end-to-end (including group rebalance);"
@@ -417,7 +459,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--systems", default="nomak,jocko,kafka")
     parser.add_argument("--num-records", type=int, default=200_000)
-    parser.add_argument("--warmup-records", type=int, default=20_000)
+    parser.add_argument(
+        "--num-records-by-size",
+        default="",
+        help="Optional per-record-size counts, e.g. 100:6000000,1024:2000000",
+    )
+    parser.add_argument(
+        "--steady-state",
+        action="store_true",
+        help="Run the longer steady-state preset (100B: 6M, 1024B: 2M, warmup 200k)",
+    )
+    parser.add_argument("--warmup-records", type=int, default=None)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--record-sizes", default="100,1024")
     parser.add_argument("--acks", default="1,all")
@@ -430,6 +482,19 @@ def main():
     parser.add_argument("--timeout", type=int, default=1200)
     parser.add_argument("--out", default=os.path.join(HERE, "results"))
     args = parser.parse_args()
+    try:
+        by_size = parse_num_records_by_size(args.num_records_by_size)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.steady_state:
+        merged = dict(DEFAULT_STEADY_STATE_RECORDS)
+        merged.update(by_size)
+        by_size = merged
+        if args.warmup_records is None:
+            args.warmup_records = DEFAULT_STEADY_STATE_WARMUP
+    elif args.warmup_records is None:
+        args.warmup_records = 20_000
+    args.num_records_by_size = by_size
     if args.num_records <= 0:
         parser.error("--num-records must be > 0")
     if args.warmup_records < 0:
@@ -522,7 +587,16 @@ def main():
         "mem": os.environ.get("BENCH_MEM", "4g"),
         "batch_size": args.batch_size,
         "num_records": args.num_records,
-        "warmup_records": min(args.warmup_records, args.num_records),
+        "num_records_by_size": {str(k): v for k, v in sorted(args.num_records_by_size.items())},
+        "steady_state": bool(args.steady_state),
+        "warmup_records": (
+            min(
+                args.warmup_records,
+                min(records_for_size(args, s) for s in args.record_sizes),
+            )
+            if args.record_sizes
+            else args.warmup_records
+        ),
         "repeats": args.repeats,
         "record_sizes": args.record_sizes,
         "acks": args.acks,

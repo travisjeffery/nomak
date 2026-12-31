@@ -1,0 +1,45 @@
+namespace nomak.broker
+
+/// Native hardware-accelerated Castagnoli CRC-32C helper with runtime CPU feature detection.
+/// Returns `-1` when no hardware CRC-32C instruction is available so callers fall back cleanly
+/// to pure-Blood `std.hash.crc32c`.
+pub extern service NativeCrc {
+    fn crc32c_u32(data: [u8]) -> i64 = "nomak_crc32c_u32"
+}
+
+/// Computes Castagnoli CRC-32C using hardware instructions (SSE4.2 / ARMv8 CRC32) when
+/// available at runtime, falling back transparently to `std.hash.crc32c`.
+@inline
+pub fn fast_crc32c(data: [u8]) -> u32 needs { NativeCrc } {
+    let hw: i64 = NativeCrc.crc32c_u32(data)
+    if hw >= 0 {
+        hw.to_u32()
+    } else {
+        std.hash.crc32c(data)
+    }
+}
+
+test "fast_crc32c matches std.hash.crc32c across lengths and alignments" {
+    provide { NativeCrc } {
+        let tv: [u8] = b"123456789"
+        assert fast_crc32c(tv) == 0xe306_9283u32
+        assert fast_crc32c(tv) == std.hash.crc32c(tv)
+
+        let buf: Vec<u8> = Vec.with_capacity<u8>(20_000)
+        for i in 0..20_000u64 {
+            buf.push(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+        }
+        let lengths: [u64; 18] = [
+            0u64, 1u64, 2u64, 7u64, 8u64, 9u64, 15u64, 16u64, 63u64,
+            64u64, 255u64, 256u64, 767u64, 768u64, 769u64, 3071u64, 3072u64, 16_384u64,
+        ]
+        let view: [u8] = buf.view_of()
+        for off in 0..16u64 {
+            for li in 0..lengths.len() {
+                let n: u64 = lengths[li]
+                let slice: [u8] = view[off..(off + n)]
+                assert fast_crc32c(slice) == std.hash.crc32c(slice)
+            }
+        }
+    }
+}

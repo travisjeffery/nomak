@@ -894,7 +894,7 @@ test "loopback TCP end-to-end consumer group lifecycle and offset persistence ac
                     e => fail wrap_protocol(e)
                 }
             }
-            let srv_res: Result<(), Error> = try { Server.run(move s1)?; .Ok(()) } catch { e => .Err(e) }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move s1)?; .Ok(()) } catch { e => .Err(e) } }
             let joined = std.tasks.Task.join(move client)
             match srv_res {
                 .Ok(_) => joined is .Ok(true)
@@ -917,7 +917,7 @@ test "loopback TCP end-to-end consumer group lifecycle and offset persistence ac
                     e => fail wrap_protocol(e)
                 }
             }
-            let srv_res: Result<(), Error> = try { Server.run(move s2)?; .Ok(()) } catch { e => .Err(e) }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move s2)?; .Ok(()) } catch { e => .Err(e) } }
             let joined = std.tasks.Task.join(move client)
             match srv_res {
                 .Ok(_) => joined is .Ok(true)
@@ -950,7 +950,7 @@ test "loopback TCP end-to-end InitProducerId, compressed RecordBatch v2 passthro
                     e => fail wrap_protocol(e)
                 }
             }
-            let srv_res: Result<(), Error> = try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) } }
             let joined = std.tasks.Task.join(move client)
             match srv_res {
                 .Ok(_) => joined is .Ok(true)

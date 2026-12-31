@@ -9,7 +9,7 @@ test "cli demo runs cleanly and reports recovered records" {
 }
 
 test "cli dispatch append, info, read, range, and truncate work end-to-end" {
-    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null, nomak.broker.NativeCrc } {
         assert dispatch(["append", "/cli", "hello"])? == 0
         assert dispatch(["append", "/cli", "world"])? == 0
         assert dispatch(["info", "/cli"])? == 0
@@ -78,7 +78,7 @@ priv layer ImmediateTermSignal: std.sys.Signals needs { std.sys.Signals } {
 }
 
 test "cli serve starts on loopback ephemeral port and exits cleanly on SIGTERM" {
-    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null, nomak.broker.NativeCrc } {
         provide { ImmediateTermSignal } {
             let rc: u8 = dispatch([
                 "serve",
@@ -143,7 +143,7 @@ test "parse_serve_config parses multi-broker Raft cluster flags and validates pe
 }
 
 test "cli serve starts clustered broker on ephemeral ports and exits cleanly on SIGTERM" {
-    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null, nomak.broker.NativeCrc } {
         provide { ImmediateTermSignal } {
             let rc: u8 = dispatch([
                 "serve",

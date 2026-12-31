@@ -328,6 +328,7 @@ pub fn ErrorCode.from_i16(code: i16) -> ErrorCode {
 }
 
 /// Converts an `ErrorCode` to its wire `i16` value.
+@inline
 pub fn ErrorCode.code(e: ErrorCode) -> i16 {
     match e {
         .UnknownServerError => -1

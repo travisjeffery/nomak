@@ -6,6 +6,17 @@ Package {
     src: "src"
     caps: [.Clock, .Fs, .Net]
     test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
+    ffi: Ffi {
+        symbols: ["nomak_crc32c_u32"]
+        linux: Link {
+            c_sources: ["native/crc32c_hw.c"]
+            c_flags: ["-O3"]
+        }
+        macos: Link {
+            c_sources: ["native/crc32c_hw.c"]
+            c_flags: ["-O3"]
+        }
+    }
     deps: [
         Dep { name: "nomak.storage", caps: [.Fs] }
         Dep { name: "nomak.protocol", caps: [] }

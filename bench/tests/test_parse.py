@@ -19,7 +19,9 @@ from run import (  # noqa: E402
     git_commit_id,
     median_row,
     parse_consumer_perf,
+    parse_num_records_by_size,
     parse_producer_perf,
+    records_for_size,
     validate_consume_row,
     validate_produce_row,
     write_markdown,
@@ -257,6 +259,40 @@ class WriteMarkdownTest(unittest.TestCase):
             with open(md_path) as fh:
                 content = fh.read()
         self.assertIn("(warmup disabled)", content)
+
+    def test_steady_state_header_and_per_size_parser(self):
+        parsed = parse_num_records_by_size("100:6000000, 1024:2000000")
+        self.assertEqual(parsed, {100: 6_000_000, 1024: 2_000_000})
+        self.assertEqual(parse_num_records_by_size(""), {})
+        for bad in ("100", "0:100", "100:0", "abc:100"):
+            with self.assertRaises(ValueError):
+                parse_num_records_by_size(bad)
+        args = argparse.Namespace(num_records=200_000, num_records_by_size=parsed)
+        self.assertEqual(records_for_size(args, 100), 6_000_000)
+        self.assertEqual(records_for_size(args, 512), 200_000)
+
+        meta = {
+            "date": "2026-12-31",
+            "nomak_commit": "111111111111",
+            "jocko_commit": "abcdef123456",
+            "kafka_image": "docker.io/apache/kafka:4.0.2@sha256:deadbeef",
+            "host": "Linux x86_64, 32 CPUs",
+            "cpus": "4",
+            "mem": "12g",
+            "num_records": 200000,
+            "num_records_by_size": {"100": 6000000, "1024": 2000000},
+            "warmup_records": 200000,
+            "repeats": 3,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            md_path = os.path.join(tmp, "results.md")
+            write_markdown([], md_path, meta)
+            with open(md_path) as fh:
+                content = fh.read()
+        self.assertIn(
+            "Records per measured run (steady-state): 100 B: 6,000,000, 1024 B: 2,000,000",
+            content,
+        )
 
 
 class BenchSystemTest(unittest.TestCase):

@@ -79,6 +79,7 @@ pub linear struct Broker {
     priv topics: Vec<TopicState>
     priv name_to_idx: Map<str, u64>
     priv id_to_idx: Map<nomak.protocol.Uuid, u64>
+    priv last_topic_idx: u64
 }
 
 priv fn open_topic_partitions(
@@ -212,6 +213,7 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
         topics,
         name_to_idx,
         id_to_idx,
+        last_topic_idx: 0,
     }
     if maybe_meta is .None {
         let save_res: Result<(), Error> = try {
@@ -1260,6 +1262,7 @@ pub fn Broker.delete_topic(
     close_topics_quiet(move empty_topics)
     b.name_to_idx = Map.new()
     b.id_to_idx = Map.new()
+    b.last_topic_idx = 0
     for i in 0..b.topics.len() {
         b.name_to_idx.insert(b.topics[i].name.clone(), i)
         b.id_to_idx.insert(b.topics[i].topic_id, i)
@@ -2676,6 +2679,317 @@ priv struct ParsedProduceSpans {
     topics: Vec<ProduceTopicSpan>
 }
 
+priv fn bytes_eq_str(data: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if data.len() != sb.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Broker.find_topic_idx_bytes(mut b: Broker, name_bytes: [u8]) -> Option<u64> {
+    let n: u64 = b.topics.len()
+    if n == 0 {
+        return .None
+    }
+    let hint: u64 = b.last_topic_idx
+    if hint < n && bytes_eq_str(name_bytes, b.topics[hint].name) {
+        return .Some(hint)
+    }
+    if n <= 16 {
+        for i in 0..n {
+            if i != hint && bytes_eq_str(name_bytes, b.topics[i].name) {
+                b.last_topic_idx = i
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    let owned_key: Vec<u8> = Vec.with_capacity<u8>(name_bytes.len())
+    owned_key.push_bytes(name_bytes)
+    let key: str = try {
+        std.text.from_utf8(owned_key)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    match b.name_to_idx.lookup(key) {
+        .Some(idx) => {
+            b.last_topic_idx = idx
+            .Some(idx)
+        }
+        .None => .None
+    }
+}
+
+priv fn read_flex_string_span(
+    src: [u8],
+    payload_start: u64,
+    mut cur: nomak.protocol.Cursor,
+    flex: bool,
+) -> (u64, u64) fails { nomak.protocol.Error } {
+    if flex {
+        let raw_len: u32 = cur.read_uvarint(src)?
+        if raw_len == 0 {
+            fail nomak.protocol.Error.InvalidLength { length: -1, context: "compact string" }
+        }
+        let blen: u64 = (raw_len - 1).to_u64()
+        let start: u64 = payload_start + cur.pos
+        cur.skip(src, blen, "compact string")?
+        (start, start + blen)
+    } else {
+        let blen_i16: i16 = cur.read_i16(src)?
+        if blen_i16 < 0 {
+            fail nomak.protocol.Error.InvalidLength { length: blen_i16.to_i64(), context: "string" }
+        }
+        let blen: u64 = blen_i16.to_u64()
+        let start: u64 = payload_start + cur.pos
+        cur.skip(src, blen, "string")?
+        (start, start + blen)
+    }
+}
+
+priv fn write_flex_bytes_as_str(mut w: nomak.protocol.Writer, data: [u8], flex: bool) fails { nomak.protocol.Error } {
+    if flex {
+        if data.len() >= 4_294_967_295 {
+            fail nomak.protocol.Error.EncodeOverflow { value: data.len(), max: 4_294_967_294, context: "compact string" }
+        }
+        w.write_uvarint((data.len() + 1).to_u32())
+    } else {
+        if data.len() > 32_767 {
+            fail nomak.protocol.Error.EncodeOverflow { value: data.len(), max: 32_767, context: "string" }
+        }
+        w.write_i16(data.len().to_i16())
+    }
+    if data.len() > 0 {
+        w.buf.push_bytes(data)
+    }
+}
+
+priv fn Broker.try_handle_single_produce_stream(
+    mut b: Broker,
+    payload_start: u64,
+    payload_end: u64,
+    api_version: i16,
+    mut rx_buf: std.bytes.Bytes,
+    mut tx_buf: std.bytes.Bytes,
+    mut tx_items: Vec<TxChunk>,
+    tx_head: u64,
+    defer_sync: bool,
+    mut dirty_sync: Vec<(u64, u64)>,
+    mut scratch_parts: Vec<ProducePartSpan>,
+) -> Option<StreamFrameOutcome> needs { std.sys.Fs, NativeCrc } {
+    let payload: [u8] = rx_buf.view_range(payload_start, payload_end)
+    let flex: bool = api_version >= nomak.protocol.PRODUCE_FLEXIBLE_VERSION
+    let hdr_ver: i16 = nomak.protocol.request_header_version(nomak.protocol.ApiKey.Produce, api_version)
+    let cur: nomak.protocol.Cursor = nomak.protocol.Cursor.new()
+    let parse_res: Result<(i32, i16, u64, u64), nomak.protocol.Error> = try {
+        let header: nomak.protocol.RequestHeader = nomak.protocol.RequestHeader.decode(payload, mut cur, hdr_ver)?
+        if api_version >= 3 {
+            let _ = cur.read_flex_nullable_string(payload, flex)?
+        }
+        let acks: i16 = cur.read_i16(payload)?
+        let _ = cur.read_i32(payload)?
+        let topic_count: u64 = cur.read_flex_array_len(payload, flex)?
+        if topic_count != 1 {
+            return .None
+        }
+        let (name_start, name_end) = read_flex_string_span(payload, payload_start, mut cur, flex)?
+        let part_count: u64 = cur.read_flex_array_len(payload, flex)?
+        scratch_parts.clear()
+        for _ in 0..part_count {
+            let index: i32 = cur.read_i32(payload)?
+            let has_records: bool = false
+            let records_start: u64 = 0
+            let records_end: u64 = 0
+            if flex {
+                let raw_len: u32 = cur.read_uvarint(payload)?
+                if raw_len > 0 {
+                    let blen: u64 = (raw_len - 1).to_u64()
+                    records_start = payload_start + cur.pos
+                    cur.skip(payload, blen, "compact nullable bytes")?
+                    records_end = records_start + blen
+                    has_records = true
+                }
+            } else {
+                let blen_i32: i32 = cur.read_i32(payload)?
+                if blen_i32 < -1 {
+                    fail nomak.protocol.Error.InvalidLength { length: blen_i32.to_i64(), context: "nullable bytes" }
+                } else if blen_i32 >= 0 {
+                    let blen: u64 = blen_i32.to_u64()
+                    records_start = payload_start + cur.pos
+                    cur.skip(payload, blen, "nullable bytes")?
+                    records_end = records_start + blen
+                    has_records = true
+                }
+            }
+            if flex {
+                cur.skip_tagged_fields(payload)?
+            }
+            scratch_parts.push(ProducePartSpan { index, has_records, records_start, records_end })
+        }
+        if flex {
+            cur.skip_tagged_fields(payload)?
+        }
+        if flex {
+            cur.skip_tagged_fields(payload)?
+        }
+        cur.expect_eof(payload, "request payload")?
+        .Ok((header.correlation_id, acks, name_start, name_end))
+    } catch {
+        e => .Err(e)
+    }
+
+    let (correlation_id, acks, name_start, name_end) = match parse_res {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+
+    let maybe_t: Option<u64> = b.find_topic_idx_bytes(rx_buf.view_range(name_start, name_end))
+    if maybe_t is .None {
+        // Validate UTF-8 on unknown topic names via fallback path so malformed names error identically.
+        let tmp_name: Vec<u8> = Vec.with_capacity<u8>(name_end - name_start)
+        tmp_name.push_bytes(rx_buf.view_range(name_start, name_end))
+        let utf8_ok: Result<str, std.Malformed> = try {
+            .Ok(std.text.from_utf8(tmp_name)?)
+        } catch {
+            e => .Err(e)
+        }
+        if utf8_ok is .Err(_) {
+            return .None
+        }
+    }
+
+    let valid_acks: bool = acks == -1i16 || acks == 0i16 || acks == 1i16
+    let sync_required: bool = acks == -1i16
+    let inline_sync: bool = sync_required && !defer_sync
+    let send_reply: bool = acks != 0i16
+
+    if !send_reply {
+        if maybe_t is .Some(t_idx) && valid_acks {
+            for j in 0..scratch_parts.len() {
+                let pd: ProducePartSpan = scratch_parts[j]
+                if pd.index >= 0 && pd.index.to_u64() < b.topics[t_idx].partitions.len() && pd.has_records {
+                    let _ = b.topics[t_idx].partitions[pd.index.to_u64()]
+                        .append_batches_in_place_hw(mut rx_buf, pd.records_start, pd.records_end, 0, false)
+                }
+            }
+        }
+        return .Some(StreamFrameOutcome.NoReply)
+    }
+
+    let resp_hdr_ver: i16 = nomak.protocol.response_header_version(nomak.protocol.ApiKey.Produce, api_version)
+    let frame_start: u64 = tx_buf.len()
+    tx_buf.push_u32_be(0u32)
+    let w: nomak.protocol.Writer = nomak.protocol.Writer { buf: std.mem.replace(mut tx_buf, std.bytes.Bytes.new()) }
+    let enc_res: Result<(), nomak.protocol.Error> = try {
+        w.write_i32(correlation_id)
+        if resp_hdr_ver == 1 {
+            w.buf.push_byte(0u8)
+        }
+        w.write_flex_array_len(1, flex)?
+        write_flex_bytes_as_str(mut w, rx_buf.view_range(name_start, name_end), flex)?
+        w.write_flex_array_len(scratch_parts.len(), flex)?
+        for j in 0..scratch_parts.len() {
+            let pd: ProducePartSpan = scratch_parts[j]
+            let err_code: i16 = 0i16
+            let base_offset: i64 = -1
+            let log_start_offset: i64 = -1
+
+            if !valid_acks {
+                err_code = nomak.protocol.ErrorCode.InvalidRequiredAcks.code()
+            } else if maybe_t is .Some(t_idx) && pd.index >= 0 && pd.index.to_u64() < b.topics[t_idx].partitions.len() {
+                let p_idx: u64 = pd.index.to_u64()
+                let outcome: PartitionAppendOutcome = if !pd.has_records {
+                    PartitionAppendOutcome.Ok {
+                        base_offset: b.topics[t_idx].partitions[p_idx].next_offset(),
+                        log_start_offset: b.topics[t_idx].partitions[p_idx].log_start_offset(),
+                    }
+                } else {
+                    b.topics[t_idx].partitions[p_idx]
+                        .append_batches_in_place_hw(mut rx_buf, pd.records_start, pd.records_end, 0, inline_sync)
+                }
+                match outcome {
+                    .Ok { base_offset: bo, log_start_offset: lso } => {
+                        err_code = 0i16
+                        base_offset = bo
+                        log_start_offset = lso
+                        if sync_required && defer_sync && pd.has_records && pd.records_end > pd.records_start {
+                            push_dirty_partition(mut dirty_sync, t_idx, p_idx)
+                        }
+                    }
+                    .Err { error_code: ec } => {
+                        err_code = ec.code()
+                        base_offset = -1
+                        log_start_offset = b.topics[t_idx].partitions[p_idx].log_start_offset()
+                    }
+                }
+            } else {
+                err_code = nomak.protocol.ErrorCode.UnknownTopicOrPartition.code()
+            }
+
+            w.write_i32(pd.index)
+            w.write_i16(err_code)
+            w.write_i64(base_offset)
+            if api_version >= 2 {
+                w.write_i64(-1)
+            }
+            if api_version >= 5 {
+                w.write_i64(log_start_offset)
+            }
+            if api_version >= 8 {
+                if flex {
+                    w.buf.push_byte(1u8)
+                    w.buf.push_byte(0u8)
+                } else {
+                    w.write_i32(0)
+                    w.write_i16(-1)
+                }
+            }
+            if flex {
+                w.buf.push_byte(0u8)
+            }
+        }
+        if flex {
+            w.buf.push_byte(0u8)
+        }
+        if api_version >= 1 {
+            w.write_i32(0)
+        }
+        if flex {
+            w.buf.push_byte(0u8)
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+
+    let _ = std.mem.replace(mut tx_buf, move w.buf)
+    if enc_res is .Err(error) {
+        tx_buf.truncate(frame_start)
+        return .Some(StreamFrameOutcome.ProtocolError { error })
+    }
+    let payload_len: u64 = tx_buf.len() - frame_start - nomak.protocol.FRAME_LENGTH_PREFIX_LEN
+    let max_limit: u64 = if b.config.max_frame_size > nomak.protocol.MAX_WIRE_FRAME_SIZE {
+        nomak.protocol.MAX_WIRE_FRAME_SIZE
+    } else {
+        b.config.max_frame_size
+    }
+    if payload_len > max_limit {
+        tx_buf.truncate(frame_start)
+        return .Some(StreamFrameOutcome.ProtocolError {
+            error: nomak.protocol.Error.FrameTooLarge { size: payload_len, max: max_limit },
+        })
+    }
+    tx_buf.put_u32_be(frame_start, payload_len.to_u32())
+    push_tx_bytes_chunk(mut tx_items, tx_head, frame_start, tx_buf.len())
+    .Some(StreamFrameOutcome.Enqueued)
+}
+
 priv fn parse_produce_spans(
     src: [u8],
     payload_start: u64,
@@ -2775,7 +3089,7 @@ priv fn Broker.handle_produce_stream(
     tx_head: u64,
     defer_sync: bool,
     mut dirty_sync: Vec<(u64, u64)>,
-) -> StreamFrameOutcome needs { std.sys.Fs } {
+) -> StreamFrameOutcome needs { std.sys.Fs, NativeCrc } {
     let valid_acks: bool = parsed.acks == -1i16 || parsed.acks == 0i16 || parsed.acks == 1i16
     let sync_required: bool = parsed.acks == -1i16
     let inline_sync: bool = sync_required && !defer_sync
@@ -2791,7 +3105,7 @@ priv fn Broker.handle_produce_stream(
                     let pd: ProducePartSpan = td.parts[j]
                     if valid_acks && pd.index >= 0 && pd.index.to_u64() < b.topics[t_idx].partitions.len() && pd.has_records {
                         let _ = b.topics[t_idx].partitions[pd.index.to_u64()]
-                            .append_batches_in_place(mut rx_buf, pd.records_start, pd.records_end, 0, false)
+                            .append_batches_in_place_hw(mut rx_buf, pd.records_start, pd.records_end, 0, false)
                     }
                 }
             }
@@ -2829,7 +3143,7 @@ priv fn Broker.handle_produce_stream(
                         }
                     } else {
                         b.topics[t_idx].partitions[p_idx]
-                            .append_batches_in_place(mut rx_buf, pd.records_start, pd.records_end, 0, inline_sync)
+                            .append_batches_in_place_hw(mut rx_buf, pd.records_start, pd.records_end, 0, inline_sync)
                     }
                     match outcome {
                         .Ok { base_offset: bo, log_start_offset: lso } => {
@@ -2919,7 +3233,8 @@ pub fn Broker.process_frame_payload_stream(
     tx_head: u64,
     defer_sync: bool,
     mut dirty_sync: Vec<(u64, u64)>,
-) -> StreamFrameOutcome needs { std.sys.Fs } {
+    mut scratch_parts: Vec<ProducePartSpan>,
+) -> StreamFrameOutcome needs { std.sys.Fs, NativeCrc } {
     let payload_len: u64 = payload_end - payload_start
     if payload_len >= 8 {
         let raw_key: i16 = std.bytes.load_u16_be(rx_buf.view_range(payload_start, payload_end), 0).to_i16()
@@ -2928,6 +3243,20 @@ pub fn Broker.process_frame_payload_stream(
             && api_version >= nomak.protocol.PRODUCE_MIN_VERSION
             && api_version <= nomak.protocol.PRODUCE_MAX_VERSION
         {
+            if b.try_handle_single_produce_stream(
+                payload_start,
+                payload_end,
+                api_version,
+                mut rx_buf,
+                mut tx_buf,
+                mut tx_items,
+                tx_head,
+                defer_sync,
+                mut dirty_sync,
+                mut scratch_parts,
+            ) is .Some(fast_outcome) {
+                return fast_outcome
+            }
             let parse_res: Result<(i32, ParsedProduceSpans), nomak.protocol.Error> = try {
                 let payload: [u8] = rx_buf.view_range(payload_start, payload_end)
                 let hdr_ver: i16 = nomak.protocol.request_header_version(nomak.protocol.ApiKey.Produce, api_version)
