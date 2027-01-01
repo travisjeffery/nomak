@@ -63,6 +63,15 @@ pub enum TxChunk {
 pub enum StreamFrameOutcome {
     Enqueued
     NoReply
+    Deferred {
+        correlation_id: i32
+        api_version: i16
+    }
+    HeldReply {
+        correlation_id: i32
+        api_version: i16
+        body: nomak.protocol.ResponseBody
+    }
     ProtocolError { error: nomak.protocol.Error }
 }
 
@@ -203,6 +212,8 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
         }
     }
 
+    group_coordinator.set_initial_rebalance_delay_ms(config.group_initial_rebalance_delay_ms)
+
     let broker: Broker = Broker {
         config: config.clone(),
         last_applied_raft_index,
@@ -306,6 +317,22 @@ pub fn Broker.group_coordinator(b: Broker) -> view GroupCoordinator {
 /// Expires timed-out consumer group members at monotonic timestamp `now_ms`.
 pub fn Broker.expire_group_members(mut b: Broker, now_ms: i64) -> u64 {
     b.group_coordinator.expire_members(now_ms)
+}
+
+/// Runs periodic consumer group maintenance (session timeout expiry, KIP-394 pending member
+/// expiry, due rebalance/initial-delay completion, and sync timeout eviction), persisting metadata
+/// if any group generation advanced.
+pub fn Broker.tick_groups(mut b: Broker, now_ms: i64) -> Vec<DeferredGroupReply> needs { std.sys.Fs } {
+    let (_, replies, changed) = b.group_coordinator.tick(now_ms)
+    if changed {
+        b.persist_metadata_quiet()
+    }
+    replies
+}
+
+/// Drops any parked `JoinGroup` / `SyncGroup` waiters referencing a closed TCP connection token.
+pub fn Broker.drop_group_waiters_for_conn(mut b: Broker, conn_token: u64) {
+    b.group_coordinator.drop_waiters_for_conn(conn_token)
 }
 
 priv fn snapshot_config_map(m: Map<str, str>) -> Vec<PersistedConfigEntry> {
@@ -2167,6 +2194,49 @@ pub fn Broker.handle_find_coordinator_clustered(
     }
 }
 
+/// Handles `JoinGroupRequest` (v0–v9) asynchronously through the coordinator rebalance barrier
+/// and persists monotonic group generation updates.
+pub fn Broker.handle_join_group_async(
+    mut b: Broker,
+    req: nomak.protocol.JoinGroupRequest,
+    client_id: str,
+    client_host: str,
+    version: i16,
+    now_ms: i64,
+    target: GroupReplyTarget,
+) -> Vec<DeferredGroupReply> needs { std.sys.Fs } {
+    let (replies, changed) = b.group_coordinator.handle_join_group_async(req, client_id, client_host, version, now_ms, target)
+    if changed {
+        b.persist_metadata_quiet()
+    }
+    replies
+}
+
+/// Handles `SyncGroupRequest` (v0–v5) asynchronously, parking followers until the leader syncs.
+pub fn Broker.handle_sync_group_async(
+    mut b: Broker,
+    req: nomak.protocol.SyncGroupRequest,
+    now_ms: i64,
+    target: GroupReplyTarget,
+) -> Vec<DeferredGroupReply> {
+    b.group_coordinator.handle_sync_group_async(req, now_ms, target)
+}
+
+/// Handles `LeaveGroupRequest` (v0–v5) asynchronously, returning the caller's response along with
+/// any deferred replies unblocked by the member leaving.
+pub fn Broker.handle_leave_group_async(
+    mut b: Broker,
+    req: nomak.protocol.LeaveGroupRequest,
+    version: i16,
+    now_ms: i64,
+) -> (nomak.protocol.LeaveGroupResponse, Vec<DeferredGroupReply>) needs { std.sys.Fs } {
+    let (resp, replies, changed) = b.group_coordinator.handle_leave_group_async(req, version, now_ms)
+    if changed {
+        b.persist_metadata_quiet()
+    }
+    (resp, replies)
+}
+
 /// Handles `JoinGroupRequest` (v0–v9) and persists monotonic group generation updates.
 pub fn Broker.handle_join_group(
     mut b: Broker,
@@ -3221,9 +3291,11 @@ priv fn Broker.handle_produce_stream(
 /// Decodes one Kafka request payload from `rx_buf[payload_start..payload_end]`, dispatches it at
 /// `now_ms`, and enqueues the response frame directly into `(tx_buf, tx_items)`. `Fetch` responses
 /// stream record batches via zero-copy `sendfile`, `Produce` patches and writes directly in place
-/// from `rx_buf`, and all other responses encode directly into `tx_buf`.
-pub fn Broker.process_frame_payload_stream(
+/// from `rx_buf`, classic consumer group `JoinGroup` / `SyncGroup` / `LeaveGroup` route deferred
+/// replies through `group_replies`, and all other responses encode directly into `tx_buf`.
+pub fn Broker.process_frame_payload_stream_for_conn(
     mut b: Broker,
+    conn_token: u64,
     mut rx_buf: std.bytes.Bytes,
     payload_start: u64,
     payload_end: u64,
@@ -3234,9 +3306,11 @@ pub fn Broker.process_frame_payload_stream(
     defer_sync: bool,
     mut dirty_sync: Vec<(u64, u64)>,
     mut scratch_parts: Vec<ProducePartSpan>,
+    defer_immediate: bool,
+    mut group_replies: Vec<DeferredGroupReply>,
 ) -> StreamFrameOutcome needs { std.sys.Fs, NativeCrc } {
     let payload_len: u64 = payload_end - payload_start
-    if payload_len >= 8 {
+    if !defer_immediate && payload_len >= 8 {
         let raw_key: i16 = std.bytes.load_u16_be(rx_buf.view_range(payload_start, payload_end), 0).to_i16()
         let api_version: i16 = std.bytes.load_u16_be(rx_buf.view_range(payload_start, payload_end), 2).to_i16()
         if raw_key == nomak.protocol.ApiKey.Produce.code()
@@ -3344,9 +3418,67 @@ pub fn Broker.process_frame_payload_stream(
 
     match decoded_res {
         .Ok(req) => {
+            let cid: i32 = req.header.correlation_id
+            let ver: i16 = req.header.request_api_version
+            let client_id: str = req.header.client_id ?? ""
+            let target: GroupReplyTarget = GroupReplyTarget {
+                conn_token,
+                correlation_id: cid,
+                api_version: ver,
+            }
+            match req.body {
+                .JoinGroup(r) => {
+                    let deferred: Vec<DeferredGroupReply> = b.handle_join_group_async(r, client_id, "127.0.0.1", ver, now_ms, target)
+                    for i in 0..deferred.len() {
+                        group_replies.push(deferred[i].clone())
+                    }
+                    return StreamFrameOutcome.Deferred { correlation_id: cid, api_version: ver }
+                }
+                .SyncGroup(r) => {
+                    let deferred: Vec<DeferredGroupReply> = b.handle_sync_group_async(r, now_ms, target)
+                    for i in 0..deferred.len() {
+                        group_replies.push(deferred[i].clone())
+                    }
+                    return StreamFrameOutcome.Deferred { correlation_id: cid, api_version: ver }
+                }
+                .LeaveGroup(r) => {
+                    let (resp, deferred) = b.handle_leave_group_async(r, ver, now_ms)
+                    for i in 0..deferred.len() {
+                        group_replies.push(deferred[i].clone())
+                    }
+                    let body: nomak.protocol.ResponseBody = nomak.protocol.ResponseBody.LeaveGroup(resp)
+                    if defer_immediate {
+                        return StreamFrameOutcome.HeldReply { correlation_id: cid, api_version: ver, body }
+                    }
+                    let start: u64 = tx_buf.len()
+                    let enc_res: Result<(), nomak.protocol.Error> = try {
+                        nomak.protocol.encode_response_frame_into(
+                            cid,
+                            ver,
+                            body,
+                            b.config.max_frame_size,
+                            mut tx_buf,
+                        )?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    return match enc_res {
+                        .Ok(_) => {
+                            push_tx_bytes_chunk(mut tx_items, tx_head, start, tx_buf.len())
+                            StreamFrameOutcome.Enqueued
+                        }
+                        .Err(error) => StreamFrameOutcome.ProtocolError { error }
+                    }
+                }
+                _ => ()
+            }
             match b.dispatch_request_at(req, now_ms) {
                 .NoReply => StreamFrameOutcome.NoReply
                 .Reply { correlation_id, api_version, body } => {
+                    if defer_immediate {
+                        return StreamFrameOutcome.HeldReply { correlation_id, api_version, body }
+                    }
                     let start: u64 = tx_buf.len()
                     let enc_res: Result<(), nomak.protocol.Error> = try {
                         nomak.protocol.encode_response_frame_into(
@@ -3380,10 +3512,17 @@ pub fn Broker.process_frame_payload_stream(
                     e => .Err(e)
                 }
                 if env_res is .Ok((_, _, correlation_id)) {
-                    let start: u64 = tx_buf.len()
                     let resp: nomak.protocol.ApiVersionsResponse = nomak.protocol.ApiVersionsResponse.unsupported_version(
                         nomak.protocol.default_supported_apis(),
                     )
+                    if defer_immediate {
+                        return StreamFrameOutcome.HeldReply {
+                            correlation_id,
+                            api_version: 0,
+                            body: nomak.protocol.ResponseBody.ApiVersions(resp),
+                        }
+                    }
+                    let start: u64 = tx_buf.len()
                     let fb_res: Result<(), nomak.protocol.Error> = try {
                         nomak.protocol.encode_response_frame_into(
                             correlation_id,
@@ -3408,6 +3547,62 @@ pub fn Broker.process_frame_payload_stream(
             StreamFrameOutcome.ProtocolError { error: err }
         }
     }
+}
+
+/// Decodes one Kafka request payload from `rx_buf[payload_start..payload_end]`, dispatches it at
+/// `now_ms`, and enqueues the response frame directly into `(tx_buf, tx_items)`.
+pub fn Broker.process_frame_payload_stream(
+    mut b: Broker,
+    mut rx_buf: std.bytes.Bytes,
+    payload_start: u64,
+    payload_end: u64,
+    now_ms: i64,
+    mut tx_buf: std.bytes.Bytes,
+    mut tx_items: Vec<TxChunk>,
+    tx_head: u64,
+    defer_sync: bool,
+    mut dirty_sync: Vec<(u64, u64)>,
+    mut scratch_parts: Vec<ProducePartSpan>,
+) -> StreamFrameOutcome needs { std.sys.Fs, NativeCrc } {
+    let local_replies: Vec<DeferredGroupReply> = []
+    let outcome: StreamFrameOutcome = b.process_frame_payload_stream_for_conn(
+        0u64,
+        mut rx_buf,
+        payload_start,
+        payload_end,
+        now_ms,
+        mut tx_buf,
+        mut tx_items,
+        tx_head,
+        defer_sync,
+        mut dirty_sync,
+        mut scratch_parts,
+        false,
+        mut local_replies,
+    )
+    if !local_replies.is_empty() {
+        for i in 0..local_replies.len() {
+            let start: u64 = tx_buf.len()
+            let (cid, ver, body): (i32, i16, nomak.protocol.ResponseBody) = match local_replies[i] {
+                .JoinGroup { target, response } => (target.correlation_id, target.api_version, nomak.protocol.ResponseBody.JoinGroup(response.clone()))
+                .SyncGroup { target, response } => (target.correlation_id, target.api_version, nomak.protocol.ResponseBody.SyncGroup(response.clone()))
+            }
+            let enc_res: Result<(), nomak.protocol.Error> = try {
+                nomak.protocol.encode_response_frame_into(cid, ver, body, b.config.max_frame_size, mut tx_buf)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match enc_res {
+                .Ok(_) => {
+                    push_tx_bytes_chunk(mut tx_items, tx_head, start, tx_buf.len())
+                }
+                .Err(error) => return StreamFrameOutcome.ProtocolError { error }
+            }
+        }
+        return StreamFrameOutcome.Enqueued
+    }
+    outcome
 }
 
 /// Decodes one Kafka request payload, dispatches it at timestamp `now_ms` (including KIP-511

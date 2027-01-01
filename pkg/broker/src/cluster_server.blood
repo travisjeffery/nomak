@@ -2498,7 +2498,7 @@ pub fn ClusterServer.run_until(
             raft_in_conns = sweep_closed_raft_in(mut poller, move raft_in_conns)
         }
         if any_client_closed {
-            client_conns = sweep_closed_conns(mut poller, move client_conns, active_conns)
+            client_conns = sweep_closed_conns(mut poller, mut broker, move client_conns, active_conns)
         }
     }
 

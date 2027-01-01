@@ -12,6 +12,15 @@ priv const TX_FLUSH_BYTES: u64 = 65_536u64
 priv const MAX_RECV_ITERS_PER_EVENT: u64 = 8u64
 priv const GROUP_EXPIRE_INTERVAL_MS: i64 = 25
 
+/// Preserves strict FIFO correlation-id response ordering on a connection when one or more
+/// `JoinGroup` / `SyncGroup` requests are parked asynchronously.
+@derive(Eq)
+priv struct OrderedReplySlot {
+    correlation_id: i32
+    api_version: i16
+    ready: Option<nomak.protocol.ResponseBody>
+}
+
 /// Per-client non-blocking TCP connection state owned linearly by the server reactor.
 priv linear struct Conn {
     token: u64
@@ -23,6 +32,7 @@ priv linear struct Conn {
     tx_head: u64
     dirty_sync: Vec<(u64, u64)>
     scratch_parts: Vec<ProducePartSpan>
+    pending_order: Vec<OrderedReplySlot>
     wants_write: bool
     read_eof: bool
     closed: bool
@@ -341,6 +351,7 @@ priv fn accept_pending(
                         tx_head: 0,
                         dirty_sync: Vec.with_capacity<(u64, u64)>(8),
                         scratch_parts: Vec.with_capacity<ProducePartSpan>(8),
+                        pending_order: [],
                         wants_write: false,
                         read_eof: false,
                         closed: false,
@@ -379,6 +390,7 @@ priv fn drain_conn_frames(
     now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
     defer_batch_sync: bool,
+    mut group_replies: Vec<DeferredGroupReply>,
 ) needs { std.sys.Fs, NativeCrc } {
     let processed: u64 = 0
     while !conn.closed && conn.rx_pos < conn.rx.len() {
@@ -393,7 +405,9 @@ priv fn drain_conn_frames(
             .Ok(.Complete { payload_start, payload_end, next_pos }) => {
                 let has_more_rx: bool = rx_base + next_pos < conn.rx.len()
                 let defer_sync: bool = defer_batch_sync || has_more_rx || !conn.dirty_sync.is_empty()
-                let outcome: StreamFrameOutcome = broker.process_frame_payload_stream(
+                let defer_immediate: bool = !conn.pending_order.is_empty()
+                let outcome: StreamFrameOutcome = broker.process_frame_payload_stream_for_conn(
+                    conn.token,
                     mut conn.rx,
                     rx_base + payload_start,
                     rx_base + payload_end,
@@ -404,10 +418,28 @@ priv fn drain_conn_frames(
                     defer_sync,
                     mut conn.dirty_sync,
                     mut conn.scratch_parts,
+                    defer_immediate,
+                    mut group_replies,
                 )
                 conn.rx_pos = rx_base + next_pos
                 match outcome {
                     .Enqueued | .NoReply => {
+                        processed += 1
+                    }
+                    .Deferred { correlation_id, api_version } => {
+                        conn.pending_order.push(OrderedReplySlot {
+                            correlation_id,
+                            api_version,
+                            ready: .None,
+                        })
+                        processed += 1
+                    }
+                    .HeldReply { correlation_id, api_version, body } => {
+                        conn.pending_order.push(OrderedReplySlot {
+                            correlation_id,
+                            api_version,
+                            ready: .Some(body),
+                        })
                         processed += 1
                     }
                     .ProtocolError { .. } => {
@@ -539,6 +571,7 @@ priv fn service_conn_event(
     max_frame_size: u64,
     now_ms: i64,
     total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
+    mut group_replies: Vec<DeferredGroupReply>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, NativeCrc } {
     if ev.error {
         conn.closed = true
@@ -561,7 +594,7 @@ priv fn service_conn_event(
                 }
                 .Ok(got) => {
                     let more_likely: bool = got >= READ_CHUNK_BYTES && recv_iters < MAX_RECV_ITERS_PER_EVENT
-                    drain_conn_frames(mut conn, mut broker, max_frame_size, now_ms, total_requests, more_likely)
+                    drain_conn_frames(mut conn, mut broker, max_frame_size, now_ms, total_requests, more_likely, mut group_replies)
                     if conn.closed {
                         break
                     }
@@ -589,7 +622,7 @@ priv fn service_conn_event(
         flush_conn_tx(mut conn, broker)
     }
 
-    if !conn.closed && conn.read_eof && !conn_has_pending_tx(conn) {
+    if !conn.closed && conn.read_eof && !conn_has_pending_tx(conn) && conn.pending_order.is_empty() {
         conn.closed = true
     }
 
@@ -623,15 +656,171 @@ priv fn service_conn_event(
     }
 }
 
+priv fn update_conn_poll_interest(
+    mut conn: Conn,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll } {
+    if conn.closed {
+        return
+    }
+    let need_write: bool = conn_has_pending_tx(conn)
+    if need_write != conn.wants_write || conn.read_eof {
+        let interest: std.sys.Interest = if conn.read_eof {
+            std.sys.Interest.of(std.sys.InterestFlag.Writable)
+        } else if need_write {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+        } else {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable)
+        }
+        let mod_res: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.modify_fd(
+                mut poller,
+                conn.fd.borrow(),
+                std.sys.Token { raw: conn.token },
+                interest,
+            )?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if mod_res is .Err(_) {
+            conn.closed = true
+        } else {
+            conn.wants_write = need_write
+        }
+    }
+}
+
+priv fn flush_conn_ordered_replies(
+    mut conn: Conn,
+    max_frame_size: u64,
+) {
+    let ready_count: u64 = 0
+    while ready_count < conn.pending_order.len() {
+        if conn.pending_order[ready_count].ready is .Some(_) {
+            ready_count += 1
+        } else {
+            break
+        }
+    }
+    if ready_count == 0 {
+        return
+    }
+    for i in 0..ready_count {
+        let slot: OrderedReplySlot = conn.pending_order[i]
+        if slot.ready is .Some(body) {
+            let start: u64 = conn.tx_buf.len()
+            let enc_res: Result<(), nomak.protocol.Error> = try {
+                nomak.protocol.encode_response_frame_into(
+                    slot.correlation_id,
+                    slot.api_version,
+                    body,
+                    max_frame_size,
+                    mut conn.tx_buf,
+                )?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match enc_res {
+                .Ok(_) => {
+                    push_tx_bytes_chunk(mut conn.tx_items, conn.tx_head, start, conn.tx_buf.len())
+                }
+                .Err(_) => {
+                    conn.closed = true
+                    break
+                }
+            }
+        }
+    }
+    let remaining: Vec<OrderedReplySlot> = []
+    for i in ready_count..conn.pending_order.len() {
+        remaining.push(conn.pending_order[i].clone())
+    }
+    conn.pending_order = remaining
+}
+
+priv fn dispatch_group_replies(
+    mut conns: Vec<Conn>,
+    mut poller: std.sys.Poller,
+    broker: Broker,
+    max_frame_size: u64,
+    mut group_replies: Vec<DeferredGroupReply>,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let any_closed: bool = false
+    for i in 0..group_replies.len() {
+        let (target, body): (GroupReplyTarget, nomak.protocol.ResponseBody) = match group_replies[i] {
+            .JoinGroup { target, response } => (target, nomak.protocol.ResponseBody.JoinGroup(response.clone()))
+            .SyncGroup { target, response } => (target, nomak.protocol.ResponseBody.SyncGroup(response.clone()))
+        }
+        if find_conn_index(conns, target.conn_token) is .Some(idx) {
+            if !conns[idx].closed {
+                let matched_slot: bool = for s in 0..conns[idx].pending_order.len() {
+                    if conns[idx].pending_order[s].correlation_id == target.correlation_id
+                        && conns[idx].pending_order[s].ready is .None
+                    {
+                        conns[idx].pending_order[s].ready = .Some(body.clone())
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if matched_slot {
+                    flush_conn_ordered_replies(mut conns[idx], max_frame_size)
+                } else {
+                    let start: u64 = conns[idx].tx_buf.len()
+                    let enc_res: Result<(), nomak.protocol.Error> = try {
+                        nomak.protocol.encode_response_frame_into(
+                            target.correlation_id,
+                            target.api_version,
+                            body,
+                            max_frame_size,
+                            mut conns[idx].tx_buf,
+                        )?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match enc_res {
+                        .Ok(_) => {
+                            push_tx_bytes_chunk(mut conns[idx].tx_items, conns[idx].tx_head, start, conns[idx].tx_buf.len())
+                        }
+                        .Err(_) => {
+                            conns[idx].closed = true
+                        }
+                    }
+                }
+                if !conns[idx].closed {
+                    flush_conn_dirty_sync(mut conns[idx], broker)
+                    if !conns[idx].closed && conn_has_pending_tx(conns[idx]) {
+                        flush_conn_tx(mut conns[idx], broker)
+                    }
+                    if !conns[idx].closed && conns[idx].read_eof && !conn_has_pending_tx(conns[idx]) && conns[idx].pending_order.is_empty() {
+                        conns[idx].closed = true
+                    }
+                    update_conn_poll_interest(mut conns[idx], mut poller)
+                }
+                if conns[idx].closed {
+                    any_closed = true
+                }
+            }
+        }
+    }
+    group_replies.clear()
+    any_closed
+}
+
 priv fn sweep_closed_conns(
     mut poller: std.sys.Poller,
+    mut broker: Broker,
     move conns: Vec<Conn>,
     active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Vec<Conn> needs { std.sys.Net, std.sys.Poll } {
     let kept: Vec<Conn> = Vec.new_linear<Conn>()
     for c in move conns {
         if c.closed {
-            let Conn { fd, .. } = move c
+            let Conn { token, fd, .. } = move c
+            broker.drop_group_waiters_for_conn(token)
             deregister_fd_quiet(mut poller, fd.borrow())
             std.sys.Net.close_quiet(move fd)
             atomic_dec(active_conns)
@@ -711,14 +900,20 @@ pub fn Server.run_until(
             check_stop = true
         }
 
+        let any_closed: bool = false
+        let group_replies: Vec<DeferredGroupReply> = []
         let now_ms: i64 = (std.sys.Clock.now() / 1_000_000u64).to_i64()
         if now_ms >= next_expire_ms {
-            let _ = broker.expire_group_members(now_ms)
+            let tick_replies: Vec<DeferredGroupReply> = broker.tick_groups(now_ms)
+            if !tick_replies.is_empty() {
+                if dispatch_group_replies(mut conns, mut poller, broker, max_frame_size, mut tick_replies) {
+                    any_closed = true
+                }
+            }
             next_expire_ms = now_ms + GROUP_EXPIRE_INTERVAL_MS
             check_stop = true
         }
 
-        let any_closed: bool = false
         for i in 0..events.len() {
             let ev: std.sys.PollEvent = events[i]
             let tok: u64 = ev.token.raw
@@ -738,15 +933,21 @@ pub fn Server.run_until(
                     max_frame_size,
                     now_ms,
                     total_requests,
+                    mut group_replies,
                 )
                 if conns[idx].closed {
                     any_closed = true
+                }
+                if !group_replies.is_empty() {
+                    if dispatch_group_replies(mut conns, mut poller, broker, max_frame_size, mut group_replies) {
+                        any_closed = true
+                    }
                 }
             }
         }
 
         if any_closed {
-            conns = sweep_closed_conns(mut poller, move conns, active_conns)
+            conns = sweep_closed_conns(mut poller, mut broker, move conns, active_conns)
         }
     }
 

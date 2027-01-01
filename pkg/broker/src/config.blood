@@ -24,6 +24,9 @@ pub const MAX_PARTITIONS_PER_TOPIC: i32 = 1024
 /// Default timeout in milliseconds waiting for a Raft consensus commit on client writes.
 pub const DEFAULT_RAFT_REQUEST_TIMEOUT_MS: u64 = 5_000
 
+/// Default delay in milliseconds before completing the initial rebalance of an empty consumer group.
+pub const DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: i32 = 0
+
 /// Configuration for a [[Broker]], [[Server]], or multi-broker [[ClusterServer]].
 @derive(Eq)
 pub struct Config {
@@ -48,6 +51,8 @@ pub struct Config {
     pub raft_election_max_ticks: u64 = nomak.raft.DEFAULT_ELECTION_TIMEOUT_MAX_TICKS
     pub raft_heartbeat_ticks: u64 = nomak.raft.DEFAULT_HEARTBEAT_INTERVAL_TICKS
     pub raft_request_timeout_ms: u64 = DEFAULT_RAFT_REQUEST_TIMEOUT_MS
+    /// Initial rebalance delay in milliseconds for classic consumer groups transitioning out of `Empty`.
+    pub group_initial_rebalance_delay_ms: i32 = DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS
 }
 
 pub fn Config.default() -> Config {
@@ -122,6 +127,10 @@ pub fn Config.with_raft_request_timeout_ms(c: Config, raft_request_timeout_ms: u
     Config { raft_request_timeout_ms, ..c.clone() }
 }
 
+pub fn Config.with_group_initial_rebalance_delay_ms(c: Config, group_initial_rebalance_delay_ms: i32) -> Config {
+    Config { group_initial_rebalance_delay_ms, ..c.clone() }
+}
+
 /// Returns true when multi-broker Raft clustering is enabled (`peers` or `raft_listen_addr` configured).
 pub fn Config.is_clustered(c: Config) -> bool {
     !c.peers.is_empty() || c.raft_listen_addr is .Some(_)
@@ -169,6 +178,9 @@ pub fn Config.validate(c: Config) fails { Error } {
     }
     if c.max_frame_size < 64 {
         fail Error.InvalidConfig { reason: "max_frame_size must be at least 64 bytes" }
+    }
+    if c.group_initial_rebalance_delay_ms < 0 {
+        fail Error.InvalidConfig { reason: "group_initial_rebalance_delay_ms must be non-negative" }
     }
     try {
         c.storage.validate()?

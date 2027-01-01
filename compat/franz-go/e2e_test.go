@@ -3,14 +3,17 @@ package franzgoe2e
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -900,5 +903,599 @@ func TestBrokerRestartPersistence(t *testing.T) {
 	}
 	if err := extra.Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("unexpected error polling empty tail: %v", err)
+	}
+}
+
+type groupManageErrHook struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func (h *groupManageErrHook) OnGroupManageError(err error) {
+	h.mu.Lock()
+	h.errs = append(h.errs, err)
+	h.mu.Unlock()
+}
+
+func (h *groupManageErrHook) snapshot() []error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]error, len(h.errs))
+	copy(out, h.errs)
+	return out
+}
+
+func TestConcurrentConsumerGroupJoin(t *testing.T) {
+	bin := resolveNomakBin(t)
+	bp := startBroker(t, bin, t.TempDir())
+	defer bp.stop(t)
+
+	const numPartitions = 16
+	const recsPerPart = 10
+	const totalRecs = numPartitions * recsPerPart
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	adminCl, adm := newAdmin(t, bp.addr)
+	defer adminCl.Close()
+
+	for _, n := range []int{2, 4, 8} {
+		t.Run(fmt.Sprintf("members_%d", n), func(t *testing.T) {
+			topic := fmt.Sprintf("franz-concurrent-cg-%d", n)
+			group := fmt.Sprintf("franz-concurrent-group-%d", n)
+			createTopic(t, ctx, adm, topic, numPartitions, nil)
+
+			prod, err := kgo.NewClient(
+				kgo.SeedBrokers(bp.addr),
+				kgo.RecordPartitioner(kgo.ManualPartitioner()),
+			)
+			if err != nil {
+				t.Fatalf("new producer: %v", err)
+			}
+			expected := make(map[string]bool, totalRecs)
+			var recs []*kgo.Record
+			for p := int32(0); p < numPartitions; p++ {
+				for j := 0; j < recsPerPart; j++ {
+					v := fmt.Sprintf("m%d-p%02d-r%02d", n, p, j)
+					expected[v] = true
+					recs = append(recs, &kgo.Record{
+						Topic:     topic,
+						Partition: p,
+						Value:     []byte(v),
+					})
+				}
+			}
+			if err := prod.ProduceSync(ctx, recs...).FirstErr(); err != nil {
+				prod.Close()
+				t.Fatalf("produce: %v", err)
+			}
+			prod.Close()
+
+			var mu sync.Mutex
+			assigned := make([][]int32, n)
+			seen := make(map[string]int, totalRecs)
+			seenByMember := make([]int, n)
+			hooks := make([]*groupManageErrHook, n)
+			clients := make([]*kgo.Client, n)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			subCtx, subCancel := context.WithTimeout(ctx, 20*time.Second)
+			defer subCancel()
+			pollErrs := make(chan error, n)
+
+			for i := 0; i < n; i++ {
+				idx := i
+				h := &groupManageErrHook{}
+				hooks[idx] = h
+				cl, err := kgo.NewClient(
+					kgo.SeedBrokers(bp.addr),
+					kgo.ClientID(fmt.Sprintf("concurrent-%d-%d", n, idx)),
+					kgo.ConsumerGroup(group),
+					kgo.Balancers(kgo.RangeBalancer()),
+					kgo.ConsumeTopics(topic),
+					kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+					kgo.DisableAutoCommit(),
+					kgo.WithHooks(h),
+					kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
+						parts := append([]int32(nil), m[topic]...)
+						mu.Lock()
+						assigned[idx] = parts
+						mu.Unlock()
+					}),
+					kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
+						if len(m[topic]) == 0 {
+							return
+						}
+						mu.Lock()
+						assigned[idx] = nil
+						mu.Unlock()
+					}),
+					kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, _ map[string][]int32) {
+						mu.Lock()
+						assigned[idx] = nil
+						mu.Unlock()
+					}),
+				)
+				if err != nil {
+					t.Fatalf("new consumer %d: %v", idx, err)
+				}
+				clients[idx] = cl
+			}
+			defer func() {
+				subCancel()
+				for _, cl := range clients {
+					cl.Close()
+				}
+			}()
+
+			for i := 0; i < n; i++ {
+				idx := i
+				cl := clients[idx]
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for {
+						fetches := cl.PollFetches(subCtx)
+						if errs := fetches.Errors(); len(errs) > 0 {
+							for _, fe := range errs {
+								if errors.Is(fe.Err, context.Canceled) || errors.Is(fe.Err, context.DeadlineExceeded) {
+									return
+								}
+								pollErrs <- fmt.Errorf("consumer %d fetch error: %v", idx, fe.Err)
+								return
+							}
+						}
+						mu.Lock()
+						fetches.EachRecord(func(r *kgo.Record) {
+							v := string(r.Value)
+							seen[v]++
+							seenByMember[idx]++
+						})
+						done := len(seen) >= totalRecs
+						mu.Unlock()
+						if done {
+							// Keep polling until canceled so we don't trigger a rebalance while peers finish joining.
+							return
+						}
+					}
+				}()
+			}
+
+			close(start)
+
+			deadline := time.Now().Add(15 * time.Second)
+			var lastDiag string
+			settled := false
+			for time.Now().Before(deadline) {
+				select {
+				case err := <-pollErrs:
+					t.Fatalf("%v", err)
+				default:
+				}
+				mu.Lock()
+				owner := make(map[int32]int, numPartitions)
+				overlap := false
+				emptyMembers := 0
+				for i := 0; i < n; i++ {
+					if len(assigned[i]) == 0 {
+						emptyMembers++
+					}
+					for _, p := range assigned[i] {
+						if prev, exists := owner[p]; exists {
+							overlap = true
+							lastDiag = fmt.Sprintf("partition %d owned by both %d and %d", p, prev, i)
+						}
+						owner[p] = i
+					}
+				}
+				gotAll := len(seen) == totalRecs
+				if !overlap && emptyMembers == 0 && len(owner) == numPartitions && gotAll {
+					settled = true
+				} else {
+					lastDiag = fmt.Sprintf("overlap=%v emptyMembers=%d assignedParts=%d/%d seen=%d/%d assigned=%v",
+						overlap, emptyMembers, len(owner), numPartitions, len(seen), totalRecs, assigned)
+				}
+				mu.Unlock()
+				if settled {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			for i, h := range hooks {
+				if errs := h.snapshot(); len(errs) > 0 {
+					t.Fatalf("consumer %d hit group manage errors: %v", i, errs)
+				}
+			}
+			if !settled {
+				t.Fatalf("group did not converge with valid non-overlapping assignment and full consumption: %s", lastDiag)
+			}
+
+			subCancel()
+			wg.Wait()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) != totalRecs {
+				t.Fatalf("expected %d unique records consumed, got %d", totalRecs, len(seen))
+			}
+			for v, count := range seen {
+				if !expected[v] {
+					t.Fatalf("unexpected record %q", v)
+				}
+				if count < 1 {
+					t.Fatalf("record %q consumed %d times (expected >= 1)", v, count)
+				}
+			}
+			for i := 0; i < n; i++ {
+				if len(assigned[i]) == 0 {
+					t.Fatalf("consumer %d ended with empty assignment", i)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncGroupBarrierAndRebalanceInProgress(t *testing.T) {
+	bin := resolveNomakBin(t)
+	bp := startBroker(t, bin, t.TempDir())
+	defer bp.stop(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	newRawClient := func(id string) *kgo.Client {
+		t.Helper()
+		cl, err := kgo.NewClient(
+			kgo.SeedBrokers(bp.addr),
+			kgo.ClientID(id),
+		)
+		if err != nil {
+			t.Fatalf("new client %s: %v", id, err)
+		}
+		return cl
+	}
+	joinStep1 := func(cl *kgo.Client, group string) string {
+		t.Helper()
+		req := kmsg.NewPtrJoinGroupRequest()
+		req.Group = group
+		req.SessionTimeoutMillis = 10000
+		req.RebalanceTimeoutMillis = 15000
+		req.ProtocolType = "consumer"
+		proto := kmsg.NewJoinGroupRequestProtocol()
+		proto.Name = "range"
+		proto.Metadata = []byte{0x01}
+		req.Protocols = append(req.Protocols, proto)
+		resp, err := req.RequestWith(ctx, cl)
+		if err != nil {
+			t.Fatalf("JoinGroup step1: %v", err)
+		}
+		if resp.ErrorCode != 79 { // MEMBER_ID_REQUIRED
+			t.Fatalf("expected MEMBER_ID_REQUIRED (79), got error=%d", resp.ErrorCode)
+		}
+		return resp.MemberID
+	}
+	joinStep2Async := func(cl *kgo.Client, group, memberID string) <-chan struct {
+		resp *kmsg.JoinGroupResponse
+		err  error
+	} {
+		ch := make(chan struct {
+			resp *kmsg.JoinGroupResponse
+			err  error
+		}, 1)
+		go func() {
+			req := kmsg.NewPtrJoinGroupRequest()
+			req.Group = group
+			req.SessionTimeoutMillis = 10000
+			req.RebalanceTimeoutMillis = 15000
+			req.MemberID = memberID
+			req.ProtocolType = "consumer"
+			proto := kmsg.NewJoinGroupRequestProtocol()
+			proto.Name = "range"
+			proto.Metadata = []byte{0x01}
+			req.Protocols = append(req.Protocols, proto)
+			resp, err := req.RequestWith(ctx, cl)
+			ch <- struct {
+				resp *kmsg.JoinGroupResponse
+				err  error
+			}{resp, err}
+		}()
+		return ch
+	}
+
+	// Subtest 1: follower SyncGroup waits for leader SyncGroup and receives leader's assignment (never empty error=0).
+	t.Run("follower_waits_for_leader", func(t *testing.T) {
+		group := "raw-barrier-group"
+		cl1 := newRawClient("raw-1")
+		defer cl1.Close()
+		cl2 := newRawClient("raw-2")
+		defer cl2.Close()
+
+		m1 := joinStep1(cl1, group)
+		m2 := joinStep1(cl2, group)
+
+		j1Ch := joinStep2Async(cl1, group, m1)
+		j2Ch := joinStep2Async(cl2, group, m2)
+
+		j1 := <-j1Ch
+		j2 := <-j2Ch
+		if j1.err != nil || j2.err != nil {
+			t.Fatalf("JoinGroup errors: j1=%v j2=%v", j1.err, j2.err)
+		}
+		if j1.resp.ErrorCode != 0 || j2.resp.ErrorCode != 0 {
+			t.Fatalf("JoinGroup error codes: j1=%d j2=%d", j1.resp.ErrorCode, j2.resp.ErrorCode)
+		}
+		if j1.resp.Generation != j2.resp.Generation {
+			t.Fatalf("members got different generations: m1=%d m2=%d", j1.resp.Generation, j2.resp.Generation)
+		}
+		if j1.resp.LeaderID != j2.resp.LeaderID {
+			t.Fatalf("members got different leaders: m1=%s m2=%s", j1.resp.LeaderID, j2.resp.LeaderID)
+		}
+
+		leaderCl, followerCl := cl1, cl2
+		leaderID, followerID := m1, m2
+		leaderResp := j1.resp
+		if j2.resp.LeaderID == m2 {
+			leaderCl, followerCl = cl2, cl1
+			leaderID, followerID = m2, m1
+			leaderResp = j2.resp
+		}
+		if len(leaderResp.Members) != 2 {
+			t.Fatalf("expected leader to see 2 members, got %d", len(leaderResp.Members))
+		}
+
+		// Follower sends SyncGroup BEFORE leader.
+		syncFollowerCh := make(chan struct {
+			resp *kmsg.SyncGroupResponse
+			err  error
+		}, 1)
+		go func() {
+			req := kmsg.NewPtrSyncGroupRequest()
+			req.Group = group
+			req.Generation = leaderResp.Generation
+			req.MemberID = followerID
+			req.ProtocolType = kmsg.StringPtr("consumer")
+			req.Protocol = kmsg.StringPtr("range")
+			resp, err := req.RequestWith(ctx, followerCl)
+			syncFollowerCh <- struct {
+				resp *kmsg.SyncGroupResponse
+				err  error
+			}{resp, err}
+		}()
+
+		select {
+		case early := <-syncFollowerCh:
+			t.Fatalf("follower SyncGroup returned BEFORE leader synced: err=%v code=%d assignment_len=%d",
+				early.err, early.resp.ErrorCode, len(early.resp.MemberAssignment))
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		// Leader sends SyncGroup with distinct non-empty assignments.
+		leaderAssign := []byte{0x00, 0x01, 0xAA, 0xBB}
+		followerAssign := []byte{0x00, 0x01, 0xCC, 0xDD}
+		lsReq := kmsg.NewPtrSyncGroupRequest()
+		lsReq.Group = group
+		lsReq.Generation = leaderResp.Generation
+		lsReq.MemberID = leaderID
+		lsReq.ProtocolType = kmsg.StringPtr("consumer")
+		lsReq.Protocol = kmsg.StringPtr("range")
+		a1 := kmsg.NewSyncGroupRequestGroupAssignment()
+		a1.MemberID = leaderID
+		a1.MemberAssignment = leaderAssign
+		a2 := kmsg.NewSyncGroupRequestGroupAssignment()
+		a2.MemberID = followerID
+		a2.MemberAssignment = followerAssign
+		lsReq.GroupAssignment = append(lsReq.GroupAssignment, a1, a2)
+
+		lsResp, err := lsReq.RequestWith(ctx, leaderCl)
+		if err != nil || lsResp.ErrorCode != 0 {
+			t.Fatalf("leader SyncGroup failed: err=%v code=%d", err, lsResp.ErrorCode)
+		}
+		if !bytes.Equal(lsResp.MemberAssignment, leaderAssign) {
+			t.Fatalf("leader assignment mismatch: got=%x want=%x", lsResp.MemberAssignment, leaderAssign)
+		}
+
+		fs := <-syncFollowerCh
+		if fs.err != nil || fs.resp.ErrorCode != 0 {
+			t.Fatalf("follower SyncGroup failed: err=%v code=%d", fs.err, fs.resp.ErrorCode)
+		}
+		if !bytes.Equal(fs.resp.MemberAssignment, followerAssign) {
+			t.Fatalf("follower assignment mismatch: got=%x want=%x", fs.resp.MemberAssignment, followerAssign)
+		}
+	})
+
+	// Subtest 2: a waiting follower SyncGroup receives REBALANCE_IN_PROGRESS when a new member triggers rebalance.
+	t.Run("waiting_sync_aborted_with_rebalance_in_progress", func(t *testing.T) {
+		group := "raw-rebalance-abort"
+		cl1 := newRawClient("raw-a1")
+		defer cl1.Close()
+		cl2 := newRawClient("raw-a2")
+		defer cl2.Close()
+		cl3 := newRawClient("raw-a3")
+		defer cl3.Close()
+
+		m1 := joinStep1(cl1, group)
+		m2 := joinStep1(cl2, group)
+		j1Ch := joinStep2Async(cl1, group, m1)
+		j2Ch := joinStep2Async(cl2, group, m2)
+		j1 := <-j1Ch
+		j2 := <-j2Ch
+		if j1.err != nil || j2.err != nil || j1.resp.ErrorCode != 0 || j2.resp.ErrorCode != 0 {
+			t.Fatalf("initial JoinGroup failed: j1=(%v,%d) j2=(%v,%d)", j1.err, j1.resp.ErrorCode, j2.err, j2.resp.ErrorCode)
+		}
+
+		followerCl := cl2
+		followerID := m2
+		if j2.resp.LeaderID == m2 {
+			followerCl = cl1
+			followerID = m1
+		}
+
+		syncFollowerCh := make(chan struct {
+			resp *kmsg.SyncGroupResponse
+			err  error
+		}, 1)
+		go func() {
+			req := kmsg.NewPtrSyncGroupRequest()
+			req.Group = group
+			req.Generation = j1.resp.Generation
+			req.MemberID = followerID
+			req.ProtocolType = kmsg.StringPtr("consumer")
+			req.Protocol = kmsg.StringPtr("range")
+			resp, err := req.RequestWith(ctx, followerCl)
+			syncFollowerCh <- struct {
+				resp *kmsg.SyncGroupResponse
+				err  error
+			}{resp, err}
+		}()
+
+		time.Sleep(150 * time.Millisecond)
+
+		// m3 starts joining -> triggers PreparingRebalance -> waiting follower SyncGroup MUST get REBALANCE_IN_PROGRESS (27).
+		m3 := joinStep1(cl3, group)
+		_ = joinStep2Async(cl3, group, m3)
+
+		select {
+		case fs := <-syncFollowerCh:
+			if fs.err != nil {
+				t.Fatalf("follower SyncGroup transport error: %v", fs.err)
+			}
+			if fs.resp.ErrorCode != 27 { // REBALANCE_IN_PROGRESS
+				t.Fatalf("expected REBALANCE_IN_PROGRESS (27), got code=%d assignment_len=%d",
+					fs.resp.ErrorCode, len(fs.resp.MemberAssignment))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("waiting follower SyncGroup was not aborted with REBALANCE_IN_PROGRESS")
+		}
+	})
+}
+
+func sendRawFrame(t *testing.T, conn net.Conn, apiKey, apiVer int16, corrID int32, clientID string, req kmsg.Request) {
+	t.Helper()
+	var buf []byte
+	buf = append(buf, 0, 0, 0, 0) // frame size placeholder
+	buf = binary.BigEndian.AppendUint16(buf, uint16(apiKey))
+	buf = binary.BigEndian.AppendUint16(buf, uint16(apiVer))
+	buf = binary.BigEndian.AppendUint32(buf, uint32(corrID))
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(clientID)))
+	buf = append(buf, clientID...)
+	if req.IsFlexible() {
+		buf = append(buf, 0) // empty request header tagged fields (header v2)
+	}
+	buf = req.AppendTo(buf)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(len(buf)-4))
+	if _, err := conn.Write(buf); err != nil {
+		t.Fatalf("write frame key=%d corr=%d: %v", apiKey, corrID, err)
+	}
+}
+
+func readRawRespHeader(t *testing.T, conn net.Conn) (corrID int32, payload []byte) {
+	t.Helper()
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		t.Fatalf("read response len: %v", err)
+	}
+	n := binary.BigEndian.Uint32(lenBuf[:])
+	payload = make([]byte, n)
+	if _, err := io.ReadFull(conn, payload); err != nil {
+		t.Fatalf("read response body (%d bytes): %v", n, err)
+	}
+	corrID = int32(binary.BigEndian.Uint32(payload[0:4]))
+	return corrID, payload
+}
+
+func TestJoinGroupPipelinedLeaveGroupFIFO(t *testing.T) {
+	bin := resolveNomakBin(t)
+	bp := startBroker(t, bin, t.TempDir())
+	defer bp.stop(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Create pending member m2 so m1's JoinGroup is parked in PreparingRebalance.
+	cl2, err := kgo.NewClient(kgo.SeedBrokers(bp.addr), kgo.ClientID("fifo-m2"))
+	if err != nil {
+		t.Fatalf("new cl2: %v", err)
+	}
+	defer cl2.Close()
+
+	group := "fifo-pipeline-group"
+	j2 := kmsg.NewPtrJoinGroupRequest()
+	j2.Group = group
+	j2.SessionTimeoutMillis = 10000
+	j2.RebalanceTimeoutMillis = 15000
+	j2.ProtocolType = "consumer"
+	p2 := kmsg.NewJoinGroupRequestProtocol()
+	p2.Name = "range"
+	p2.Metadata = []byte{0x01}
+	j2.Protocols = append(j2.Protocols, p2)
+	j2Resp, err := j2.RequestWith(ctx, cl2)
+	if err != nil || j2Resp.ErrorCode != 79 {
+		t.Fatalf("expected MEMBER_ID_REQUIRED for m2, got err=%v code=%d", err, j2Resp.ErrorCode)
+	}
+
+	// Open a raw TCP socket for m1 so we can pipeline JoinGroup(corr=10) + LeaveGroup(corr=11).
+	conn, err := net.DialTimeout("tcp", bp.addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial broker: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	// Step 1: JoinGroup("") -> MEMBER_ID_REQUIRED (corr=1)
+	j1s1 := kmsg.NewPtrJoinGroupRequest()
+	j1s1.Version = 9
+	j1s1.Group = group
+	j1s1.SessionTimeoutMillis = 10000
+	j1s1.RebalanceTimeoutMillis = 15000
+	j1s1.ProtocolType = "consumer"
+	p1 := kmsg.NewJoinGroupRequestProtocol()
+	p1.Name = "range"
+	p1.Metadata = []byte{0x01}
+	j1s1.Protocols = append(j1s1.Protocols, p1)
+	sendRawFrame(t, conn, j1s1.Key(), j1s1.Version, 1, "fifo-m1", j1s1)
+	c1, body1 := readRawRespHeader(t, conn)
+	if c1 != 1 {
+		t.Fatalf("step1 corr mismatch: got %d want 1", c1)
+	}
+	r1 := kmsg.NewPtrJoinGroupResponse()
+	r1.Version = 9
+	// Flexible response header v1 has 1 byte empty tagged fields after correlation id.
+	if err := r1.ReadFrom(body1[5:]); err != nil {
+		t.Fatalf("decode step1 JoinGroupResponse: %v", err)
+	}
+	if r1.ErrorCode != 79 {
+		t.Fatalf("expected MEMBER_ID_REQUIRED (79) for m1, got %d", r1.ErrorCode)
+	}
+	m1 := r1.MemberID
+
+	// Step 2: Pipeline JoinGroup(m1, corr=10) followed immediately by LeaveGroup(m1, corr=11).
+	j1s2 := kmsg.NewPtrJoinGroupRequest()
+	j1s2.Version = 9
+	j1s2.Group = group
+	j1s2.SessionTimeoutMillis = 10000
+	j1s2.RebalanceTimeoutMillis = 15000
+	j1s2.MemberID = m1
+	j1s2.ProtocolType = "consumer"
+	j1s2.Protocols = append(j1s2.Protocols, p1)
+
+	lg := kmsg.NewPtrLeaveGroupRequest()
+	lg.Version = 5
+	lg.Group = group
+	lm := kmsg.NewLeaveGroupRequestMember()
+	lm.MemberID = m1
+	lg.Members = append(lg.Members, lm)
+
+	sendRawFrame(t, conn, j1s2.Key(), j1s2.Version, 10, "fifo-m1", j1s2)
+	sendRawFrame(t, conn, lg.Key(), lg.Version, 11, "fifo-m1", lg)
+
+	// Responses MUST arrive in strict FIFO request order: corr=10 then corr=11.
+	got1, _ := readRawRespHeader(t, conn)
+	got2, _ := readRawRespHeader(t, conn)
+	if got1 != 10 || got2 != 11 {
+		t.Fatalf("out-of-order response correlation IDs: got (%d, %d), want (10, 11)", got1, got2)
 	}
 }
