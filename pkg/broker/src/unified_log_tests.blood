@@ -1,0 +1,214 @@
+namespace nomak.broker
+
+test "HardStateLog batches per-group updates, compacts, recovers torn tails, and PartitionSnapshotMeta round-trips" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/hs-test/shards/0"
+        {
+            let log: HardStateLog = HardStateLog.open(dir)?
+            defer HardStateLog.close_quiet(move log)
+            log.append_batch(
+                [
+                    GroupDurableState { group_id: 0, current_term: 1, voted_for: .Some(0), snapshot_index: 0, snapshot_term: 0, log_start_offset: 0 },
+                    GroupDurableState { group_id: 1, current_term: 2, voted_for: .Some(1), snapshot_index: 5, snapshot_term: 1, log_start_offset: 10 },
+                    GroupDurableState { group_id: 2, current_term: 3, voted_for: .None, snapshot_index: 0, snapshot_term: 0, log_start_offset: 0 },
+                ],
+                true,
+            )?
+            // Update group 1 term & compact
+            log.append_batch(
+                [GroupDurableState { group_id: 1, current_term: 4, voted_for: .Some(2), snapshot_index: 8, snapshot_term: 3, log_start_offset: 42 }],
+                true,
+            )?
+            log.compact()?
+        }
+
+        // Inject torn trailing bytes and reopen
+        let path: str = std.path.join(dir, "hard_state.log")
+        let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => fail wrap_io(e) }
+        raw.push_bytes(b"\x4e\x4d\x48\x53\x00\x01broken")
+        try { std.sys.Fs.write(path, raw)? } catch { e => fail wrap_io(e) }
+
+        let log2: HardStateLog = HardStateLog.open(dir)?
+        defer HardStateLog.close_quiet(move log2)
+        assert log2.get(0) == .Some(GroupDurableState { group_id: 0, current_term: 1, voted_for: .Some(0), snapshot_index: 0, snapshot_term: 0, log_start_offset: 0 })
+        assert log2.get(1) == .Some(GroupDurableState { group_id: 1, current_term: 4, voted_for: .Some(2), snapshot_index: 8, snapshot_term: 3, log_start_offset: 42 })
+        assert log2.get(2) == .Some(GroupDurableState { group_id: 2, current_term: 3, voted_for: .None, snapshot_index: 0, snapshot_term: 0, log_start_offset: 0 })
+    }
+
+    let snap: PartitionSnapshotMeta = PartitionSnapshotMeta {
+        group_id: 17,
+        last_included_raft_index: 120,
+        last_included_raft_term: 5,
+        log_start_offset: 500,
+        next_offset: 500,
+        last_leader_epoch: 5,
+    }
+    let enc: Vec<u8> = encode_partition_snapshot_meta(snap)
+    assert decode_partition_snapshot_meta(enc.view_of())? == snap
+}
+
+test "unified partition log hides uncommitted tail past HW, supports extent read, conflict truncation, and crash reconciliation" {
+    provide { std.sys.MemFs } {
+        let data_dir: str = "/unified-part-test"
+        let scfg: nomak.storage.Config = nomak.storage.Config.default()
+            .with_segment_max_bytes(160)
+            .with_index_interval_bytes(32)
+        let b1: Vec<u8> = make_test_batch(["r0", "r1"], 1_700_000_000_000)?
+        let b2: Vec<u8> = make_test_batch(["r2", "r3"], 1_700_000_001_000)?
+        let b3: Vec<u8> = make_test_batch(["r4-uncommitted"], 1_700_000_002_000)?
+
+        let p: Partition = Partition.open(data_dir, "events", 0, scfg)?
+        defer Partition.close_quiet(move p)
+        let pdir: str = partition_dir(data_dir, "events", 0)
+        let ridx: RaftIndexLog = RaftIndexLog.open(pdir, 0)?
+        defer RaftIndexLog.close_quiet(move ridx)
+
+        // Append batch 1 (raft index 1, term 2) uncommitted
+        let PartitionUncommittedAppend.Ok { base_offset: bo1, next_offset: no1, seg_base_offset: sb1, file_pos: fp1, byte_len: bl1, .. } =
+            p.append_uncommitted_batches(b1.view_of(), 2, false) else {
+                assert false
+                return
+            }
+        assert bo1 == 0 && no1 == 2
+        ridx.append(
+            RaftIndexEntry {
+                raft_index: 1,
+                raft_term: 2,
+                kind: RAFT_ENTRY_DATA,
+                kafka_base_offset: bo1,
+                kafka_next_offset: no1,
+                seg_base_offset: sb1,
+                file_pos: fp1,
+                byte_len: bl1.to_u32(),
+            },
+            true,
+        )?
+
+        // Before HW advances, Fetch and ListOffsets(LATEST) must see HW == 0!
+        assert p.high_watermark() == 0
+        assert p.next_offset() == 2
+        let f_before: PartitionFetchOutcome = p.fetch_batches(0, 1_048_576)
+        assert f_before.high_watermark == 0
+        assert f_before.records == .Some([])
+        assert p.list_offset_with_epoch(nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP, 2).offset == 0
+
+        // Advance HW to 2 -> batch 1 immediately readable with zero copy!
+        p.set_high_watermark(2)
+        let f_after: PartitionFetchOutcome = p.fetch_batches(0, 1_048_576)
+        assert f_after.high_watermark == 2
+        let .Some(got_raw) = f_after.records else { assert false; return }
+        let ext_raw: Vec<u8> = p.read_extent(sb1, fp1, bl1)?
+        assert got_raw == ext_raw
+
+        // Append NoOp (index 2) + batch 2 (index 3) + uncommitted batch 3 (index 4)
+        ridx.append(RaftIndexEntry { raft_index: 2, raft_term: 2, kind: RAFT_ENTRY_NOOP, kafka_base_offset: 2, kafka_next_offset: 2 }, false)?
+        let PartitionUncommittedAppend.Ok { base_offset: bo2, next_offset: no2, seg_base_offset: sb2, file_pos: fp2, byte_len: bl2, .. } =
+            p.append_uncommitted_batches(b2.view_of(), 2, false) else { assert false; return }
+        ridx.append(
+            RaftIndexEntry {
+                raft_index: 3,
+                raft_term: 2,
+                kind: RAFT_ENTRY_DATA,
+                kafka_base_offset: bo2,
+                kafka_next_offset: no2,
+                seg_base_offset: sb2,
+                file_pos: fp2,
+                byte_len: bl2.to_u32(),
+            },
+            false,
+        )?
+        p.set_high_watermark(no2)
+
+        let PartitionUncommittedAppend.Ok { base_offset: bo3, next_offset: no3, seg_base_offset: sb3, file_pos: fp3, byte_len: bl3, .. } =
+            p.append_uncommitted_batches(b3.view_of(), 2, false) else { assert false; return }
+        ridx.append(
+            RaftIndexEntry {
+                raft_index: 4,
+                raft_term: 2,
+                kind: RAFT_ENTRY_DATA,
+                kafka_base_offset: bo3,
+                kafka_next_offset: no3,
+                seg_base_offset: sb3,
+                file_pos: fp3,
+                byte_len: bl3.to_u32(),
+            },
+            true,
+        )?
+        assert p.high_watermark() == 4
+        assert p.next_offset() == 5
+
+        // Conflict truncation at raft_index 4 truncates uncommitted batch 3 from both raft.idx and .log!
+        let trunc_off: Option<i64> = ridx.truncate_from(4)?
+        assert trunc_off == .Some(4)
+        p.truncate_uncommitted_to(4)?
+        assert p.next_offset() == 4
+        assert ridx.last_raft_index() == 3
+
+        // Simulate crash after `.log` write but before `raft.idx` write: reconcile trims `.log` back to 4!
+        let _ = p.append_uncommitted_batches(b3.view_of(), 3, true)
+        assert p.next_offset() == 5
+        reconcile_unified_partition(mut p, mut ridx, 0)?
+        assert p.next_offset() == 4
+        assert ridx.last_raft_index() == 3
+
+        // DeleteRecords / prefix retention advances log_start_offset and deletes rolled segments!
+        let _ = p.advance_log_start_offset(2)?
+        assert p.log_start_offset() == 2
+        assert p.fetch_batches(0, 1_048_576).error_code == nomak.protocol.ErrorCode.OffsetOutOfRange
+        assert p.fetch_batches(2, 1_048_576).error_code == nomak.protocol.ErrorCode.None
+
+        // Snapshot reset clears segments and reopens at snapshot LSO
+        p.reset_to_snapshot(100)?
+        ridx.reset_to_snapshot(50)?
+        assert p.log_start_offset() == 100
+        assert p.high_watermark() == 100
+        assert p.next_offset() == 100
+        assert ridx.snapshot_index() == 50
+    }
+}
+
+test "Broker.handle_delete_records advances low watermark and rejects offsets past high watermark" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config.default().with_data_dir("/broker-dr-test")
+        let b: Broker = Broker.open(cfg)?
+        defer Broker.close_quiet(move b)
+        let _ = b.create_topic("logs", 1)
+        let b0: Vec<u8> = make_test_batch(["a", "b", "c"], 1_700_000_000_000)?
+        let _ = b.handle_produce(
+            nomak.protocol.ProduceRequest {
+                acks: 1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "logs",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b0) }],
+                }],
+            },
+            9i16,
+        )
+
+        // Offset > HW returns OffsetOutOfRange
+        let bad: nomak.protocol.DeleteRecordsResponse = b.handle_delete_records(
+            nomak.protocol.DeleteRecordsRequest {
+                topics: [nomak.protocol.DeleteRecordsTopic {
+                    name: "logs",
+                    partitions: [nomak.protocol.DeleteRecordsPartition { partition_index: 0, offset: 99 }],
+                }],
+            },
+            2i16,
+        )
+        assert bad.topics[0].partitions[0].error_code == nomak.protocol.ErrorCode.OffsetOutOfRange.code()
+
+        // Offset 2 succeeds and advances low_watermark to 2
+        let ok: nomak.protocol.DeleteRecordsResponse = b.handle_delete_records(
+            nomak.protocol.DeleteRecordsRequest {
+                topics: [nomak.protocol.DeleteRecordsTopic {
+                    name: "logs",
+                    partitions: [nomak.protocol.DeleteRecordsPartition { partition_index: 0, offset: 2 }],
+                }],
+            },
+            2i16,
+        )
+        assert ok.topics[0].partitions[0].error_code == 0i16
+        assert ok.topics[0].partitions[0].low_watermark == 2
+        assert b.partition_offsets("logs", 0) == .Some((2, 3))
+    }
+}

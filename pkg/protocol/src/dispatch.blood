@@ -10,6 +10,7 @@ pub enum RequestBody {
     ListOffsets(ListOffsetsRequest)
     CreateTopics(CreateTopicsRequest)
     DeleteTopics(DeleteTopicsRequest)
+    DeleteRecords(DeleteRecordsRequest)
     CreatePartitions(CreatePartitionsRequest)
     DescribeConfigs(DescribeConfigsRequest)
     AlterConfigs(AlterConfigsRequest)
@@ -47,6 +48,7 @@ pub enum ResponseBody {
     ListOffsets(ListOffsetsResponse)
     CreateTopics(CreateTopicsResponse)
     DeleteTopics(DeleteTopicsResponse)
+    DeleteRecords(DeleteRecordsResponse)
     CreatePartitions(CreatePartitionsResponse)
     DescribeConfigs(DescribeConfigsResponse)
     AlterConfigs(AlterConfigsResponse)
@@ -76,6 +78,7 @@ pub fn RequestBody.api_key(body: RequestBody) -> ApiKey {
         .ListOffsets(_) => ApiKey.ListOffsets
         .CreateTopics(_) => ApiKey.CreateTopics
         .DeleteTopics(_) => ApiKey.DeleteTopics
+        .DeleteRecords(_) => ApiKey.DeleteRecords
         .CreatePartitions(_) => ApiKey.CreatePartitions
         .DescribeConfigs(_) => ApiKey.DescribeConfigs
         .AlterConfigs(_) => ApiKey.AlterConfigs
@@ -106,6 +109,7 @@ pub fn ResponseBody.api_key(body: ResponseBody) -> ApiKey {
         .ListOffsets(_) => ApiKey.ListOffsets
         .CreateTopics(_) => ApiKey.CreateTopics
         .DeleteTopics(_) => ApiKey.DeleteTopics
+        .DeleteRecords(_) => ApiKey.DeleteRecords
         .CreatePartitions(_) => ApiKey.CreatePartitions
         .DescribeConfigs(_) => ApiKey.DescribeConfigs
         .AlterConfigs(_) => ApiKey.AlterConfigs
@@ -145,6 +149,7 @@ pub fn default_supported_apis() -> Vec<ApiVersionRange> {
         ApiVersionRange { api_key: ApiKey.ApiVersions.code(), min_version: API_VERSIONS_MIN_VERSION, max_version: API_VERSIONS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.CreateTopics.code(), min_version: CREATE_TOPICS_MIN_VERSION, max_version: CREATE_TOPICS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.DeleteTopics.code(), min_version: DELETE_TOPICS_MIN_VERSION, max_version: DELETE_TOPICS_MAX_VERSION },
+        ApiVersionRange { api_key: ApiKey.DeleteRecords.code(), min_version: DELETE_RECORDS_MIN_VERSION, max_version: DELETE_RECORDS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.InitProducerId.code(), min_version: INIT_PRODUCER_ID_MIN_VERSION, max_version: INIT_PRODUCER_ID_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.DescribeConfigs.code(), min_version: DESCRIBE_CONFIGS_MIN_VERSION, max_version: DESCRIBE_CONFIGS_MAX_VERSION },
         ApiVersionRange { api_key: ApiKey.AlterConfigs.code(), min_version: ALTER_CONFIGS_MIN_VERSION, max_version: ALTER_CONFIGS_MAX_VERSION },
@@ -196,6 +201,7 @@ pub fn decode_request_payload(payload: [u8]) -> DecodedRequest fails { Error } {
         .ListOffsets => RequestBody.ListOffsets(ListOffsetsRequest.decode(payload, mut cur, api_version)?)
         .CreateTopics => RequestBody.CreateTopics(CreateTopicsRequest.decode(payload, mut cur, api_version)?)
         .DeleteTopics => RequestBody.DeleteTopics(DeleteTopicsRequest.decode(payload, mut cur, api_version)?)
+        .DeleteRecords => RequestBody.DeleteRecords(DeleteRecordsRequest.decode(payload, mut cur, api_version)?)
         .CreatePartitions => RequestBody.CreatePartitions(CreatePartitionsRequest.decode(payload, mut cur, api_version)?)
         .DescribeConfigs => RequestBody.DescribeConfigs(DescribeConfigsRequest.decode(payload, mut cur, api_version)?)
         .AlterConfigs => RequestBody.AlterConfigs(AlterConfigsRequest.decode(payload, mut cur, api_version)?)
@@ -247,6 +253,7 @@ pub fn encode_request_payload(header: RequestHeader, body: RequestBody) -> Vec<u
         .ListOffsets(req) => req.encode(version, mut w)?
         .CreateTopics(req) => req.encode(version, mut w)?
         .DeleteTopics(req) => req.encode(version, mut w)?
+        .DeleteRecords(req) => req.encode(version, mut w)?
         .CreatePartitions(req) => req.encode(version, mut w)?
         .DescribeConfigs(req) => req.encode(version, mut w)?
         .AlterConfigs(req) => req.encode(version, mut w)?
@@ -299,6 +306,7 @@ pub fn encode_response_payload_with_header(
         .ListOffsets(resp) => resp.encode(api_version, mut w)?
         .CreateTopics(resp) => resp.encode(api_version, mut w)?
         .DeleteTopics(resp) => resp.encode(api_version, mut w)?
+        .DeleteRecords(resp) => resp.encode(api_version, mut w)?
         .CreatePartitions(resp) => resp.encode(api_version, mut w)?
         .DescribeConfigs(resp) => resp.encode(api_version, mut w)?
         .AlterConfigs(resp) => resp.encode(api_version, mut w)?
@@ -345,6 +353,7 @@ pub fn encode_response_frame_into(
             .ListOffsets(resp) => resp.encode(api_version, mut w)?
             .CreateTopics(resp) => resp.encode(api_version, mut w)?
             .DeleteTopics(resp) => resp.encode(api_version, mut w)?
+            .DeleteRecords(resp) => resp.encode(api_version, mut w)?
             .CreatePartitions(resp) => resp.encode(api_version, mut w)?
             .DescribeConfigs(resp) => resp.encode(api_version, mut w)?
             .AlterConfigs(resp) => resp.encode(api_version, mut w)?
@@ -422,6 +431,7 @@ pub fn decode_response_payload(
         .ListOffsets => ResponseBody.ListOffsets(ListOffsetsResponse.decode(payload, mut cur, api_version)?)
         .CreateTopics => ResponseBody.CreateTopics(CreateTopicsResponse.decode(payload, mut cur, api_version)?)
         .DeleteTopics => ResponseBody.DeleteTopics(DeleteTopicsResponse.decode(payload, mut cur, api_version)?)
+        .DeleteRecords => ResponseBody.DeleteRecords(DeleteRecordsResponse.decode(payload, mut cur, api_version)?)
         .CreatePartitions => ResponseBody.CreatePartitions(CreatePartitionsResponse.decode(payload, mut cur, api_version)?)
         .DescribeConfigs => ResponseBody.DescribeConfigs(DescribeConfigsResponse.decode(payload, mut cur, api_version)?)
         .AlterConfigs => ResponseBody.AlterConfigs(AlterConfigsResponse.decode(payload, mut cur, api_version)?)

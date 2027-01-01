@@ -1878,6 +1878,27 @@ priv fn dispatch_clustered_payload(
         .DescribeConfigs(r) => {
             return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DescribeConfigs(broker.handle_describe_configs(r, ver)), max_frame_size)
         }
+        .DeleteRecords(r) => {
+            if !raft_node.is_leader() {
+                let topics_out: Vec<nomak.protocol.DeleteRecordsTopicResult> = Vec.with_capacity<nomak.protocol.DeleteRecordsTopicResult>(r.topics.len())
+                for i in 0..r.topics.len() {
+                    let parts_out: Vec<nomak.protocol.DeleteRecordsPartitionResult> = Vec.with_capacity<nomak.protocol.DeleteRecordsPartitionResult>(r.topics[i].partitions.len())
+                    for j in 0..r.topics[i].partitions.len() {
+                        parts_out.push(nomak.protocol.DeleteRecordsPartitionResult {
+                            partition_index: r.topics[i].partitions[j].partition_index,
+                            low_watermark: -1,
+                            error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                        })
+                    }
+                    topics_out.push(nomak.protocol.DeleteRecordsTopicResult {
+                        name: r.topics[i].name.clone(),
+                        partitions: parts_out,
+                    })
+                }
+                return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DeleteRecords(nomak.protocol.DeleteRecordsResponse { throttle_time_ms: 0, topics: topics_out }), max_frame_size)
+            }
+            return encode_cluster_reply(cid, ver, nomak.protocol.ResponseBody.DeleteRecords(broker.handle_delete_records(r, ver)), max_frame_size)
+        }
         .DeleteTopics(r) => {
             if !raft_node.is_leader() {
                 let resps: Vec<nomak.protocol.DeletableTopicResult> = []

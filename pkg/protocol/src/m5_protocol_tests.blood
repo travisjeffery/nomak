@@ -23,12 +23,51 @@ priv fn assert_resp_roundtrip(api_key: ApiKey, version: i16, cid: i32, body: Res
     assert decoded == body
 }
 
-test "default_supported_apis advertises all 24 APIs matching supported_version_range" {
+test "default_supported_apis advertises all 25 APIs matching supported_version_range" {
     let apis: Vec<ApiVersionRange> = default_supported_apis()
-    assert apis.len() == 24
+    assert apis.len() == 25
     for i in 0..apis.len() {
         let k: ApiKey = ApiKey.from_i16(apis[i].api_key)
         assert supported_version_range(k) == .Some((apis[i].min_version, apis[i].max_version))
+    }
+}
+
+test "DeleteRecords v0-v2 request and response round-trip through dispatch" {
+    for ver in DELETE_RECORDS_MIN_VERSION..=DELETE_RECORDS_MAX_VERSION {
+        let req: RequestBody = RequestBody.DeleteRecords(DeleteRecordsRequest {
+            topics: [DeleteRecordsTopic {
+                name: "orders",
+                partitions: [
+                    DeleteRecordsPartition { partition_index: 0, offset: 42 },
+                    DeleteRecordsPartition { partition_index: 1, offset: -1 },
+                ],
+            }],
+            timeout_ms: 5_000,
+        })
+        let hdr: RequestHeader = RequestHeader {
+            request_api_key: ApiKey.DeleteRecords.code(),
+            request_api_version: ver,
+            correlation_id: 77,
+            client_id: .Some("dr-test"),
+        }
+        let wire: Vec<u8> = encode_request_payload(hdr, req)?
+        let dec: DecodedRequest = decode_request_payload(wire.view_of())?
+        assert dec.api_key == ApiKey.DeleteRecords
+        assert dec.body == req
+
+        let resp: ResponseBody = ResponseBody.DeleteRecords(DeleteRecordsResponse {
+            throttle_time_ms: 0,
+            topics: [DeleteRecordsTopicResult {
+                name: "orders",
+                partitions: [
+                    DeleteRecordsPartitionResult { partition_index: 0, low_watermark: 42, error_code: 0i16 },
+                    DeleteRecordsPartitionResult { partition_index: 1, low_watermark: 100, error_code: 0i16 },
+                ],
+            }],
+        })
+        let rwire: Vec<u8> = encode_response_payload(77, ver, resp)?
+        let (_, rdec) = decode_response_payload(ApiKey.DeleteRecords, ver, rwire.view_of())?
+        assert rdec == resp
     }
 }
 

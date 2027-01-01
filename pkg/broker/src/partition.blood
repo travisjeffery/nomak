@@ -11,6 +11,7 @@ pub struct BatchIndexEntry {
     pub base_timestamp: i64
     pub max_timestamp: i64
     pub size_bytes: u64
+    pub leader_epoch: i32 = 0
 }
 
 priv const INDEX_FLUSH_BYTES: u64 = 4_096
@@ -107,12 +108,31 @@ pub struct PartitionOffsetOutcome {
     pub leader_epoch: i32
 }
 
+/// Result of appending uncommitted RecordBatch v2 bytes directly into a unified partition log
+/// (zero double write). Returns the assigned Kafka offset range and physical `.log` extent.
+@derive(Copy, Eq)
+pub enum PartitionUncommittedAppend {
+    Ok {
+        base_offset: i64
+        next_offset: i64
+        log_start_offset: i64
+        seg_base_offset: u64
+        file_pos: u64
+        byte_len: u64
+    }
+    Err { error_code: nomak.protocol.ErrorCode }
+}
+
 /// A single topic-partition backed by contiguous Kafka RecordBatch v2 segment files.
 ///
 /// Each `.log` file stores validated Kafka RecordBatch v2 frames back-to-back with their
 /// `base_offset` and `partition_leader_epoch` patched in place before persistence. On open,
 /// the partition scans existing segment files to verify CRC-32C integrity and offset continuity,
 /// truncates any torn/corrupt tail, and rebuilds its sparse `.index` and in-memory batch index.
+///
+/// In single-broker mode `high_watermark == next_offset`. In Multi-Raft unified-log mode,
+/// uncommitted Raft entries advance `next_offset` (`LEO`) while `high_watermark` (`HW`) advances
+/// only upon Raft commit, capping `Fetch` and `ListOffsets(LATEST)` strictly at `HW`.
 pub linear struct Partition {
     pub topic: str
     pub partition_index: i32
@@ -120,6 +140,7 @@ pub linear struct Partition {
     priv storage_cfg: nomak.storage.Config
     priv segments: Vec<PartitionSegment>
     priv log_start_offset: i64
+    priv high_watermark: i64
     priv next_offset: i64
     priv batches: Vec<BatchIndexEntry>
 }
@@ -439,6 +460,7 @@ priv fn PartitionSegment.open_and_recover(
                     base_timestamp: hdr.base_timestamp,
                     max_timestamp: hdr.max_timestamp,
                     size_bytes: blen,
+                    leader_epoch: if hdr.partition_leader_epoch >= 0 { hdr.partition_leader_epoch } else { 0 },
                 })
                 pos += blen
                 since_idx += blen
@@ -575,9 +597,15 @@ pub fn Partition.open(
         storage_cfg,
         segments,
         log_start_offset,
+        high_watermark: next_offset,
         next_offset,
         batches,
     }
+}
+
+/// Directory path on disk for this partition's `.log`, `.index`, and `raft.idx` files.
+pub fn Partition.dir(p: Partition) -> view str {
+    p.dir
 }
 
 /// First logical Kafka offset stored in this partition.
@@ -585,9 +613,26 @@ pub fn Partition.log_start_offset(p: Partition) -> i64 {
     p.log_start_offset
 }
 
-/// Next logical Kafka offset to be assigned (Log End Offset / High Watermark on a single broker).
+/// Committed high watermark (`HW`) visible to `Fetch` and `ListOffsets(LATEST)`.
+pub fn Partition.high_watermark(p: Partition) -> i64 {
+    p.high_watermark
+}
+
+/// Next logical Kafka offset to be assigned (Log End Offset / `LEO`).
 pub fn Partition.next_offset(p: Partition) -> i64 {
     p.next_offset
+}
+
+/// Sets the committed high watermark (`HW`), clamped to `[log_start_offset, next_offset]`.
+pub fn Partition.set_high_watermark(mut p: Partition, hw: i64) {
+    let clamped: i64 = if hw < p.log_start_offset {
+        p.log_start_offset
+    } else if hw > p.next_offset {
+        p.next_offset
+    } else {
+        hw
+    }
+    p.high_watermark = clamped
 }
 
 /// Number of RecordBatch v2 entries persisted in this partition.
@@ -681,10 +726,12 @@ priv fn Partition.append_single_validated(
         base_timestamp: first_hdr.base_timestamp,
         max_timestamp: first_hdr.max_timestamp,
         size_bytes: raw_len,
+        leader_epoch,
     })
     p.segments[last_seg_idx].size_bytes = write_pos + raw_len
     p.segments[last_seg_idx].bytes_since_last_index += raw_len
     p.next_offset = last_offset + 1
+    p.high_watermark = p.next_offset
     p.segments[last_seg_idx].next_offset = p.next_offset.to_u64()
 
     if sync || p.storage_cfg.sync_on_append {
@@ -824,11 +871,13 @@ priv fn Partition.append_multi_validated(
                 base_timestamp: hdr.base_timestamp,
                 max_timestamp: hdr.max_timestamp,
                 size_bytes: blen,
+                leader_epoch,
             })
             seg_file_pos += blen
             p.segments[last_seg_idx].size_bytes = seg_file_pos
             p.segments[last_seg_idx].bytes_since_last_index += blen
             p.next_offset = last_offset + 1
+            p.high_watermark = p.next_offset
             p.segments[last_seg_idx].next_offset = p.next_offset.to_u64()
         }
     }
@@ -949,6 +998,449 @@ pub fn Partition.append_batches_in_place(
     p.append_multi_validated(mut raw_buf, start, end, headers, leader_epoch, sync)
 }
 
+/// Appends validated RecordBatch v2 payload bytes ONCE directly into this partition's active
+/// segment without advancing `high_watermark` (`HW`). Used by Multi-Raft unified partition logs
+/// so uncommitted entries live in `<base>.log` and become visible to consumers via a zero-copy
+/// `set_high_watermark()` update upon Raft quorum commit.
+pub fn Partition.append_uncommitted_batches(
+    mut p: Partition,
+    raw: [u8],
+    leader_epoch: i32,
+    sync: bool,
+) -> PartitionUncommittedAppend needs { std.sys.Fs } {
+    if raw.is_empty() {
+        return PartitionUncommittedAppend.Ok {
+            base_offset: p.next_offset,
+            next_offset: p.next_offset,
+            log_start_offset: p.log_start_offset,
+            seg_base_offset: p.segments[p.segments.len() - 1].base_offset,
+            file_pos: p.segments[p.segments.len() - 1].size_bytes,
+            byte_len: 0,
+        }
+    }
+    let headers: Vec<nomak.protocol.RecordBatchHeader> = try {
+        nomak.protocol.validate_record_batches(raw)?
+    } catch {
+        e => return PartitionUncommittedAppend.Err { error_code: map_batch_protocol_error(e) }
+    }
+    let max_rec: u64 = p.storage_cfg.max_record_bytes
+    for i in 0..headers.len() {
+        if headers[i].records_count <= 0 {
+            return PartitionUncommittedAppend.Err { error_code: nomak.protocol.ErrorCode.InvalidRecord }
+        }
+        if headers[i].total_len() > max_rec {
+            return PartitionUncommittedAppend.Err { error_code: nomak.protocol.ErrorCode.MessageTooLarge }
+        }
+    }
+
+    // Ensure the entire entry lands contiguously inside a single segment so one `raft.idx`
+    // extent `(seg_base_offset, file_pos, byte_len)` addresses all bytes in one `pread`.
+    let last_seg_idx: u64 = p.segments.len() - 1
+    let seg_max: u64 = p.storage_cfg.segment_max_bytes
+    if p.segments[last_seg_idx].size_bytes > 0 && p.segments[last_seg_idx].size_bytes + raw.len() > seg_max {
+        let roll_res: Result<PartitionSegment, Error> = try {
+            p.segments[last_seg_idx].sync_all()?
+            let next_base: u64 = p.next_offset.to_u64()
+            let empty_batches: Vec<BatchIndexEntry> = []
+            .Ok(PartitionSegment.open_and_recover(p.dir, next_base, p.segments.len(), p.storage_cfg, mut empty_batches)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move roll_res {
+            .Ok(fresh) => {
+                p.segments.push_linear(move fresh)
+                last_seg_idx = p.segments.len() - 1
+            }
+            .Err(_) => {
+                return PartitionUncommittedAppend.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+            }
+        }
+    }
+
+    let patched: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    patched.push_bytes(raw)
+    let first_base: i64 = p.next_offset
+    let cur_assign: i64 = first_base
+    let patch_pos: u64 = 0
+    for i in 0..headers.len() {
+        let hdr: nomak.protocol.RecordBatchHeader = headers[i]
+        patched.put_u64_be(patch_pos, cur_assign.to_u64())
+        patched.put_u32_be(patch_pos + 12, leader_epoch.to_u32())
+        cur_assign = cur_assign + hdr.last_offset_delta.to_i64() + 1
+        patch_pos += hdr.total_len()
+    }
+
+    let write_pos: u64 = p.segments[last_seg_idx].size_bytes
+    let seg_base: u64 = p.segments[last_seg_idx].base_offset
+    let write_res: Result<(), Error> = try {
+        p.segments[last_seg_idx].append_log_bytes(write_pos, patched.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if write_res is .Err(_) {
+        return PartitionUncommittedAppend.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+    }
+
+    let seg_file_pos: u64 = write_pos
+    let idx_interval: u64 = p.storage_cfg.index_interval_bytes
+    for i in 0..headers.len() {
+        let hdr: nomak.protocol.RecordBatchHeader = headers[i]
+        let blen: u64 = hdr.total_len()
+        let assign_offset: i64 = p.next_offset
+        let last_offset: i64 = assign_offset + hdr.last_offset_delta.to_i64()
+        if seg_file_pos == 0 || p.segments[last_seg_idx].bytes_since_last_index >= idx_interval {
+            let idx_res: Result<(), Error> = try {
+                p.segments[last_seg_idx].record_index_entry(assign_offset.to_u64(), seg_file_pos)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            if idx_res is .Err(_) {
+                p.segments[last_seg_idx].cursor_at_eof = false
+                return PartitionUncommittedAppend.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+            }
+            p.segments[last_seg_idx].bytes_since_last_index = 0
+        }
+        p.batches.push(BatchIndexEntry {
+            segment_idx: last_seg_idx,
+            file_pos: seg_file_pos,
+            base_offset: assign_offset,
+            last_offset,
+            base_timestamp: hdr.base_timestamp,
+            max_timestamp: hdr.max_timestamp,
+            size_bytes: blen,
+            leader_epoch,
+        })
+        seg_file_pos += blen
+        p.segments[last_seg_idx].size_bytes = seg_file_pos
+        p.segments[last_seg_idx].bytes_since_last_index += blen
+        p.next_offset = last_offset + 1
+        p.segments[last_seg_idx].next_offset = p.next_offset.to_u64()
+    }
+
+    if sync || p.storage_cfg.sync_on_append {
+        let sync_res: Result<(), Error> = try {
+            p.segments[last_seg_idx].sync_log()?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if sync_res is .Err(_) {
+            return PartitionUncommittedAppend.Err { error_code: nomak.protocol.ErrorCode.KafkaStorageError }
+        }
+    }
+
+    PartitionUncommittedAppend.Ok {
+        base_offset: first_base,
+        next_offset: p.next_offset,
+        log_start_offset: p.log_start_offset,
+        seg_base_offset: seg_base,
+        file_pos: write_pos,
+        byte_len: raw.len(),
+    }
+}
+
+/// Checks whether the byte extent `[file_pos, file_pos + byte_len)` exists intact inside the
+/// segment with base offset `seg_base_offset`.
+pub fn Partition.has_extent(p: Partition, seg_base_offset: u64, file_pos: u64, byte_len: u64) -> bool {
+    let .Some(seg_idx) = p.find_segment_by_base(seg_base_offset) else {
+        return false
+    }
+    file_pos + byte_len <= p.segments[seg_idx].size_bytes
+}
+
+/// Reads raw `RecordBatch v2` bytes directly from a unified partition `.log` segment extent
+/// (used by Raft leaders to build `AppendEntriesRequest` for lagging followers without a second WAL).
+pub fn Partition.read_extent(
+    p: Partition,
+    seg_base_offset: u64,
+    file_pos: u64,
+    byte_len: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if byte_len == 0 {
+        return []
+    }
+    let .Some(seg_idx) = p.find_segment_by_base(seg_base_offset) else {
+        fail Error.CorruptMetadata {
+            path: p.dir.clone(),
+            reason: "missing segment $seg_base_offset for raft extent read",
+        }
+    }
+    if file_pos + byte_len > p.segments[seg_idx].size_bytes {
+        fail Error.CorruptMetadata {
+            path: p.dir.clone(),
+            reason: "raft extent [$file_pos..${file_pos + byte_len}) exceeds segment size ${p.segments[seg_idx].size_bytes}",
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+    let got_res: Result<u64, Error> = p.segments[seg_idx].log_fd.with { fd =>
+        try {
+            .Ok(part_read_up_to_at(fd, file_pos, byte_len, mut out)?)
+        } catch {
+            e => .Err(e)
+        }
+    }
+    let got: u64 = match got_res {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+    if got != byte_len {
+        fail Error.CorruptMetadata {
+            path: p.dir.clone(),
+            reason: "short read on raft extent: expected $byte_len, got $got",
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn PartitionSegment.close_and_remove(move seg: PartitionSegment, dir: str) needs { std.sys.Fs } fails { Error } {
+    let base: u64 = seg.base_offset
+    PartitionSegment.close(move seg)?
+    let lp: str = nomak.storage.segment_log_path(dir, base)
+    let ip: str = nomak.storage.segment_index_path(dir, base)
+    try {
+        if std.sys.Fs.exists(lp)? {
+            std.sys.Fs.remove(lp)?
+        }
+        if std.sys.Fs.exists(ip)? {
+            std.sys.Fs.remove(ip)?
+        }
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Truncates uncommitted batches with `base_offset >= target_offset` across `.log`, `.index`, and
+/// the in-memory batch index (used during Raft conflict truncation and crash tail reconciliation).
+pub fn Partition.truncate_uncommitted_to(mut p: Partition, target_offset: i64) needs { std.sys.Fs } fails { Error } {
+    if target_offset >= p.next_offset {
+        return
+    }
+    if target_offset < p.log_start_offset {
+        fail Error.CorruptMetadata {
+            path: p.dir.clone(),
+            reason: "cannot truncate partition below log_start_offset ${p.log_start_offset}",
+        }
+    }
+    // Remove rolled segments whose base_offset >= target_offset (always keeping segment 0).
+    let target_u64: u64 = target_offset.to_u64()
+    while p.segments.len() > 1 {
+        let last_idx: u64 = p.segments.len() - 1
+        if p.segments[last_idx].base_offset < target_u64 {
+            break
+        }
+        let popped: PartitionSegment = try {
+            p.segments.pop_linear()?
+        } catch {
+            std.NotFound {} => break
+        }
+        PartitionSegment.close_and_remove(move popped, p.dir)?
+    }
+
+    // Keep only batches strictly below target_offset.
+    let keep_batches: u64 = p.batches.len()
+    while keep_batches > 0 && p.batches[keep_batches - 1].base_offset >= target_offset {
+        keep_batches -= 1
+    }
+    p.batches.truncate(keep_batches)
+
+    // Compute exact file truncation offset on the active segment and rebuild its sparse index cleanly.
+    let active_idx: u64 = p.segments.len() - 1
+    let cut_pos: u64 = 0
+    if keep_batches > 0 && p.batches[keep_batches - 1].segment_idx == active_idx {
+        cut_pos = p.batches[keep_batches - 1].file_pos + p.batches[keep_batches - 1].size_bytes
+    }
+    let tr_res: Result<(), Error> = p.segments[active_idx].log_fd.with { fd =>
+        try {
+            std.sys.Fs.truncate(fd, cut_pos)?
+            .Ok(())
+        } catch {
+            e => .Err(wrap_io(e))
+        }
+    }
+    if tr_res is .Err(e) {
+        fail e
+    }
+    try {
+        std.sys.Fs.truncate(p.segments[active_idx].index_fd, 0)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    p.segments[active_idx].pending_index.clear()
+    p.segments[active_idx].index_file_len = 0
+    p.segments[active_idx].has_index_entries = false
+    p.segments[active_idx].last_indexed_rel = 0
+    p.segments[active_idx].index_cursor_at_eof = true
+    p.segments[active_idx].cursor_at_eof = cut_pos == 0
+    p.segments[active_idx].size_bytes = cut_pos
+    p.segments[active_idx].next_offset = target_u64
+    p.segments[active_idx].bytes_since_last_index = 0
+
+    // Re-index surviving batches in active_idx.
+    let since_idx: u64 = 0
+    for i in 0..p.batches.len() {
+        if p.batches[i].segment_idx == active_idx {
+            if p.batches[i].file_pos == 0 || since_idx >= p.storage_cfg.index_interval_bytes {
+                p.segments[active_idx].record_index_entry(p.batches[i].base_offset.to_u64(), p.batches[i].file_pos)?
+                since_idx = 0
+            }
+            since_idx += p.batches[i].size_bytes
+        }
+    }
+    p.segments[active_idx].bytes_since_last_index = since_idx
+    p.segments[active_idx].flush_index()?
+
+    p.next_offset = target_offset
+    if p.high_watermark > p.next_offset {
+        p.high_watermark = p.next_offset
+    }
+}
+
+/// Advances `log_start_offset` up to `new_lso` (clamped to `high_watermark`) and deletes any
+/// fully expired rolled segments (`seg.next_offset <= log_start_offset`). Returns removed segment count.
+pub fn Partition.advance_log_start_offset(mut p: Partition, new_lso: i64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let target: i64 = if new_lso > p.high_watermark { p.high_watermark } else { new_lso }
+    if target <= p.log_start_offset {
+        return 0
+    }
+    p.log_start_offset = target
+
+    if p.segments.len() <= 1 {
+        return 0
+    }
+    let old_segs: Vec<PartitionSegment> = std.mem.replace(mut p.segments, Vec.new_linear<PartitionSegment>())
+    let kept: Vec<PartitionSegment> = Vec.new_linear<PartitionSegment>()
+    let total: u64 = old_segs.len()
+    let idx: u64 = 0
+    let removed: u64 = 0
+    let first_err: Option<Error> = .None
+    for seg in move old_segs {
+        let is_active: bool = idx + 1 == total
+        if !is_active && seg.next_offset.to_i64() <= p.log_start_offset && first_err is .None {
+            let rm_res: Result<(), Error> = try {
+                PartitionSegment.close_and_remove(move seg, p.dir)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match rm_res {
+                .Ok(()) => removed += 1
+                .Err(e) => { first_err = .Some(e) }
+            }
+        } else {
+            kept.push_linear(move seg)
+        }
+        idx += 1
+    }
+    let empty: Vec<PartitionSegment> = std.mem.replace(mut p.segments, move kept)
+    close_part_segments_quiet(move empty)
+
+    if removed > 0 {
+        let new_batches: Vec<BatchIndexEntry> = []
+        for i in 0..p.batches.len() {
+            let b: BatchIndexEntry = p.batches[i]
+            if b.segment_idx >= removed {
+                new_batches.push(BatchIndexEntry {
+                    segment_idx: b.segment_idx - removed,
+                    ..b
+                })
+            }
+        }
+        p.batches = new_batches
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+    removed
+}
+
+/// Resets this partition to a single empty segment starting at `new_lso`, deleting all obsolete
+/// segment files (used when installing a metadata-only `PartitionSnapshotMeta`).
+pub fn Partition.reset_to_snapshot(mut p: Partition, new_lso: i64) needs { std.sys.Fs } fails { Error } {
+    let old_segs: Vec<PartitionSegment> = std.mem.replace(mut p.segments, Vec.new_linear<PartitionSegment>())
+    let first_err: Option<Error> = .None
+    for seg in move old_segs {
+        let res: Result<(), Error> = try {
+            PartitionSegment.close_and_remove(move seg, p.dir)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if res is .Err(e) && first_err is .None {
+            first_err = .Some(e)
+        }
+    }
+    let empty_batches: Vec<BatchIndexEntry> = []
+    let fresh: PartitionSegment = PartitionSegment.open_and_recover(
+        p.dir,
+        new_lso.to_u64(),
+        0,
+        p.storage_cfg,
+        mut empty_batches,
+    )?
+    p.segments.push_linear(move fresh)
+    p.batches.clear()
+    p.log_start_offset = new_lso
+    p.high_watermark = new_lso
+    p.next_offset = new_lso
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
+/// Computes the highest `log_start_offset` eligible for leader-driven deterministic retention
+/// across rolled (non-active) segments under `retention_ms` (`< 0` disabled) and `retention_bytes`
+/// (`< 0` disabled). Never expires uncommitted records (`next_offset > high_watermark`).
+pub fn Partition.retention_eligible_lso(
+    p: Partition,
+    now_ms: i64,
+    retention_ms: i64,
+    retention_bytes: i64,
+) -> Option<i64> {
+    if p.segments.len() <= 1 {
+        return .None
+    }
+    let total_bytes: i64 = 0
+    for i in 0..p.segments.len() {
+        total_bytes += p.segments[i].size_bytes.to_i64()
+    }
+    let best_lso: i64 = p.log_start_offset
+    let remaining_bytes: i64 = total_bytes
+    for seg_i in 0..(p.segments.len() - 1) {
+        let seg_next: i64 = p.segments[seg_i].next_offset.to_i64()
+        if seg_next > p.high_watermark {
+            break
+        }
+        let by_bytes: bool = retention_bytes >= 0 && remaining_bytes > retention_bytes
+        let by_time: bool = false
+        if retention_ms >= 0 {
+            let max_ts: i64 = -1
+            for bi in 0..p.batches.len() {
+                if p.batches[bi].segment_idx == seg_i && p.batches[bi].max_timestamp > max_ts {
+                    max_ts = p.batches[bi].max_timestamp
+                }
+            }
+            if max_ts >= 0 && now_ms - max_ts > retention_ms {
+                by_time = true
+            }
+        }
+        if by_bytes || by_time {
+            if seg_next > best_lso {
+                best_lso = seg_next
+            }
+            remaining_bytes -= p.segments[seg_i].size_bytes.to_i64()
+        } else {
+            break
+        }
+    }
+    if best_lso > p.log_start_offset {
+        .Some(best_lso)
+    } else {
+        .None
+    }
+}
+
 /// Validates, assigns contiguous Kafka base offsets, patches in place, and persists one or more
 /// concatenated RecordBatch v2 frames into this partition's active segment log.
 pub fn Partition.append_batches(
@@ -991,25 +1483,25 @@ priv fn Partition.find_first_batch(p: Partition, fetch_offset: i64) -> Option<u6
 }
 
 /// Fetches raw RecordBatch v2 bytes starting at the batch covering `fetch_offset`, bounded by
-/// `max_bytes`. Per Kafka Fetch v3+ semantics, when `max_bytes > 0` and at least one batch is
-/// available, at least the first batch is always returned so consumers never stall on a large batch.
+/// `max_bytes` and capped strictly at `high_watermark` (`HW`) so consumers never observe
+/// uncommitted Raft records.
 pub fn Partition.fetch_batches(
     p: Partition,
     fetch_offset: i64,
     max_bytes: u64,
 ) -> PartitionFetchOutcome needs { std.sys.Fs } {
-    if fetch_offset < p.log_start_offset || fetch_offset > p.next_offset {
+    if fetch_offset < p.log_start_offset || fetch_offset > p.high_watermark {
         return PartitionFetchOutcome {
             error_code: nomak.protocol.ErrorCode.OffsetOutOfRange,
-            high_watermark: p.next_offset,
+            high_watermark: p.high_watermark,
             log_start_offset: p.log_start_offset,
             records: .None,
         }
     }
-    if fetch_offset == p.next_offset || max_bytes == 0 {
+    if fetch_offset == p.high_watermark || max_bytes == 0 {
         return PartitionFetchOutcome {
             error_code: nomak.protocol.ErrorCode.None,
-            high_watermark: p.next_offset,
+            high_watermark: p.high_watermark,
             log_start_offset: p.log_start_offset,
             records: .Some([]),
         }
@@ -1018,7 +1510,7 @@ pub fn Partition.fetch_batches(
     let .Some(start_idx) = p.find_first_batch(fetch_offset) else {
         return PartitionFetchOutcome {
             error_code: nomak.protocol.ErrorCode.None,
-            high_watermark: p.next_offset,
+            high_watermark: p.high_watermark,
             log_start_offset: p.log_start_offset,
             records: .Some([]),
         }
@@ -1026,13 +1518,21 @@ pub fn Partition.fetch_batches(
 
     let end_idx: u64 = start_idx
     let total_bytes: u64 = 0
-    while end_idx < p.batches.len() {
+    while end_idx < p.batches.len() && p.batches[end_idx].last_offset < p.high_watermark {
         let blen: u64 = p.batches[end_idx].size_bytes
         if end_idx > start_idx && total_bytes + blen > max_bytes {
             break
         }
         total_bytes += blen
         end_idx += 1
+    }
+    if end_idx == start_idx {
+        return PartitionFetchOutcome {
+            error_code: nomak.protocol.ErrorCode.None,
+            high_watermark: p.high_watermark,
+            log_start_offset: p.log_start_offset,
+            records: .Some([]),
+        }
     }
 
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
@@ -1061,7 +1561,7 @@ pub fn Partition.fetch_batches(
                 if got < run_len {
                     return PartitionFetchOutcome {
                         error_code: nomak.protocol.ErrorCode.KafkaStorageError,
-                        high_watermark: p.next_offset,
+                        high_watermark: p.high_watermark,
                         log_start_offset: p.log_start_offset,
                         records: .None,
                     }
@@ -1070,7 +1570,7 @@ pub fn Partition.fetch_batches(
             .Err(_) => {
                 return PartitionFetchOutcome {
                     error_code: nomak.protocol.ErrorCode.KafkaStorageError,
-                    high_watermark: p.next_offset,
+                    high_watermark: p.high_watermark,
                     log_start_offset: p.log_start_offset,
                     records: .None,
                 }
@@ -1080,23 +1580,23 @@ pub fn Partition.fetch_batches(
 
     PartitionFetchOutcome {
         error_code: nomak.protocol.ErrorCode.None,
-        high_watermark: p.next_offset,
+        high_watermark: p.high_watermark,
         log_start_offset: p.log_start_offset,
         records: .Some(std.bytes.Bytes.into_vec(move out)),
     }
 }
 
 /// Plans a zero-copy `Fetch` against this partition without reading record bytes or allocating,
-/// returning the batch index range `[start_idx, end_idx)` and total byte length.
+/// returning the batch index range `[start_idx, end_idx)` strictly below `high_watermark`.
 pub fn Partition.plan_fetch_range(
     p: Partition,
     fetch_offset: i64,
     max_bytes: u64,
 ) -> PartitionFetchRange {
-    if fetch_offset < p.log_start_offset || fetch_offset > p.next_offset {
+    if fetch_offset < p.log_start_offset || fetch_offset > p.high_watermark {
         return PartitionFetchRange {
             error_code: nomak.protocol.ErrorCode.OffsetOutOfRange,
-            high_watermark: p.next_offset,
+            high_watermark: p.high_watermark,
             log_start_offset: p.log_start_offset,
             has_records: false,
             records_len: 0,
@@ -1104,10 +1604,10 @@ pub fn Partition.plan_fetch_range(
             end_idx: 0,
         }
     }
-    if fetch_offset == p.next_offset || max_bytes == 0 {
+    if fetch_offset == p.high_watermark || max_bytes == 0 {
         return PartitionFetchRange {
             error_code: nomak.protocol.ErrorCode.None,
-            high_watermark: p.next_offset,
+            high_watermark: p.high_watermark,
             log_start_offset: p.log_start_offset,
             has_records: true,
             records_len: 0,
@@ -1119,7 +1619,7 @@ pub fn Partition.plan_fetch_range(
     let .Some(start_idx) = p.find_first_batch(fetch_offset) else {
         return PartitionFetchRange {
             error_code: nomak.protocol.ErrorCode.None,
-            high_watermark: p.next_offset,
+            high_watermark: p.high_watermark,
             log_start_offset: p.log_start_offset,
             has_records: true,
             records_len: 0,
@@ -1130,7 +1630,7 @@ pub fn Partition.plan_fetch_range(
 
     let end_idx: u64 = start_idx
     let total_bytes: u64 = 0
-    while end_idx < p.batches.len() {
+    while end_idx < p.batches.len() && p.batches[end_idx].last_offset < p.high_watermark {
         let blen: u64 = p.batches[end_idx].size_bytes
         if end_idx > start_idx && total_bytes + blen > max_bytes {
             break
@@ -1141,7 +1641,7 @@ pub fn Partition.plan_fetch_range(
 
     PartitionFetchRange {
         error_code: nomak.protocol.ErrorCode.None,
-        high_watermark: p.next_offset,
+        high_watermark: p.high_watermark,
         log_start_offset: p.log_start_offset,
         has_records: true,
         records_len: total_bytes,
@@ -1270,47 +1770,68 @@ pub fn Partition.sendfile_segment(
     }
 }
 
-/// Resolves a Kafka `ListOffsets` timestamp query against this partition.
+/// Resolves a Kafka `ListOffsets` timestamp query against this partition (capped strictly at `HW`).
 pub fn Partition.list_offset(p: Partition, timestamp: i64) -> PartitionOffsetOutcome {
+    p.list_offset_with_epoch(timestamp, 0)
+}
+
+/// Resolves a Kafka `ListOffsets` timestamp query, returning `current_leader_epoch` for `LATEST`
+/// and each batch's recorded `leader_epoch` for timestamp queries.
+pub fn Partition.list_offset_with_epoch(p: Partition, timestamp: i64, current_leader_epoch: i32) -> PartitionOffsetOutcome {
     if timestamp == nomak.protocol.LIST_OFFSETS_EARLIEST_TIMESTAMP {
+        let ep: i32 = if !p.batches.is_empty() && p.batches[0].last_offset < p.high_watermark {
+            p.batches[0].leader_epoch
+        } else {
+            current_leader_epoch
+        }
         return PartitionOffsetOutcome {
             timestamp: -1,
             offset: p.log_start_offset,
-            leader_epoch: 0,
+            leader_epoch: ep,
         }
     }
     if timestamp == nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP {
         return PartitionOffsetOutcome {
             timestamp: -1,
-            offset: p.next_offset,
-            leader_epoch: 0,
+            offset: p.high_watermark,
+            leader_epoch: current_leader_epoch,
         }
     }
     if timestamp == nomak.protocol.LIST_OFFSETS_MAX_TIMESTAMP {
-        if p.batches.is_empty() {
-            return PartitionOffsetOutcome { timestamp: -1, offset: -1, leader_epoch: -1 }
-        }
-        let best_ts: i64 = p.batches[0].max_timestamp
-        let best_off: i64 = p.batches[0].base_offset
-        for i in 1..p.batches.len() {
-            if p.batches[i].max_timestamp >= best_ts {
+        let found: bool = false
+        let best_ts: i64 = -1
+        let best_off: i64 = -1
+        let best_ep: i32 = -1
+        for i in 0..p.batches.len() {
+            if p.batches[i].last_offset >= p.high_watermark {
+                break
+            }
+            if !found || p.batches[i].max_timestamp >= best_ts {
+                found = true
                 best_ts = p.batches[i].max_timestamp
                 best_off = p.batches[i].base_offset
+                best_ep = p.batches[i].leader_epoch
             }
+        }
+        if !found {
+            return PartitionOffsetOutcome { timestamp: -1, offset: -1, leader_epoch: -1 }
         }
         return PartitionOffsetOutcome {
             timestamp: best_ts,
             offset: best_off,
-            leader_epoch: 0,
+            leader_epoch: best_ep,
         }
     }
-    // Non-negative timestamp: first batch whose max_timestamp >= target timestamp.
+    // Non-negative timestamp: first committed batch whose max_timestamp >= target timestamp.
     for i in 0..p.batches.len() {
+        if p.batches[i].last_offset >= p.high_watermark {
+            break
+        }
         if p.batches[i].max_timestamp >= timestamp {
             return PartitionOffsetOutcome {
                 timestamp: p.batches[i].base_timestamp,
                 offset: p.batches[i].base_offset,
-                leader_epoch: 0,
+                leader_epoch: p.batches[i].leader_epoch,
             }
         }
     }
