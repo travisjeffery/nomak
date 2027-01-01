@@ -6,6 +6,51 @@ pub const DEFAULT_MIN_SESSION_TIMEOUT_MS: i32 = 100
 /// Default maximum allowed consumer group session timeout in milliseconds.
 pub const DEFAULT_MAX_SESSION_TIMEOUT_MS: i32 = 300_000
 
+/// Upper bound on how long a KIP-394 pending member ID (issued by `MEMBER_ID_REQUIRED`) holds
+/// open a `PreparingRebalance` barrier before expiring if the member never retries `JoinGroup`.
+pub const DEFAULT_PENDING_MEMBER_TIMEOUT_MS: i64 = 3_000
+
+/// Upper bound on how long initial rebalance delay extensions can postpone the first rebalance.
+pub const DEFAULT_MAX_INITIAL_REBALANCE_DELAY_MS: i64 = 30_000
+
+/// Reply routing metadata identifying the client connection and request waiting for a deferred
+/// classic consumer group response (`JoinGroup` or `SyncGroup`).
+@derive(Copy, Eq)
+pub struct GroupReplyTarget {
+    pub conn_token: u64
+    pub correlation_id: i32
+    pub api_version: i16
+}
+
+/// Deferred response emitted by [[GroupCoordinator]] when a `PreparingRebalance` or
+/// `CompletingRebalance` barrier completes, aborts, or times out.
+@derive(Eq)
+pub enum DeferredGroupReply {
+    JoinGroup {
+        target: GroupReplyTarget
+        response: nomak.protocol.JoinGroupResponse
+    }
+    SyncGroup {
+        target: GroupReplyTarget
+        response: nomak.protocol.SyncGroupResponse
+    }
+}
+
+/// Parked `JoinGroup` request awaiting completion of `PreparingRebalance`.
+@derive(Eq)
+priv struct AwaitingJoin {
+    member_id: str
+    target: GroupReplyTarget
+}
+
+/// Parked follower `SyncGroup` request awaiting the leader's `SyncGroup` in `CompletingRebalance`.
+@derive(Eq)
+priv struct AwaitingSync {
+    member_id: str
+    generation_id: i32
+    target: GroupReplyTarget
+}
+
 /// Classic Kafka consumer group lifecycle state machine.
 @derive(Copy, Eq, Hash)
 pub enum GroupState {
@@ -83,6 +128,13 @@ pub struct ConsumerGroup {
     pub members: Vec<GroupMember> = []
     pub static_members: Map<str, str> = Map.new()
     pub pending_member_ids: Set<str> = Set.new()
+    pub pending_member_deadlines: Map<str, i64> = Map.new()
+    priv awaiting_joins: Vec<AwaitingJoin> = []
+    priv awaiting_syncs: Vec<AwaitingSync> = []
+    pub rebalance_deadline_ms: i64 = 0
+    pub join_start_ms: i64 = 0
+    pub initial_rebalance: bool = false
+    pub sync_deadline_ms: i64 = 0
 }
 
 /// Composite lookup key for a committed consumer group offset `(group_id, topic, partition)`.
@@ -129,6 +181,7 @@ pub struct GroupCoordinator {
     priv next_member_seq: u64
     priv min_session_timeout_ms: i32
     priv max_session_timeout_ms: i32
+    priv initial_rebalance_delay_ms: i32
 }
 
 /// Creates an empty [[GroupCoordinator]] with default session timeout bounds.
@@ -139,7 +192,13 @@ pub fn GroupCoordinator.new() -> GroupCoordinator {
         next_member_seq: 1u64,
         min_session_timeout_ms: DEFAULT_MIN_SESSION_TIMEOUT_MS,
         max_session_timeout_ms: DEFAULT_MAX_SESSION_TIMEOUT_MS,
+        initial_rebalance_delay_ms: DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
     }
+}
+
+/// Sets the initial rebalance delay in milliseconds for groups transitioning out of `Empty`.
+pub fn GroupCoordinator.set_initial_rebalance_delay_ms(mut gc: GroupCoordinator, delay_ms: i32) {
+    gc.initial_rebalance_delay_ms = if delay_ms < 0 { 0 } else { delay_ms }
 }
 
 /// Restores a [[GroupCoordinator]] from persisted group metadata and committed offsets.
@@ -357,8 +416,630 @@ priv fn join_error_response(error_code: nomak.protocol.ErrorCode, member_id: str
     }
 }
 
-/// Handles Kafka `JoinGroupRequest` (v0–v9) according to classic consumer group semantics,
-/// including KIP-394 `MEMBER_ID_REQUIRED` (v4+) and KIP-345 static membership fencing.
+priv fn sync_error_response(error_code: nomak.protocol.ErrorCode) -> nomak.protocol.SyncGroupResponse {
+    nomak.protocol.SyncGroupResponse {
+        throttle_time_ms: 0,
+        error_code: error_code.code(),
+        protocol_type: .None,
+        protocol_name: .None,
+        assignment: [],
+    }
+}
+
+priv fn member_protocol_list_eq(a: Vec<GroupProtocolEntry>, b: Vec<GroupProtocolEntry>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].metadata != b[i].metadata {
+            return false
+        }
+    }
+    true
+}
+
+priv fn group_rebalance_timeout_ms(group: ConsumerGroup) -> i64 {
+    let max_t: i64 = 0
+    for i in 0..group.members.len() {
+        let rt: i64 = if group.members[i].rebalance_timeout_ms > 0 {
+            group.members[i].rebalance_timeout_ms.to_i64()
+        } else {
+            group.members[i].session_timeout_ms.to_i64()
+        }
+        if rt > max_t {
+            max_t = rt
+        }
+    }
+    if max_t > 0 { max_t } else { 30_000 }
+}
+
+priv fn has_awaiting_join(awaiting: Vec<AwaitingJoin>, member_id: str) -> bool {
+    for i in 0..awaiting.len() {
+        if awaiting[i].member_id == member_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_awaiting_sync(awaiting: Vec<AwaitingSync>, member_id: str) -> bool {
+    for i in 0..awaiting.len() {
+        if awaiting[i].member_id == member_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_members_awaiting_join(group: ConsumerGroup) -> bool {
+    if group.members.is_empty() {
+        return false
+    }
+    for i in 0..group.members.len() {
+        if !has_awaiting_join(group.awaiting_joins, group.members[i].member_id) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pending_member_deadline(session_timeout_ms: i32, now_ms: i64) -> i64 {
+    let st: i64 = session_timeout_ms.to_i64()
+    let wait_ms: i64 = if st < DEFAULT_PENDING_MEMBER_TIMEOUT_MS { st } else { DEFAULT_PENDING_MEMBER_TIMEOUT_MS }
+    now_ms + wait_ms
+}
+
+priv fn abort_all_awaiting_syncs(
+    mut group: ConsumerGroup,
+    error_code: nomak.protocol.ErrorCode,
+    mut replies: Vec<DeferredGroupReply>,
+) {
+    if group.awaiting_syncs.is_empty() {
+        return
+    }
+    for i in 0..group.awaiting_syncs.len() {
+        replies.push(DeferredGroupReply.SyncGroup {
+            target: group.awaiting_syncs[i].target,
+            response: sync_error_response(error_code),
+        })
+    }
+    group.awaiting_syncs.clear()
+}
+
+priv fn remove_awaiting_for_member(
+    mut group: ConsumerGroup,
+    member_id: str,
+    error_code: nomak.protocol.ErrorCode,
+    mut replies: Vec<DeferredGroupReply>,
+) {
+    let kept_joins: Vec<AwaitingJoin> = []
+    for i in 0..group.awaiting_joins.len() {
+        if group.awaiting_joins[i].member_id == member_id {
+            replies.push(DeferredGroupReply.JoinGroup {
+                target: group.awaiting_joins[i].target,
+                response: join_error_response(error_code, member_id),
+            })
+        } else {
+            kept_joins.push(group.awaiting_joins[i].clone())
+        }
+    }
+    group.awaiting_joins = kept_joins
+
+    let kept_syncs: Vec<AwaitingSync> = []
+    for i in 0..group.awaiting_syncs.len() {
+        if group.awaiting_syncs[i].member_id == member_id {
+            replies.push(DeferredGroupReply.SyncGroup {
+                target: group.awaiting_syncs[i].target,
+                response: sync_error_response(error_code),
+            })
+        } else {
+            kept_syncs.push(group.awaiting_syncs[i].clone())
+        }
+    }
+    group.awaiting_syncs = kept_syncs
+}
+
+priv fn upsert_awaiting_join(
+    mut group: ConsumerGroup,
+    member_id: str,
+    target: GroupReplyTarget,
+    mut replies: Vec<DeferredGroupReply>,
+) {
+    for i in 0..group.awaiting_joins.len() {
+        if group.awaiting_joins[i].member_id == member_id {
+            replies.push(DeferredGroupReply.JoinGroup {
+                target: group.awaiting_joins[i].target,
+                response: join_error_response(nomak.protocol.ErrorCode.RebalanceInProgress, member_id),
+            })
+            group.awaiting_joins[i] = AwaitingJoin {
+                member_id: member_id.clone(),
+                target,
+            }
+            return
+        }
+    }
+    group.awaiting_joins.push(AwaitingJoin {
+        member_id: member_id.clone(),
+        target,
+    })
+}
+
+priv fn upsert_awaiting_sync(
+    mut group: ConsumerGroup,
+    member_id: str,
+    generation_id: i32,
+    target: GroupReplyTarget,
+    mut replies: Vec<DeferredGroupReply>,
+) {
+    for i in 0..group.awaiting_syncs.len() {
+        if group.awaiting_syncs[i].member_id == member_id {
+            replies.push(DeferredGroupReply.SyncGroup {
+                target: group.awaiting_syncs[i].target,
+                response: sync_error_response(nomak.protocol.ErrorCode.RebalanceInProgress),
+            })
+            group.awaiting_syncs[i] = AwaitingSync {
+                member_id: member_id.clone(),
+                generation_id,
+                target,
+            }
+            return
+        }
+    }
+    group.awaiting_syncs.push(AwaitingSync {
+        member_id: member_id.clone(),
+        generation_id,
+        target,
+    })
+}
+
+priv fn build_join_success_response(
+    group: ConsumerGroup,
+    member_id: str,
+    leader: str,
+    selected_protocol: str,
+) -> nomak.protocol.JoinGroupResponse {
+    let is_leader: bool = member_id == leader
+    let resp_members: Vec<nomak.protocol.JoinGroupResponseMember> = if is_leader {
+        let ms: Vec<nomak.protocol.JoinGroupResponseMember> = Vec.with_capacity<nomak.protocol.JoinGroupResponseMember>(group.members.len())
+        for i in 0..group.members.len() {
+            ms.push(nomak.protocol.JoinGroupResponseMember {
+                member_id: group.members[i].member_id.clone(),
+                group_instance_id: group.members[i].group_instance_id.clone(),
+                metadata: group.members[i].protocol_metadata(selected_protocol),
+            })
+        }
+        ms
+    } else {
+        []
+    }
+
+    nomak.protocol.JoinGroupResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        generation_id: group.generation_id,
+        protocol_type: .Some(group.protocol_type.clone()),
+        protocol_name: .Some(selected_protocol.clone()),
+        leader: leader.clone(),
+        skip_assignment: false,
+        member_id: member_id.clone(),
+        members: resp_members,
+    }
+}
+
+priv fn build_sync_success_response(group: ConsumerGroup, member_idx: u64) -> nomak.protocol.SyncGroupResponse {
+    let ptype: Option<str> = if group.protocol_type.is_empty() { .None } else { .Some(group.protocol_type.clone()) }
+    let pname: Option<str> = if group.protocol_name.is_empty() { .None } else { .Some(group.protocol_name.clone()) }
+    nomak.protocol.SyncGroupResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        protocol_type: ptype,
+        protocol_name: pname,
+        assignment: group.members[member_idx].assignment.clone(),
+    }
+}
+
+priv fn reset_dead_group(mut group: ConsumerGroup) {
+    group.state = GroupState.Empty
+    group.members.clear()
+    group.leader_id = .None
+    group.static_members = Map.new()
+    group.pending_member_ids = Set.new()
+    group.pending_member_deadlines = Map.new()
+    group.awaiting_joins.clear()
+    group.awaiting_syncs.clear()
+    group.rebalance_deadline_ms = 0
+    group.join_start_ms = 0
+    group.initial_rebalance = false
+    group.sync_deadline_ms = 0
+    group.protocol_type = ""
+    group.protocol_name = ""
+}
+
+priv fn enter_preparing_rebalance(
+    mut group: ConsumerGroup,
+    initial_delay_ms: i32,
+    is_new_member_join: bool,
+    now_ms: i64,
+    mut replies: Vec<DeferredGroupReply>,
+) {
+    let was_empty: bool = group.state is .Empty
+    let was_preparing: bool = group.state is .PreparingRebalance
+    if group.state is .CompletingRebalance {
+        abort_all_awaiting_syncs(mut group, nomak.protocol.ErrorCode.RebalanceInProgress, mut replies)
+    }
+    group.state = GroupState.PreparingRebalance
+    group.sync_deadline_ms = 0
+    let reb_timeout: i64 = group_rebalance_timeout_ms(group)
+    if was_empty {
+        group.join_start_ms = now_ms
+        group.initial_rebalance = initial_delay_ms > 0
+        if group.initial_rebalance {
+            let init_delay: i64 = initial_delay_ms.to_i64()
+            let eff_delay: i64 = if init_delay < reb_timeout { init_delay } else { reb_timeout }
+            group.rebalance_deadline_ms = now_ms + eff_delay
+        } else {
+            group.rebalance_deadline_ms = now_ms + reb_timeout
+        }
+    } else if !was_preparing {
+        group.initial_rebalance = false
+        group.rebalance_deadline_ms = now_ms + reb_timeout
+    } else if group.initial_rebalance && is_new_member_join {
+        // Mirror Kafka's initial rebalance delay extension on new member arrivals, capped by max delay and rebalance timeout.
+        let cap: i64 = if reb_timeout < DEFAULT_MAX_INITIAL_REBALANCE_DELAY_MS {
+            reb_timeout
+        } else {
+            DEFAULT_MAX_INITIAL_REBALANCE_DELAY_MS
+        }
+        let max_deadline: i64 = group.join_start_ms + cap
+        let ext_deadline: i64 = now_ms + initial_delay_ms.to_i64()
+        let next_deadline: i64 = if ext_deadline < max_deadline { ext_deadline } else { max_deadline }
+        if next_deadline > group.rebalance_deadline_ms {
+            group.rebalance_deadline_ms = next_deadline
+        }
+    } else if group.rebalance_deadline_ms == 0 {
+        group.rebalance_deadline_ms = now_ms + reb_timeout
+    }
+}
+
+/// Attempts to complete `PreparingRebalance -> CompletingRebalance`.
+///
+/// When `force` is false, completion waits until all known members have an awaiting `JoinGroup`,
+/// no KIP-394 pending member IDs remain, and (for an initial rebalance) the initial rebalance delay
+/// has elapsed. Returns true if the group advanced generation and persisted metadata changed.
+priv fn complete_join_if_ready(
+    mut group: ConsumerGroup,
+    now_ms: i64,
+    force: bool,
+    mut replies: Vec<DeferredGroupReply>,
+) -> bool {
+    if !(group.state is .PreparingRebalance) {
+        return false
+    }
+    if !force {
+        if !all_members_awaiting_join(group) {
+            return false
+        }
+        if !group.pending_member_ids.is_empty() {
+            return false
+        }
+        if group.initial_rebalance && now_ms < group.rebalance_deadline_ms {
+            return false
+        }
+    } else {
+        // On rebalance timeout, evict members that failed to rejoin before the deadline.
+        let kept: Vec<GroupMember> = []
+        for i in 0..group.members.len() {
+            let m: GroupMember = group.members[i]
+            if has_awaiting_join(group.awaiting_joins, m.member_id) {
+                kept.push(m.clone())
+            } else if m.group_instance_id is .Some(inst_id) {
+                let _ = group.static_members.remove(inst_id)
+            }
+        }
+        group.members = kept
+        group.pending_member_ids.clear()
+        group.pending_member_deadlines.clear()
+    }
+
+    if group.members.is_empty() {
+        group.leader_id = .None
+        group.state = GroupState.Empty
+        group.rebalance_deadline_ms = 0
+        group.join_start_ms = 0
+        group.initial_rebalance = false
+        group.sync_deadline_ms = 0
+        for i in 0..group.awaiting_joins.len() {
+            replies.push(DeferredGroupReply.JoinGroup {
+                target: group.awaiting_joins[i].target,
+                response: join_error_response(nomak.protocol.ErrorCode.UnknownMemberId, group.awaiting_joins[i].member_id),
+            })
+        }
+        group.awaiting_joins.clear()
+        return false
+    }
+
+    let next_leader: str = match group.leader_id {
+        .Some(lid) if find_member_idx(group.members, lid) is .Some(_) => lid.clone()
+        _ => group.members[0].member_id.clone()
+    }
+
+    let .Some(selected_protocol) = select_common_protocol(group.members, next_leader) else {
+        for i in 0..group.awaiting_joins.len() {
+            replies.push(DeferredGroupReply.JoinGroup {
+                target: group.awaiting_joins[i].target,
+                response: join_error_response(nomak.protocol.ErrorCode.InconsistentGroupProtocol, group.awaiting_joins[i].member_id),
+            })
+        }
+        group.awaiting_joins.clear()
+        group.state = GroupState.Empty
+        group.members.clear()
+        group.leader_id = .None
+        group.static_members = Map.new()
+        group.rebalance_deadline_ms = 0
+        group.initial_rebalance = false
+        group.sync_deadline_ms = 0
+        return false
+    }
+
+    group.leader_id = .Some(next_leader.clone())
+    group.protocol_name = selected_protocol.clone()
+    group.generation_id += 1
+    group.state = GroupState.CompletingRebalance
+    group.rebalance_deadline_ms = 0
+    group.join_start_ms = 0
+    group.initial_rebalance = false
+    group.sync_deadline_ms = now_ms + group_rebalance_timeout_ms(group)
+
+    for m in mut group.members {
+        m.assignment = []
+        m.last_heartbeat_ms = now_ms
+    }
+
+    // Respond to every awaiting member for this generation simultaneously.
+    for i in 0..group.awaiting_joins.len() {
+        let aj: AwaitingJoin = group.awaiting_joins[i]
+        if find_member_idx(group.members, aj.member_id) is .Some(_) {
+            replies.push(DeferredGroupReply.JoinGroup {
+                target: aj.target,
+                response: build_join_success_response(group, aj.member_id, next_leader, selected_protocol),
+            })
+        } else {
+            replies.push(DeferredGroupReply.JoinGroup {
+                target: aj.target,
+                response: join_error_response(nomak.protocol.ErrorCode.UnknownMemberId, aj.member_id),
+            })
+        }
+    }
+    group.awaiting_joins.clear()
+    true
+}
+
+priv fn expire_group_pending_members(mut group: ConsumerGroup, now_ms: i64) -> bool {
+    if group.pending_member_deadlines.is_empty() {
+        return false
+    }
+    let expired: Vec<str> = []
+    let kv: [str] = group.pending_member_deadlines.keys_view()
+    for i in 0..kv.len() {
+        let pid: str = kv[i]
+        if group.pending_member_deadlines.lookup(pid) is .Some(deadline) && now_ms >= deadline {
+            expired.push(pid.clone())
+        }
+    }
+    if expired.is_empty() {
+        return false
+    }
+    for i in 0..expired.len() {
+        let _ = group.pending_member_deadlines.remove(expired[i])
+        let _ = group.pending_member_ids.remove(expired[i])
+    }
+    true
+}
+
+/// Handles Kafka `JoinGroupRequest` (v0–v9) asynchronously for the non-blocking server reactor,
+/// holding joins through the `PreparingRebalance` barrier until all known members rejoin (and any
+/// KIP-394 pending members retry or expire, and any initial rebalance delay elapses).
+///
+/// Returns `(replies, persisted_changed)` where `replies` contains every `JoinGroup` /
+/// `SyncGroup` response ready to transmit (possibly empty while waiting on the barrier).
+pub fn GroupCoordinator.handle_join_group_async(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.JoinGroupRequest,
+    client_id: str,
+    client_host: str,
+    version: i16,
+    now_ms: i64,
+    target: GroupReplyTarget,
+) -> (Vec<DeferredGroupReply>, bool) {
+    let replies: Vec<DeferredGroupReply> = []
+    if req.group_id.is_empty() {
+        replies.push(DeferredGroupReply.JoinGroup {
+            target,
+            response: join_error_response(nomak.protocol.ErrorCode.InvalidGroupId, ""),
+        })
+        return (replies, false)
+    }
+    if req.session_timeout_ms < gc.min_session_timeout_ms || req.session_timeout_ms > gc.max_session_timeout_ms {
+        replies.push(DeferredGroupReply.JoinGroup {
+            target,
+            response: join_error_response(nomak.protocol.ErrorCode.InvalidSessionTimeout, req.member_id),
+        })
+        return (replies, false)
+    }
+    if req.protocols.is_empty() {
+        replies.push(DeferredGroupReply.JoinGroup {
+            target,
+            response: join_error_response(nomak.protocol.ErrorCode.InconsistentGroupProtocol, req.member_id),
+        })
+        return (replies, false)
+    }
+
+    let group: ConsumerGroup = match gc.groups.lookup(req.group_id) {
+        .Some(existing) => existing
+        .None => ConsumerGroup {
+            group_id: req.group_id.clone(),
+            state: GroupState.Empty,
+        }
+    }
+    if group.state is .Dead {
+        reset_dead_group(mut group)
+    }
+
+    let _ = expire_group_pending_members(mut group, now_ms)
+
+    if !group.members.is_empty() && !group.protocol_type.is_empty() && req.protocol_type != group.protocol_type {
+        gc.groups.insert(req.group_id.clone(), group)
+        replies.push(DeferredGroupReply.JoinGroup {
+            target,
+            response: join_error_response(nomak.protocol.ErrorCode.InconsistentGroupProtocol, req.member_id),
+        })
+        return (replies, false)
+    }
+
+    let eff_client_id: str = if client_id.is_empty() { "consumer" } else { client_id }
+    let eff_client_host: str = if client_host.is_empty() { "127.0.0.1" } else { client_host }
+
+    // KIP-394 (JoinGroup v4+): dynamic members joining with empty member_id first receive
+    // MEMBER_ID_REQUIRED (79) with a broker-generated member_id and retry.
+    if version >= 4 && req.member_id.is_empty() && req.group_instance_id is .None {
+        let assigned_id: str = alloc_member_id(mut gc, eff_client_id)
+        let _ = group.pending_member_ids.insert(assigned_id.clone())
+        group.pending_member_deadlines.insert(assigned_id.clone(), pending_member_deadline(req.session_timeout_ms, now_ms))
+        gc.groups.insert(req.group_id.clone(), group)
+        replies.push(DeferredGroupReply.JoinGroup {
+            target,
+            response: join_error_response(nomak.protocol.ErrorCode.MemberIdRequired, assigned_id),
+        })
+        return (replies, false)
+    }
+
+    let eff_member_id: str = req.member_id.clone()
+    let fenced_old_mid: Option<str> = .None
+    if req.group_instance_id is .Some(inst_id) {
+        if eff_member_id.is_empty() {
+            eff_member_id = "${inst_id}-${gc.next_member_seq}"
+            gc.next_member_seq += 1
+        }
+        if group.static_members.lookup(inst_id) is .Some(old_mid) && old_mid != eff_member_id {
+            fenced_old_mid = .Some(old_mid.clone())
+        }
+    } else if eff_member_id.is_empty() {
+        eff_member_id = alloc_member_id(mut gc, eff_client_id)
+    } else {
+        let known_member: bool = find_member_idx(group.members, eff_member_id) is .Some(_)
+        let was_pending: bool = group.pending_member_ids.contains(eff_member_id)
+        if !known_member && !was_pending {
+            gc.groups.insert(req.group_id.clone(), group)
+            replies.push(DeferredGroupReply.JoinGroup {
+                target,
+                response: join_error_response(nomak.protocol.ErrorCode.UnknownMemberId, ""),
+            })
+            return (replies, false)
+        }
+    }
+
+    let next_protocols: Vec<GroupProtocolEntry> = convert_join_protocols(req.protocols)
+    let member_entry: GroupMember = GroupMember {
+        member_id: eff_member_id.clone(),
+        group_instance_id: req.group_instance_id.clone(),
+        client_id: eff_client_id.clone(),
+        client_host: eff_client_host.clone(),
+        session_timeout_ms: req.session_timeout_ms,
+        rebalance_timeout_ms: if req.rebalance_timeout_ms > 0 { req.rebalance_timeout_ms } else { req.session_timeout_ms },
+        protocols: next_protocols.clone(),
+        assignment: [],
+        last_heartbeat_ms: now_ms,
+    }
+
+    // Validate protocol compatibility on a working copy before mutating group state or aborting waiters.
+    let next_members: Vec<GroupMember> = []
+    for i in 0..group.members.len() {
+        let m: GroupMember = group.members[i]
+        if fenced_old_mid is .Some(old_mid) && m.member_id == old_mid {
+            continue
+        }
+        next_members.push(m.clone())
+    }
+    let existing_idx: Option<u64> = find_member_idx(next_members, eff_member_id)
+    let is_new_member_join: bool = existing_idx is .None
+    let existing_unchanged: bool = match existing_idx {
+        .Some(idx) => member_protocol_list_eq(next_members[idx].protocols, next_protocols)
+        .None => false
+    }
+    match existing_idx {
+        .Some(idx) => {
+            // Preserve existing assignment if we answer immediately in Stable.
+            member_entry.assignment = next_members[idx].assignment.clone()
+            next_members[idx] = member_entry
+        }
+        .None => {
+            next_members.push(member_entry)
+        }
+    }
+
+    let next_leader: str = match group.leader_id {
+        .Some(lid) if find_member_idx(next_members, lid) is .Some(_) => lid.clone()
+        _ => next_members[0].member_id.clone()
+    }
+    if select_common_protocol(next_members, next_leader) is .None {
+        gc.groups.insert(req.group_id.clone(), group)
+        replies.push(DeferredGroupReply.JoinGroup {
+            target,
+            response: join_error_response(nomak.protocol.ErrorCode.InconsistentGroupProtocol, eff_member_id),
+        })
+        return (replies, false)
+    }
+
+    // Commit membership change and consume any KIP-394 pending reservation.
+    let _ = group.pending_member_ids.remove(eff_member_id)
+    let _ = group.pending_member_deadlines.remove(eff_member_id)
+    if req.group_instance_id is .Some(inst_id) {
+        if fenced_old_mid is .Some(old_mid) {
+            remove_awaiting_for_member(mut group, old_mid, nomak.protocol.ErrorCode.FencedInstanceId, mut replies)
+            if group.leader_id is .Some(lid) && lid == old_mid {
+                group.leader_id = .None
+            }
+        }
+        group.static_members.insert(inst_id.clone(), eff_member_id.clone())
+    }
+    group.members = next_members
+    if group.protocol_type.is_empty() {
+        group.protocol_type = req.protocol_type.clone()
+    }
+
+    // In Stable, a known non-leader sending identical protocol metadata does not force a rebalance.
+    if (group.state is .Stable)
+        && !is_new_member_join
+        && existing_unchanged
+        && !(group.leader_id is .Some(lid) && lid == eff_member_id)
+        && fenced_old_mid is .None
+    {
+        let leader: str = group.leader_id.clone() ?? next_leader
+        let pname: str = group.protocol_name.clone()
+        let resp: nomak.protocol.JoinGroupResponse = build_join_success_response(group, eff_member_id, leader, pname)
+        gc.groups.insert(req.group_id.clone(), group)
+        replies.push(DeferredGroupReply.JoinGroup {
+            target,
+            response: resp,
+        })
+        return (replies, false)
+    }
+
+    if is_new_member_join {
+        if find_member_idx(group.members, eff_member_id) is .Some(idx) {
+            group.members[idx].assignment = []
+        }
+    }
+
+    enter_preparing_rebalance(mut group, gc.initial_rebalance_delay_ms, is_new_member_join, now_ms, mut replies)
+    upsert_awaiting_join(mut group, eff_member_id, target, mut replies)
+    let changed: bool = complete_join_if_ready(mut group, now_ms, false, mut replies)
+    gc.groups.insert(req.group_id.clone(), group)
+    (replies, changed)
+}
+
+/// Handles Kafka `JoinGroupRequest` (v0–v9) synchronously according to classic consumer group
+/// semantics, including KIP-394 `MEMBER_ID_REQUIRED` (v4+) and KIP-345 static membership fencing.
 ///
 /// Returns `(JoinGroupResponse, persisted_changed)` where `persisted_changed` is true whenever
 /// a group's persisted metadata or monotonic generation changed.
@@ -515,10 +1196,136 @@ pub fn GroupCoordinator.handle_join_group(
     (resp, true)
 }
 
-/// Handles Kafka `SyncGroupRequest` (v0–v5).
+/// Handles Kafka `SyncGroupRequest` (v0–v5) asynchronously for the non-blocking server reactor.
+///
+/// When the group is in `CompletingRebalance`, the leader applies assignments for the current
+/// generation, transitions to `Stable`, and releases both its own and all parked follower
+/// `SyncGroup` responses. Followers arriving before the leader are parked until the leader syncs
+/// (or receive `REBALANCE_IN_PROGRESS` if a new rebalance starts).
+pub fn GroupCoordinator.handle_sync_group_async(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.SyncGroupRequest,
+    now_ms: i64,
+    target: GroupReplyTarget,
+) -> Vec<DeferredGroupReply> {
+    let replies: Vec<DeferredGroupReply> = []
+    if req.group_id.is_empty() {
+        replies.push(DeferredGroupReply.SyncGroup {
+            target,
+            response: sync_error_response(nomak.protocol.ErrorCode.InvalidGroupId),
+        })
+        return replies
+    }
+    let .Some(group) = gc.groups.lookup(req.group_id) else {
+        replies.push(DeferredGroupReply.SyncGroup {
+            target,
+            response: sync_error_response(nomak.protocol.ErrorCode.UnknownMemberId),
+        })
+        return replies
+    }
+    if group.state is .Dead || group.state is .Empty {
+        replies.push(DeferredGroupReply.SyncGroup {
+            target,
+            response: sync_error_response(nomak.protocol.ErrorCode.UnknownMemberId),
+        })
+        return replies
+    }
+    if req.group_instance_id is .Some(inst_id) {
+        if group.static_members.lookup(inst_id) is .Some(mapped_mid) && mapped_mid != req.member_id {
+            replies.push(DeferredGroupReply.SyncGroup {
+                target,
+                response: sync_error_response(nomak.protocol.ErrorCode.FencedInstanceId),
+            })
+            return replies
+        }
+    }
+    let .Some(m_idx) = find_member_idx(group.members, req.member_id) else {
+        replies.push(DeferredGroupReply.SyncGroup {
+            target,
+            response: sync_error_response(nomak.protocol.ErrorCode.UnknownMemberId),
+        })
+        return replies
+    }
+    if group.state is .PreparingRebalance {
+        replies.push(DeferredGroupReply.SyncGroup {
+            target,
+            response: sync_error_response(nomak.protocol.ErrorCode.RebalanceInProgress),
+        })
+        return replies
+    }
+    if req.generation_id != group.generation_id {
+        replies.push(DeferredGroupReply.SyncGroup {
+            target,
+            response: sync_error_response(nomak.protocol.ErrorCode.IllegalGeneration),
+        })
+        return replies
+    }
+
+    group.members[m_idx].last_heartbeat_ms = now_ms
+
+    let is_leader: bool = group.leader_id is .Some(lid) && lid == req.member_id
+    if group.state is .CompletingRebalance {
+        if !is_leader {
+            // Park follower until leader submits assignments (or rebalance aborts with REBALANCE_IN_PROGRESS).
+            upsert_awaiting_sync(mut group, req.member_id, req.generation_id, target, mut replies)
+            gc.groups.insert(req.group_id.clone(), group)
+            return replies
+        }
+        // Apply leader's assignments to every member in the current generation.
+        for m in mut group.members {
+            m.assignment = []
+        }
+        for i in 0..req.assignments.len() {
+            if find_member_idx(group.members, req.assignments[i].member_id) is .Some(target_idx) {
+                group.members[target_idx].assignment = req.assignments[i].assignment.clone()
+            }
+        }
+        group.state = GroupState.Stable
+        group.sync_deadline_ms = 0
+
+        // Reply to the leader and release every parked follower with its assigned bytes.
+        replies.push(DeferredGroupReply.SyncGroup {
+            target,
+            response: build_sync_success_response(group, m_idx),
+        })
+        for i in 0..group.awaiting_syncs.len() {
+            let aws: AwaitingSync = group.awaiting_syncs[i]
+            if aws.generation_id != group.generation_id {
+                replies.push(DeferredGroupReply.SyncGroup {
+                    target: aws.target,
+                    response: sync_error_response(nomak.protocol.ErrorCode.IllegalGeneration),
+                })
+            } else if find_member_idx(group.members, aws.member_id) is .Some(f_idx) {
+                replies.push(DeferredGroupReply.SyncGroup {
+                    target: aws.target,
+                    response: build_sync_success_response(group, f_idx),
+                })
+            } else {
+                replies.push(DeferredGroupReply.SyncGroup {
+                    target: aws.target,
+                    response: sync_error_response(nomak.protocol.ErrorCode.UnknownMemberId),
+                })
+            }
+        }
+        group.awaiting_syncs.clear()
+        gc.groups.insert(req.group_id.clone(), group)
+        return replies
+    }
+
+    // Group is Stable with matching generation: return the member's current stored assignment.
+    replies.push(DeferredGroupReply.SyncGroup {
+        target,
+        response: build_sync_success_response(group, m_idx),
+    })
+    gc.groups.insert(req.group_id.clone(), group)
+    replies
+}
+
+/// Handles Kafka `SyncGroupRequest` (v0–v5) synchronously.
 ///
 /// The leader supplies member assignments to transition `CompletingRebalance -> Stable`,
-/// and every member receives its assigned partition bytes.
+/// and every member receives its assigned partition bytes. Followers arriving while the leader
+/// has not yet synced receive `REBALANCE_IN_PROGRESS` (never an empty assignment as success).
 pub fn GroupCoordinator.handle_sync_group(
     mut gc: GroupCoordinator,
     req: nomak.protocol.SyncGroupRequest,
@@ -565,6 +1372,10 @@ pub fn GroupCoordinator.handle_sync_group(
     group.members[m_idx].last_heartbeat_ms = now_ms
 
     let is_leader: bool = group.leader_id is .Some(lid) && lid == req.member_id
+    if group.state is .CompletingRebalance && !is_leader {
+        gc.groups.insert(req.group_id.clone(), group)
+        return sync_error_response(nomak.protocol.ErrorCode.RebalanceInProgress)
+    }
     if is_leader && group.state is .CompletingRebalance {
         // Apply leader's assignments to every member in the current generation.
         for m in mut group.members {
@@ -576,6 +1387,7 @@ pub fn GroupCoordinator.handle_sync_group(
             }
         }
         group.state = GroupState.Stable
+        group.sync_deadline_ms = 0
     }
 
     let member_assignment: Vec<u8> = group.members[m_idx].assignment.clone()
@@ -666,35 +1478,65 @@ priv fn remove_member_from_group(
     true
 }
 
-priv fn finalize_group_after_member_removal(mut group: ConsumerGroup) {
+priv fn finalize_group_after_member_removal(
+    mut group: ConsumerGroup,
+    initial_delay_ms: i32,
+    now_ms: i64,
+    mut replies: Vec<DeferredGroupReply>,
+) -> bool {
     if group.members.is_empty() {
+        abort_all_awaiting_syncs(mut group, nomak.protocol.ErrorCode.UnknownMemberId, mut replies)
+        for i in 0..group.awaiting_joins.len() {
+            replies.push(DeferredGroupReply.JoinGroup {
+                target: group.awaiting_joins[i].target,
+                response: join_error_response(nomak.protocol.ErrorCode.UnknownMemberId, group.awaiting_joins[i].member_id),
+            })
+        }
+        group.awaiting_joins.clear()
         group.leader_id = .None
         group.state = GroupState.Empty
-    } else {
-        let leader_alive: bool = group.leader_id is .Some(lid) && find_member_idx(group.members, lid) is .Some(_)
-        if !leader_alive {
-            group.leader_id = .Some(group.members[0].member_id.clone())
-        }
-        group.state = GroupState.PreparingRebalance
+        group.rebalance_deadline_ms = 0
+        group.join_start_ms = 0
+        group.initial_rebalance = false
+        group.sync_deadline_ms = 0
+        return false
     }
+    let leader_alive: bool = group.leader_id is .Some(lid) && find_member_idx(group.members, lid) is .Some(_)
+    if !leader_alive {
+        group.leader_id = .Some(group.members[0].member_id.clone())
+    }
+    enter_preparing_rebalance(mut group, initial_delay_ms, false, now_ms, mut replies)
+    complete_join_if_ready(mut group, now_ms, false, mut replies)
 }
 
-/// Handles Kafka `LeaveGroupRequest` (v0–v5, supporting both v0–v2 single leave and v3–v5 batched leave).
-pub fn GroupCoordinator.handle_leave_group(
+/// Handles Kafka `LeaveGroupRequest` (v0–v5) asynchronously, returning the caller's response
+/// together with any unblocked deferred `JoinGroup` / `SyncGroup` replies and whether persisted
+/// group metadata changed.
+pub fn GroupCoordinator.handle_leave_group_async(
     mut gc: GroupCoordinator,
     req: nomak.protocol.LeaveGroupRequest,
     version: i16,
-) -> nomak.protocol.LeaveGroupResponse {
+    now_ms: i64,
+) -> (nomak.protocol.LeaveGroupResponse, Vec<DeferredGroupReply>, bool) {
+    let replies: Vec<DeferredGroupReply> = []
     if req.group_id.is_empty() {
-        return nomak.protocol.LeaveGroupResponse {
-            error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
-        }
+        return (
+            nomak.protocol.LeaveGroupResponse {
+                error_code: nomak.protocol.ErrorCode.InvalidGroupId.code(),
+            },
+            replies,
+            false,
+        )
     }
     let .Some(group) = gc.groups.lookup(req.group_id) else {
         if version <= 2 {
-            return nomak.protocol.LeaveGroupResponse {
-                error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
-            }
+            return (
+                nomak.protocol.LeaveGroupResponse {
+                    error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
+                },
+                replies,
+                false,
+            )
         }
         let mresps: Vec<nomak.protocol.LeaveGroupMemberResponse> = Vec.with_capacity<nomak.protocol.LeaveGroupMemberResponse>(req.members.len())
         for i in 0..req.members.len() {
@@ -704,26 +1546,39 @@ pub fn GroupCoordinator.handle_leave_group(
                 error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
             })
         }
-        return nomak.protocol.LeaveGroupResponse {
-            throttle_time_ms: 0,
-            error_code: nomak.protocol.ErrorCode.None.code(),
-            members: mresps,
-        }
+        return (
+            nomak.protocol.LeaveGroupResponse {
+                throttle_time_ms: 0,
+                error_code: nomak.protocol.ErrorCode.None.code(),
+                members: mresps,
+            },
+            replies,
+            false,
+        )
     }
 
     if version <= 2 {
         let removed: bool = remove_member_from_group(mut group, req.member_id, .None)
         if !removed {
-            return nomak.protocol.LeaveGroupResponse {
-                error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
-            }
+            return (
+                nomak.protocol.LeaveGroupResponse {
+                    error_code: nomak.protocol.ErrorCode.UnknownMemberId.code(),
+                },
+                replies,
+                false,
+            )
         }
-        finalize_group_after_member_removal(mut group)
+        remove_awaiting_for_member(mut group, req.member_id, nomak.protocol.ErrorCode.UnknownMemberId, mut replies)
+        let changed: bool = finalize_group_after_member_removal(mut group, gc.initial_rebalance_delay_ms, now_ms, mut replies)
         gc.groups.insert(req.group_id.clone(), group)
-        return nomak.protocol.LeaveGroupResponse {
-            throttle_time_ms: 0,
-            error_code: nomak.protocol.ErrorCode.None.code(),
-        }
+        return (
+            nomak.protocol.LeaveGroupResponse {
+                throttle_time_ms: 0,
+                error_code: nomak.protocol.ErrorCode.None.code(),
+            },
+            replies,
+            changed,
+        )
     }
 
     let mresps: Vec<nomak.protocol.LeaveGroupMemberResponse> = Vec.with_capacity<nomak.protocol.LeaveGroupMemberResponse>(req.members.len())
@@ -733,6 +1588,7 @@ pub fn GroupCoordinator.handle_leave_group(
         let removed: bool = remove_member_from_group(mut group, m.member_id, m.group_instance_id)
         if removed {
             any_removed = true
+            remove_awaiting_for_member(mut group, m.member_id, nomak.protocol.ErrorCode.UnknownMemberId, mut replies)
         }
         let ec: i16 = if removed {
             nomak.protocol.ErrorCode.None.code()
@@ -745,54 +1601,164 @@ pub fn GroupCoordinator.handle_leave_group(
             error_code: ec,
         })
     }
-    if any_removed {
-        finalize_group_after_member_removal(mut group)
+    let changed: bool = if any_removed {
+        finalize_group_after_member_removal(mut group, gc.initial_rebalance_delay_ms, now_ms, mut replies)
+    } else {
+        false
     }
     gc.groups.insert(req.group_id.clone(), group)
-    nomak.protocol.LeaveGroupResponse {
-        throttle_time_ms: 0,
-        error_code: nomak.protocol.ErrorCode.None.code(),
-        members: mresps,
+    (
+        nomak.protocol.LeaveGroupResponse {
+            throttle_time_ms: 0,
+            error_code: nomak.protocol.ErrorCode.None.code(),
+            members: mresps,
+        },
+        replies,
+        changed,
+    )
+}
+
+/// Handles Kafka `LeaveGroupRequest` (v0–v5, supporting both v0–v2 single leave and v3–v5 batched leave).
+pub fn GroupCoordinator.handle_leave_group(
+    mut gc: GroupCoordinator,
+    req: nomak.protocol.LeaveGroupRequest,
+    version: i16,
+) -> nomak.protocol.LeaveGroupResponse {
+    let (resp, _, _) = gc.handle_leave_group_async(req, version, 0)
+    resp
+}
+
+/// Removes any parked `JoinGroup` / `SyncGroup` waiters associated with a closed TCP connection.
+pub fn GroupCoordinator.drop_waiters_for_conn(mut gc: GroupCoordinator, conn_token: u64) {
+    let keys: Vec<str> = []
+    let kv: [str] = gc.groups.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    for i in 0..keys.len() {
+        let gid: str = keys[i]
+        if gc.groups.lookup(gid) is .Some(group) {
+            let changed: bool = false
+            let kept_joins: Vec<AwaitingJoin> = []
+            for j in 0..group.awaiting_joins.len() {
+                if group.awaiting_joins[j].target.conn_token == conn_token {
+                    changed = true
+                } else {
+                    kept_joins.push(group.awaiting_joins[j].clone())
+                }
+            }
+            let kept_syncs: Vec<AwaitingSync> = []
+            for j in 0..group.awaiting_syncs.len() {
+                if group.awaiting_syncs[j].target.conn_token == conn_token {
+                    changed = true
+                } else {
+                    kept_syncs.push(group.awaiting_syncs[j].clone())
+                }
+            }
+            if changed {
+                group.awaiting_joins = kept_joins
+                group.awaiting_syncs = kept_syncs
+                gc.groups.insert(gid.clone(), group)
+            }
+        }
     }
 }
 
-/// Evicts any group member whose session timeout has elapsed (`now_ms - last_heartbeat_ms > session_timeout_ms`).
-/// Returns the total number of evicted members across all groups.
-pub fn GroupCoordinator.expire_members(mut gc: GroupCoordinator, now_ms: i64) -> u64 {
+/// Periodic consumer group maintenance tick: evicts expired sessions, expires KIP-394 pending
+/// member reservations, completes due `PreparingRebalance` barriers (or force-completes them on
+/// rebalance timeout), and aborts stalled `CompletingRebalance` rounds on sync timeout.
+///
+/// Returns `(evicted_count, deferred_replies, persisted_changed)`.
+pub fn GroupCoordinator.tick(
+    mut gc: GroupCoordinator,
+    now_ms: i64,
+) -> (u64, Vec<DeferredGroupReply>, bool) {
     let keys: Vec<str> = []
     let kv: [str] = gc.groups.keys_view()
     for i in 0..kv.len() {
         keys.push(kv[i].clone())
     }
     let evicted: u64 = 0
+    let replies: Vec<DeferredGroupReply> = []
+    let persisted_changed: bool = false
     for i in 0..keys.len() {
         let gid: str = keys[i]
         if gc.groups.lookup(gid) is .Some(group) {
-            if group.members.is_empty() {
-                continue
-            }
-            let kept: Vec<GroupMember> = []
-            let group_evicted: u64 = 0
-            for j in 0..group.members.len() {
-                let m: GroupMember = group.members[j]
-                let elapsed: i64 = now_ms - m.last_heartbeat_ms
-                if elapsed > m.session_timeout_ms.to_i64() {
-                    group_evicted += 1
-                    if m.group_instance_id is .Some(inst_id) {
-                        let _ = group.static_members.remove(inst_id)
+            let dirty: bool = expire_group_pending_members(mut group, now_ms)
+
+            if !group.members.is_empty() {
+                let kept: Vec<GroupMember> = []
+                let group_evicted: u64 = 0
+                for j in 0..group.members.len() {
+                    let m: GroupMember = group.members[j]
+                    // Members parked on rebalance/sync barriers are governed by rebalance/sync deadlines, not session timeout.
+                    let awaiting_barrier: bool = (group.state is .PreparingRebalance && has_awaiting_join(group.awaiting_joins, m.member_id))
+                        || (group.state is .CompletingRebalance && has_awaiting_sync(group.awaiting_syncs, m.member_id))
+                    let elapsed: i64 = now_ms - m.last_heartbeat_ms
+                    if !awaiting_barrier && elapsed > m.session_timeout_ms.to_i64() {
+                        group_evicted += 1
+                        if m.group_instance_id is .Some(inst_id) {
+                            let _ = group.static_members.remove(inst_id)
+                        }
+                        remove_awaiting_for_member(mut group, m.member_id, nomak.protocol.ErrorCode.UnknownMemberId, mut replies)
+                    } else {
+                        kept.push(m.clone())
                     }
-                } else {
-                    kept.push(m.clone())
+                }
+                if group_evicted > 0 {
+                    evicted += group_evicted
+                    dirty = true
+                    group.members = kept
+                    if finalize_group_after_member_removal(mut group, gc.initial_rebalance_delay_ms, now_ms, mut replies) {
+                        persisted_changed = true
+                    }
                 }
             }
-            if group_evicted > 0 {
-                evicted += group_evicted
-                group.members = kept
-                finalize_group_after_member_removal(mut group)
+
+            if group.state is .PreparingRebalance {
+                let force: bool = group.rebalance_deadline_ms > 0 && now_ms >= group.rebalance_deadline_ms && !group.initial_rebalance
+                let init_ready: bool = group.initial_rebalance && now_ms >= group.rebalance_deadline_ms
+                if init_ready {
+                    // Initial delay elapsed: complete rebalance with joined members.
+                    if complete_join_if_ready(mut group, now_ms, true, mut replies) {
+                        persisted_changed = true
+                    }
+                    dirty = true
+                } else if force {
+                    if complete_join_if_ready(mut group, now_ms, true, mut replies) {
+                        persisted_changed = true
+                    }
+                    dirty = true
+                } else if dirty {
+                    if complete_join_if_ready(mut group, now_ms, false, mut replies) {
+                        persisted_changed = true
+                    }
+                }
+            } else if group.state is .CompletingRebalance && group.sync_deadline_ms > 0 && now_ms >= group.sync_deadline_ms {
+                // Leader failed to submit assignments within rebalance timeout: evict leader and rebalance.
+                dirty = true
+                if group.leader_id is .Some(lid) {
+                    let _ = remove_member_from_group(mut group, lid, .None)
+                    remove_awaiting_for_member(mut group, lid, nomak.protocol.ErrorCode.UnknownMemberId, mut replies)
+                    evicted += 1
+                }
+                if finalize_group_after_member_removal(mut group, gc.initial_rebalance_delay_ms, now_ms, mut replies) {
+                    persisted_changed = true
+                }
+            }
+
+            if dirty {
                 gc.groups.insert(gid.clone(), group)
             }
         }
     }
+    (evicted, replies, persisted_changed)
+}
+
+/// Evicts any group member whose session timeout has elapsed (`now_ms - last_heartbeat_ms > session_timeout_ms`).
+/// Returns the total number of evicted members across all groups.
+pub fn GroupCoordinator.expire_members(mut gc: GroupCoordinator, now_ms: i64) -> u64 {
+    let (evicted, _, _) = gc.tick(now_ms)
     evicted
 }
 
