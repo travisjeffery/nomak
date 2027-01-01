@@ -196,3 +196,32 @@ test "cli serve starts clustered broker on ephemeral ports and exits cleanly on 
         }
     }
 }
+
+test "cli migrate-multiraft converts legacy v1 data dir via dispatch" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks, nomak.broker.NativeCrc } {
+        let dir: str = "/cli-mig-v1"
+        let bcfg: nomak.broker.Config = nomak.broker.Config.default()
+            .with_broker_id(0)
+            .with_data_dir(dir)
+        {
+            let b: nomak.broker.Broker = nomak.broker.Broker.open(bcfg)?
+            defer nomak.broker.Broker.close_quiet(move b)
+            let _ = b.apply_cluster_command(
+                1,
+                nomak.broker.ClusterCommand.CreateTopic { name: "mig-cli", num_partitions: 2, replication_factor: 1i16 },
+            )?
+        }
+
+        let rc: u8 = dispatch([
+            "migrate-multiraft",
+            "--data-dir", dir.clone(),
+            "--broker-id", "0",
+            "--peers", "0=127.0.0.1:19091@127.0.0.1:9091",
+            "--shards", "2",
+        ])?
+        assert rc == 0
+        assert std.sys.Fs.exists("$dir/meta/snapshots/latest.json")?
+        assert std.sys.Fs.exists("$dir/shards/0/hard_state.log")?
+        assert std.sys.Fs.exists("$dir/shards/1/hard_state.log")?
+    }
+}

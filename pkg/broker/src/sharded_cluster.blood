@@ -1,0 +1,962 @@
+namespace nomak.broker
+
+/// Cross-shard message sent from Shard 0 to a Worker Shard (`1..S-1`) in Multi-Raft mode.
+pub enum ClusterWorkerMsg {
+    RaftMsg { msg: nomak.raft.Message }
+    CoalescedHbReq { from_broker: i32, item: nomak.raft.CoalescedHeartbeatItem }
+    CoalescedHbResp { from_broker: i32, item: nomak.raft.CoalescedHeartbeatRespItem }
+    TransferLeader { group_id: u64, target_leader: i32 }
+    OpenPartition {
+        topic: str
+        topic_id: nomak.protocol.Uuid
+        topic_slot: u64
+        spec: PartitionSpec
+    }
+    ClosePartition { group_id: u64 }
+    UpdateTopicRetention {
+        topic: str
+        retention_ms: i64
+        retention_bytes: i64
+    }
+    ProducePart {
+        req_id: u64
+        group_id: u64
+        partition: i32
+        acks: i16
+        min_isr: i32
+        records: Vec<u8>
+        deadline_ns: u64
+    }
+    FetchPart {
+        req_id: u64
+        group_id: u64
+        partition: i32
+        fetch_offset: i64
+        max_bytes: u64
+    }
+    ListOffsetPart {
+        req_id: u64
+        group_id: u64
+        partition: i32
+        timestamp: i64
+    }
+    DeleteRecordsPart {
+        req_id: u64
+        group_id: u64
+        partition: i32
+        target_offset: i64
+        deadline_ns: u64
+    }
+    Shutdown
+}
+
+/// Cross-shard message sent from a Worker Shard (`1..S-1`) back to Shard 0 in Multi-Raft mode.
+pub enum ClusterShard0Msg {
+    LeaderStatusBatch { updates: Vec<nomak.raft.LeaderStatusUpdate> }
+    ProduceDone { req_id: u64, resp: nomak.protocol.PartitionProduceResponse }
+    FetchDone { req_id: u64, resp: nomak.protocol.FetchPartitionResponse }
+    ListOffsetDone { req_id: u64, resp: nomak.protocol.ListOffsetsPartitionResponse }
+    DeleteRecordsDone { req_id: u64, resp: nomak.protocol.DeleteRecordsPartitionResult }
+}
+
+/// Shared cross-shard communication bus connecting Shard 0 and Worker Shards `1..S-1`.
+///
+/// Uses lock-free `std.sync.Channel`s paired with coalesced `Atomic<bool>` + `std.sys.Waker`
+/// wakeups so each shard thread sleeps in `Poller.poll` when idle and wakes at most once per
+/// burst of cross-shard messages.
+pub struct ClusterShardBus {
+    pub num_shards: u64
+    pub worker_chs: Vec<std.sync.Channel<ClusterWorkerMsg>>
+    pub worker_wakers: Vec<std.sys.Waker>
+    pub worker_notified: Vec<std.sync.Shared<std.sync.Atomic<bool>>>
+    pub to_shard0: std.sync.Channel<ClusterShard0Msg>
+    pub shard0_waker: std.sys.Waker
+    pub shard0_notified: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn ClusterShardBus.close(move b: ClusterShardBus) {
+    let ClusterShardBus { worker_chs, worker_wakers, worker_notified, to_shard0, shard0_waker, shard0_notified, .. } = move b
+    for ch in move worker_chs {
+        std.sync.Channel.close_drain(move ch) { move _ => () }
+    }
+    for w in move worker_wakers {
+        std.sys.Waker.release(move w)
+    }
+    for cell in move worker_notified {
+        std.sync.Shared.release_atomic(move cell)
+    }
+    std.sync.Channel.close_drain(move to_shard0) { move _ => () }
+    std.sys.Waker.release(move shard0_waker)
+    std.sync.Shared.release_atomic(move shard0_notified)
+}
+
+pub fn ClusterShardBus.send_to_worker(b: ClusterShardBus, shard_id: u64, move msg: ClusterWorkerMsg) {
+    if shard_id == 0 || shard_id >= b.num_shards {
+        return
+    }
+    let idx: u64 = shard_id - 1
+    let _ = b.worker_chs[idx].try_send(move msg)
+    let was_notified: bool = b.worker_notified[idx].with { a =>
+        a.swap(true, std.sync.Ordering.AcqRel)
+    }
+    if !was_notified {
+        b.worker_wakers[idx].wake()
+    }
+}
+
+pub fn ClusterShardBus.send_to_shard0(b: ClusterShardBus, move msg: ClusterShard0Msg) {
+    let _ = b.to_shard0.try_send(move msg)
+    let was_notified: bool = b.shard0_notified.with { a =>
+        a.swap(true, std.sync.Ordering.AcqRel)
+    }
+    if !was_notified {
+        b.shard0_waker.wake()
+    }
+}
+
+pub fn ClusterShardBus.broadcast_shutdown(b: ClusterShardBus) {
+    for sid in 1..b.num_shards {
+        b.send_to_worker(sid, ClusterWorkerMsg.Shutdown)
+    }
+}
+
+pub fn ClusterShardBus.broadcast_retention_update(b: ClusterShardBus, topic: str, retention_ms: i64, retention_bytes: i64) {
+    for sid in 1..b.num_shards {
+        b.send_to_worker(
+            sid,
+            ClusterWorkerMsg.UpdateTopicRetention {
+                topic: topic.clone(),
+                retention_ms,
+                retention_bytes,
+            },
+        )
+    }
+}
+
+pub fn ClusterShardBus.drain_shard0_replies(b: ClusterShardBus) -> Vec<ClusterShard0Msg> {
+    b.shard0_notified.with { a =>
+        a.store(false, std.sync.Ordering.Release)
+    }
+    let out: Vec<ClusterShard0Msg> = []
+    loop {
+        let r: Result<ClusterShard0Msg, std.sync.TryRecvError> = try {
+            .Ok(b.to_shard0.try_recv()?)
+        } catch {
+            e => .Err(e)
+        }
+        match r {
+            .Ok(m) => out.push(m)
+            .Err(_) => break
+        }
+    }
+    out
+}
+
+priv fn drain_worker_inbox(b: ClusterShardBus, shard_id: u64) -> Vec<ClusterWorkerMsg> {
+    let idx: u64 = shard_id - 1
+    b.worker_notified[idx].with { a =>
+        a.store(false, std.sync.Ordering.Release)
+    }
+    let out: Vec<ClusterWorkerMsg> = []
+    loop {
+        let r: Result<ClusterWorkerMsg, std.sync.TryRecvError> = try {
+            .Ok(b.worker_chs[idx].try_recv()?)
+        } catch {
+            e => .Err(e)
+        }
+        match r {
+            .Ok(m) => out.push(m)
+            .Err(_) => break
+        }
+    }
+    out
+}
+
+/// Builds a `Map<group_id, owner_shard>` from `meta_state` for O(1) inbound Raft routing on Shard 0.
+pub fn build_group_shard_map(meta_state: MetadataSnapshot, num_shards: u64) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.new()
+    for ti in 0..meta_state.topics.len() {
+        let t: TopicMeta = meta_state.topics[ti]
+        for pi in 0..t.partitions.len() {
+            let spec: PartitionSpec = t.partitions[pi]
+            let owner: u64 = multiraft_owner_shard(t.topic_slot, spec.partition_index, num_shards)
+            m.insert(spec.group_id, owner)
+        }
+    }
+    m
+}
+
+/// Startup handoff bundle sent once over a 1-slot channel from Shard 0 to Worker Shard `s`.
+pub struct ClusterWorkerInit {
+    pub poller: std.sys.Poller
+    pub config: Config
+    pub peers: Vec<nomak.raft.PeerInfo>
+    pub initial_meta: MetadataSnapshot
+}
+
+/// Initializes a [[ClusterShardBus]] and one [[ClusterWorkerInit]] delivery channel per worker shard `1..S-1`.
+pub fn init_cluster_shard_bus(
+    num_shards: u64,
+    config: Config,
+    peers: Vec<nomak.raft.PeerInfo>,
+    initial_meta: MetadataSnapshot,
+    move shard0_waker: std.sys.Waker,
+) -> (ClusterShardBus, Vec<std.sync.Channel<ClusterWorkerInit>>) needs { std.sys.Poll } fails { Error } {
+    errdefer std.sys.Waker.release(move shard0_waker)
+    let worker_count: u64 = if num_shards > 1 { num_shards - 1 } else { 0 }
+    let worker_chs: Vec<std.sync.Channel<ClusterWorkerMsg>> = Vec.new_linear<std.sync.Channel<ClusterWorkerMsg>>()
+    errdefer {
+        for ch in move worker_chs {
+            std.sync.Channel.close_drain(move ch) { move _ => () }
+        }
+    }
+    let worker_wakers: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    errdefer {
+        for w in move worker_wakers {
+            std.sys.Waker.release(move w)
+        }
+    }
+    let worker_notified: Vec<std.sync.Shared<std.sync.Atomic<bool>>> = Vec.new_linear<std.sync.Shared<std.sync.Atomic<bool>>>()
+    errdefer {
+        for c in move worker_notified {
+            std.sync.Shared.release_atomic(move c)
+        }
+    }
+    let init_chs: Vec<std.sync.Channel<ClusterWorkerInit>> = Vec.new_linear<std.sync.Channel<ClusterWorkerInit>>()
+    errdefer close_init_channels_quiet(move init_chs)
+
+    for _ in 0..worker_count {
+        let wp: std.sys.Poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        let ww_res: Result<std.sys.Waker, std.sys.IoError> = try {
+            .Ok(wp.waker(std.sys.Token { raw: 0 })?)
+        } catch {
+            e => .Err(e)
+        }
+        let ww: std.sys.Waker = match move ww_res {
+            .Ok(w) => w
+            .Err(e) => {
+                close_poller_quiet(mut wp)
+                fail wrap_io(e)
+            }
+        }
+        let ich: std.sync.Channel<ClusterWorkerInit> = std.sync.Channel.new(1)
+        let init_bundle: ClusterWorkerInit = ClusterWorkerInit {
+            poller: wp,
+            config: config.clone(),
+            peers: peers.clone(),
+            initial_meta: initial_meta.clone(),
+        }
+        let send_res: Result<(), std.sync.SendError<ClusterWorkerInit>> = ich.try_send(move init_bundle)
+        match move send_res {
+            .Ok(()) => ()
+            .Err(.Full { item }) => {
+                let ClusterWorkerInit { poller: p_tmp, .. } = move item
+                close_poller_quiet(mut p_tmp)
+                std.sys.Waker.release(move ww)
+                std.sync.Channel.close_drain(move ich) { move it =>
+                    let ClusterWorkerInit { poller: pt, .. } = move it
+                    close_poller_quiet(mut pt)
+                }
+                fail Error.InvalidConfig { reason: "worker init channel full" }
+            }
+            .Err(.Closed { item }) => {
+                let ClusterWorkerInit { poller: p_tmp, .. } = move item
+                close_poller_quiet(mut p_tmp)
+                std.sys.Waker.release(move ww)
+                std.sync.Channel.close_drain(move ich) { move it =>
+                    let ClusterWorkerInit { poller: pt, .. } = move it
+                    close_poller_quiet(mut pt)
+                }
+                fail Error.InvalidConfig { reason: "worker init channel closed" }
+            }
+        }
+        worker_chs.push_linear(std.sync.Channel.new(0))
+        worker_wakers.push_linear(move ww)
+        worker_notified.push_linear(std.sync.Shared.new(std.sync.Atomic.new(false)))
+        init_chs.push_linear(move ich)
+    }
+
+    let bus: ClusterShardBus = ClusterShardBus {
+        num_shards,
+        worker_chs,
+        worker_wakers,
+        worker_notified,
+        to_shard0: std.sync.Channel.new(0),
+        shard0_waker,
+        shard0_notified: std.sync.Shared.new(std.sync.Atomic.new(false)),
+    }
+    (move bus, move init_chs)
+}
+
+pub fn close_init_channels_quiet(move chs: Vec<std.sync.Channel<ClusterWorkerInit>>) needs { std.sys.Poll } {
+    for ch in move chs {
+        std.sync.Channel.close_drain(move ch) { move it =>
+            let ClusterWorkerInit { poller: pt, .. } = move it
+            close_poller_quiet(mut pt)
+        }
+    }
+}
+
+@derive(Copy)
+priv enum WorkerPendingKind {
+    Produce {
+        group_id: u64
+        raft_index: u64
+        raft_term: u64
+        partition: i32
+        base_offset: i64
+        log_start_offset: i64
+        required_acks: u64
+    }
+    DeleteRecords {
+        group_id: u64
+        raft_index: u64
+        raft_term: u64
+        partition: i32
+    }
+}
+
+priv struct WorkerPendingOp {
+    req_id: u64
+    deadline_ns: u64
+    kind: WorkerPendingKind
+}
+
+priv fn evaluate_worker_pending(
+    mut pending: Vec<WorkerPendingOp>,
+    part_groups: Vec<PartitionRaftGroup>,
+    bus: ClusterShardBus,
+    now_ns: u64,
+) {
+    if pending.is_empty() {
+        return
+    }
+    let remaining: Vec<WorkerPendingOp> = Vec.with_capacity<WorkerPendingOp>(pending.len())
+    for i in 0..pending.len() {
+        let op: WorkerPendingOp = pending[i]
+        let timed_out: bool = now_ns >= op.deadline_ns
+        match op.kind {
+            .Produce { group_id, raft_index, raft_term, partition, base_offset, log_start_offset, required_acks } => {
+                let gidx_opt: Option<u64> = find_part_group_by_id(part_groups, group_id)
+                match gidx_opt {
+                    .Some(gidx) => {
+                        let pg: PartitionRaftGroup = part_groups[gidx]
+                        let lost: bool = !pg.node.is_leader() || pg.node.current_term() != raft_term
+                        if !lost && pg.node.commit_index() >= raft_index && pg.node.voters_matching_at_least(raft_index) >= required_acks {
+                            bus.send_to_shard0(ClusterShard0Msg.ProduceDone {
+                                req_id: op.req_id,
+                                resp: nomak.protocol.PartitionProduceResponse {
+                                    index: partition,
+                                    error_code: nomak.protocol.ErrorCode.None.code(),
+                                    base_offset,
+                                    log_append_time_ms: -1,
+                                    log_start_offset,
+                                },
+                            })
+                        } else if lost || timed_out {
+                            let ec: nomak.protocol.ErrorCode = if lost {
+                                nomak.protocol.ErrorCode.NotLeaderOrFollower
+                            } else {
+                                nomak.protocol.ErrorCode.RequestTimedOut
+                            }
+                            bus.send_to_shard0(ClusterShard0Msg.ProduceDone {
+                                req_id: op.req_id,
+                                resp: nomak.protocol.PartitionProduceResponse {
+                                    index: partition,
+                                    error_code: ec.code(),
+                                    base_offset: -1,
+                                    log_append_time_ms: -1,
+                                    log_start_offset: pg.partition.log_start_offset(),
+                                },
+                            })
+                        } else {
+                            remaining.push(op)
+                        }
+                    }
+                    .None => {
+                        bus.send_to_shard0(ClusterShard0Msg.ProduceDone {
+                            req_id: op.req_id,
+                            resp: nomak.protocol.PartitionProduceResponse {
+                                index: partition,
+                                error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                                base_offset: -1,
+                                log_append_time_ms: -1,
+                                log_start_offset: 0,
+                            },
+                        })
+                    }
+                }
+            }
+            .DeleteRecords { group_id, raft_index, raft_term, partition } => {
+                let gidx_opt: Option<u64> = find_part_group_by_id(part_groups, group_id)
+                match gidx_opt {
+                    .Some(gidx) => {
+                        let pg: PartitionRaftGroup = part_groups[gidx]
+                        let lost: bool = !pg.node.is_leader() || pg.node.current_term() != raft_term
+                        if !lost && pg.last_applied_index >= raft_index {
+                            bus.send_to_shard0(ClusterShard0Msg.DeleteRecordsDone {
+                                req_id: op.req_id,
+                                resp: nomak.protocol.DeleteRecordsPartitionResult {
+                                    partition_index: partition,
+                                    low_watermark: pg.partition.log_start_offset(),
+                                    error_code: nomak.protocol.ErrorCode.None.code(),
+                                },
+                            })
+                        } else if lost || timed_out {
+                            let ec: nomak.protocol.ErrorCode = if lost {
+                                nomak.protocol.ErrorCode.NotLeaderOrFollower
+                            } else {
+                                nomak.protocol.ErrorCode.RequestTimedOut
+                            }
+                            bus.send_to_shard0(ClusterShard0Msg.DeleteRecordsDone {
+                                req_id: op.req_id,
+                                resp: nomak.protocol.DeleteRecordsPartitionResult {
+                                    partition_index: partition,
+                                    low_watermark: -1,
+                                    error_code: ec.code(),
+                                },
+                            })
+                        } else {
+                            remaining.push(op)
+                        }
+                    }
+                    .None => {
+                        bus.send_to_shard0(ClusterShard0Msg.DeleteRecordsDone {
+                            req_id: op.req_id,
+                            resp: nomak.protocol.DeleteRecordsPartitionResult {
+                                partition_index: partition,
+                                low_watermark: -1,
+                                error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                            },
+                        })
+                    }
+                }
+            }
+        }
+    }
+    pending = remaining
+}
+
+/// Runs one dedicated thread-per-core Worker Shard (`shard_id in 1..S-1`) for Multi-Raft.
+///
+/// Owns its own `HardStateLog` (`shards/<shard_id>/hard_state.log`), its own `PartitionRaftGroup`s
+/// (`multiraft_owner_shard(topic_slot, partition_index, S) == shard_id`), its own `Poller`, and
+/// its own outbound peer Raft connections (`RaftOutConn`), performing one batched `fdatasync`
+/// per turn across its dirty groups with zero lock contention with Shard 0 or sibling shards.
+pub fn run_cluster_worker_shard(
+    shard_id: u64,
+    bus: ClusterShardBus,
+    init_ch: std.sync.Channel<ClusterWorkerInit>,
+) -> Result<(), Error> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    try {
+        let init_bundle: ClusterWorkerInit = try {
+            init_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => fail Error.InvalidConfig { reason: "worker init channel closed" }
+        }
+        let ClusterWorkerInit { poller, config, peers, initial_meta } = move init_bundle
+        defer close_poller_quiet(mut poller)
+
+        let hs_log: HardStateLog = HardStateLog.open(shard_dir(config.data_dir, shard_id))?
+        defer HardStateLog.close_quiet(move hs_log)
+
+        let part_groups: Vec<PartitionRaftGroup> = Vec.new_linear<PartitionRaftGroup>()
+        defer close_part_groups_quiet(move part_groups)
+
+        let topic_retention: Map<str, (i64, i64)> = Map.new()
+        for ti in 0..initial_meta.topics.len() {
+            let t: TopicMeta = initial_meta.topics[ti]
+            let (ret_ms, ret_bytes) = topic_retention_settings(initial_meta, t.name)
+            topic_retention.insert(t.name.clone(), (ret_ms, ret_bytes))
+            let tid: nomak.protocol.Uuid = uuid_from_hex(t.topic_id_hex, "meta")?
+            for pi in 0..t.partitions.len() {
+                let spec: PartitionSpec = t.partitions[pi]
+                if spec.replicas.contains(config.broker_id)
+                    && multiraft_owner_shard(t.topic_slot, spec.partition_index, config.shards) == shard_id
+                {
+                    let g: PartitionRaftGroup = PartitionRaftGroup.open(
+                        config,
+                        t.name,
+                        tid,
+                        t.topic_slot,
+                        spec,
+                        hs_log.get(spec.group_id),
+                    )?
+                    part_groups.push_linear(move g)
+                }
+            }
+        }
+
+        let raft_out_conns: Vec<RaftOutConn> = init_raft_out_conns(config.broker_id, peers)?
+        defer close_raft_out_conns(mut poller, move raft_out_conns)
+
+        let max_rpc_frame_bytes: u64 = config.raft_config().max_rpc_frame_bytes
+        let tick_interval_ns: u64 = config.raft_tick_interval_ms * 1_000_000u64
+        let retention_interval_ns: u64 = 1_000_000_000u64
+        let max_lag_ticks: u64 = if config.raft_tick_interval_ms > 0 {
+            let raw_t: u64 = config.replica_lag_time_max_ms / config.raft_tick_interval_ms
+            if raw_t == 0 { 1 } else { raw_t }
+        } else {
+            600
+        }
+        let lease_ticks: u64 = config.raft_election_min_ticks
+
+        let now0: u64 = std.sys.Clock.now()
+        let next_tick_ns: u64 = now0 + tick_interval_ns
+        let next_retention_ns: u64 = now0 + retention_interval_ns
+        let next_token: u64 = 100
+        let pending: Vec<WorkerPendingOp> = []
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64)
+        let running: bool = true
+
+        while running {
+            let now: u64 = std.sys.Clock.now()
+            let wait_ns: u64 = if next_tick_ns > now { next_tick_ns - now } else { 0 }
+            if !pending.is_empty() {
+                for i in 0..pending.len() {
+                    let rem: u64 = if pending[i].deadline_ns > now { pending[i].deadline_ns - now } else { 0 }
+                    if rem < wait_ns {
+                        wait_ns = rem
+                    }
+                }
+            }
+            if wait_ns > 50_000_000u64 {
+                wait_ns = 50_000_000u64
+            }
+
+            let poll_res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?)
+            } catch {
+                e => .Err(e)
+            }
+            if poll_res is .Err(e) {
+                fail wrap_io(e)
+            }
+
+            let need_flush: bool = false
+            for ei in 0..events.len() {
+                let ev: std.sys.PollEvent = events[ei]
+                if ev.token.raw == 0 {
+                    continue
+                }
+                if find_raft_out_by_token(raft_out_conns, ev.token.raw) is .Some(oidx) {
+                    let peer_id: i32 = raft_out_conns[oidx].peer_id
+                    if service_raft_out_event(mut poller, mut raft_out_conns[oidx], ev) {
+                        wake_groups_for_failed_peer(mut part_groups, peer_id)
+                        need_flush = true
+                    }
+                }
+            }
+
+            // Drain all queued messages from Shard 0.
+            let hb_replies: Vec<(i32, nomak.raft.CoalescedHeartbeatRespItem)> = []
+            let msgs: Vec<ClusterWorkerMsg> = drain_worker_inbox(bus, shard_id)
+            for mi in 0..msgs.len() {
+                match msgs[mi] {
+                    .Shutdown => {
+                        running = false
+                        break
+                    }
+                    .RaftMsg { msg } => {
+                        if find_part_group_by_id(part_groups, msg.group_id) is .Some(gidx) {
+                            part_groups[gidx].node.step(msg)
+                            need_flush = true
+                        }
+                    }
+                    .CoalescedHbReq { from_broker, item } => {
+                        if find_part_group_by_id(part_groups, item.group_id) is .Some(gidx) {
+                            let r: nomak.raft.CoalescedHeartbeatRespItem =
+                                part_groups[gidx].node.step_coalesced_heartbeat_req(from_broker, item)
+                            hb_replies.push((from_broker, r))
+                            need_flush = true
+                        }
+                    }
+                    .CoalescedHbResp { from_broker, item } => {
+                        if find_part_group_by_id(part_groups, item.group_id) is .Some(gidx) {
+                            part_groups[gidx].node.step_coalesced_heartbeat_resp(from_broker, item)
+                            need_flush = true
+                        }
+                    }
+                    .TransferLeader { group_id, target_leader } => {
+                        if find_part_group_by_id(part_groups, group_id) is .Some(gidx) {
+                            let tr: Result<(), nomak.raft.Error> = try {
+                                part_groups[gidx].node.transfer_leadership(target_leader)?
+                                .Ok(())
+                            } catch {
+                                e => .Err(e)
+                            }
+                            if tr is .Ok(()) {
+                                need_flush = true
+                            }
+                        }
+                    }
+                    .OpenPartition { topic, topic_id, topic_slot, spec } => {
+                        if find_part_group_by_id(part_groups, spec.group_id) is .None {
+                            let g: PartitionRaftGroup = PartitionRaftGroup.open(
+                                config,
+                                topic,
+                                topic_id,
+                                topic_slot,
+                                spec,
+                                hs_log.get(spec.group_id),
+                            )?
+                            part_groups.push_linear(move g)
+                            need_flush = true
+                        }
+                    }
+                    .ClosePartition { group_id } => {
+                        if find_part_group_by_id(part_groups, group_id) is .Some(gidx) {
+                            let old_groups: Vec<PartitionRaftGroup> = std.mem.replace(mut part_groups, Vec.new_linear<PartitionRaftGroup>())
+                            let kept: Vec<PartitionRaftGroup> = Vec.new_linear<PartitionRaftGroup>()
+                            let idx: u64 = 0
+                            for g in move old_groups {
+                                if idx == gidx {
+                                    PartitionRaftGroup.close_quiet(move g)
+                                } else {
+                                    kept.push_linear(move g)
+                                }
+                                idx += 1
+                            }
+                            let empty: Vec<PartitionRaftGroup> = std.mem.replace(mut part_groups, move kept)
+                            close_part_groups_quiet(move empty)
+                        }
+                    }
+                    .UpdateTopicRetention { topic, retention_ms, retention_bytes } => {
+                        topic_retention.insert(topic.clone(), (retention_ms, retention_bytes))
+                    }
+                    .ProducePart { req_id, group_id, partition, acks, min_isr, records, deadline_ns } => {
+                        if find_part_group_by_id(part_groups, group_id) is .Some(gidx) {
+                            let prop: GroupProduceProposal = part_groups[gidx].propose_produce(
+                                records.view_of(),
+                                acks,
+                                min_isr,
+                                max_lag_ticks,
+                                lease_ticks,
+                            )
+                            need_flush = true
+                            if acks != 0i16 {
+                                match prop {
+                                    .Immediate { error_code, base_offset, log_start_offset } => {
+                                        bus.send_to_shard0(ClusterShard0Msg.ProduceDone {
+                                            req_id,
+                                            resp: nomak.protocol.PartitionProduceResponse {
+                                                index: partition,
+                                                error_code: error_code.code(),
+                                                base_offset,
+                                                log_append_time_ms: -1,
+                                                log_start_offset,
+                                            },
+                                        })
+                                    }
+                                    .Waiting { group_id: gid, raft_index, raft_term, base_offset, log_start_offset, required_acks } => {
+                                        pending.push(WorkerPendingOp {
+                                            req_id,
+                                            deadline_ns,
+                                            kind: WorkerPendingKind.Produce {
+                                                group_id: gid,
+                                                raft_index,
+                                                raft_term,
+                                                partition,
+                                                base_offset,
+                                                log_start_offset,
+                                                required_acks,
+                                            },
+                                        })
+                                    }
+                                }
+                            }
+                        } else if acks != 0i16 {
+                            bus.send_to_shard0(ClusterShard0Msg.ProduceDone {
+                                req_id,
+                                resp: nomak.protocol.PartitionProduceResponse {
+                                    index: partition,
+                                    error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                                    base_offset: -1,
+                                    log_append_time_ms: -1,
+                                    log_start_offset: 0,
+                                },
+                            })
+                        }
+                    }
+                    .FetchPart { req_id, group_id, partition, fetch_offset, max_bytes } => {
+                        let resp: nomak.protocol.FetchPartitionResponse = if find_part_group_by_id(part_groups, group_id) is .Some(gidx)
+                            && part_groups[gidx].node.is_leader()
+                        {
+                            let fout: PartitionFetchOutcome = part_groups[gidx].partition.fetch_batches(fetch_offset, max_bytes)
+                            nomak.protocol.FetchPartitionResponse {
+                                partition_index: partition,
+                                error_code: fout.error_code.code(),
+                                high_watermark: fout.high_watermark,
+                                last_stable_offset: fout.high_watermark,
+                                log_start_offset: fout.log_start_offset,
+                                aborted_transactions: .None,
+                                preferred_read_replica: -1,
+                                records: fout.records,
+                            }
+                        } else {
+                            nomak.protocol.FetchPartitionResponse {
+                                partition_index: partition,
+                                error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                                high_watermark: -1,
+                                last_stable_offset: -1,
+                                log_start_offset: -1,
+                                aborted_transactions: .None,
+                                preferred_read_replica: -1,
+                                records: .None,
+                            }
+                        }
+                        bus.send_to_shard0(ClusterShard0Msg.FetchDone { req_id, resp })
+                    }
+                    .ListOffsetPart { req_id, group_id, partition, timestamp } => {
+                        let resp: nomak.protocol.ListOffsetsPartitionResponse = if find_part_group_by_id(part_groups, group_id) is .Some(gidx)
+                            && part_groups[gidx].node.is_leader()
+                        {
+                            let lo: PartitionOffsetOutcome = part_groups[gidx].partition.list_offset_with_epoch(
+                                timestamp,
+                                part_groups[gidx].leader_epoch(),
+                            )
+                            nomak.protocol.ListOffsetsPartitionResponse {
+                                partition_index: partition,
+                                error_code: nomak.protocol.ErrorCode.None.code(),
+                                timestamp: lo.timestamp,
+                                offset: lo.offset,
+                                leader_epoch: lo.leader_epoch,
+                            }
+                        } else {
+                            nomak.protocol.ListOffsetsPartitionResponse {
+                                partition_index: partition,
+                                error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                                timestamp: -1,
+                                offset: -1,
+                                leader_epoch: -1,
+                            }
+                        }
+                        bus.send_to_shard0(ClusterShard0Msg.ListOffsetDone { req_id, resp })
+                    }
+                    .DeleteRecordsPart { req_id, group_id, partition, target_offset, deadline_ns } => {
+                        if find_part_group_by_id(part_groups, group_id) is .Some(gidx)
+                            && part_groups[gidx].node.is_leader()
+                        {
+                            let hw: i64 = part_groups[gidx].partition.high_watermark()
+                            let lso: i64 = part_groups[gidx].partition.log_start_offset()
+                            let target: i64 = if target_offset == -1 { hw } else { target_offset }
+                            if target < 0 || target > hw {
+                                bus.send_to_shard0(ClusterShard0Msg.DeleteRecordsDone {
+                                    req_id,
+                                    resp: nomak.protocol.DeleteRecordsPartitionResult {
+                                        partition_index: partition,
+                                        low_watermark: -1,
+                                        error_code: nomak.protocol.ErrorCode.OffsetOutOfRange.code(),
+                                    },
+                                })
+                            } else if target <= lso {
+                                bus.send_to_shard0(ClusterShard0Msg.DeleteRecordsDone {
+                                    req_id,
+                                    resp: nomak.protocol.DeleteRecordsPartitionResult {
+                                        partition_index: partition,
+                                        low_watermark: lso,
+                                        error_code: nomak.protocol.ErrorCode.None.code(),
+                                    },
+                                })
+                            } else {
+                                let wire: Vec<u8> = encode_part_entry(RAFT_ENTRY_DELETE_RECORDS, encode_lso_control_payload(target).view_of())
+                                let prop: Result<(u64, u64), nomak.raft.Error> = try {
+                                    .Ok(part_groups[gidx].node.propose(wire)?)
+                                } catch {
+                                    e => .Err(e)
+                                }
+                                match prop {
+                                    .Ok((idx, term)) => {
+                                        need_flush = true
+                                        pending.push(WorkerPendingOp {
+                                            req_id,
+                                            deadline_ns,
+                                            kind: WorkerPendingKind.DeleteRecords {
+                                                group_id,
+                                                raft_index: idx,
+                                                raft_term: term,
+                                                partition,
+                                            },
+                                        })
+                                    }
+                                    .Err(_) => {
+                                        bus.send_to_shard0(ClusterShard0Msg.DeleteRecordsDone {
+                                            req_id,
+                                            resp: nomak.protocol.DeleteRecordsPartitionResult {
+                                                partition_index: partition,
+                                                low_watermark: -1,
+                                                error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                                            },
+                                        })
+                                    }
+                                }
+                            }
+                        } else {
+                            bus.send_to_shard0(ClusterShard0Msg.DeleteRecordsDone {
+                                req_id,
+                                resp: nomak.protocol.DeleteRecordsPartitionResult {
+                                    partition_index: partition,
+                                    low_watermark: -1,
+                                    error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                                },
+                            })
+                        }
+                    }
+                }
+            }
+
+            if !running {
+                break
+            }
+
+            if !hb_replies.is_empty() {
+                send_coalesced_hb_resps_to_peers(
+                    config.broker_id,
+                    peers,
+                    hb_replies,
+                    mut poller,
+                    mut raft_out_conns,
+                    mut next_token,
+                    mut part_groups,
+                    max_rpc_frame_bytes,
+                )
+            }
+
+            let tick_now: u64 = std.sys.Clock.now()
+            if tick_now >= next_tick_ns {
+                let coalesced_hbs: Vec<(i32, nomak.raft.CoalescedHeartbeatItem)> = []
+                let ticks: u64 = 0
+                while tick_now >= next_tick_ns && ticks < 4 {
+                    for pg in mut part_groups {
+                        pg.node.tick_coalesced(mut coalesced_hbs)
+                    }
+                    next_tick_ns += tick_interval_ns
+                    ticks += 1
+                }
+                if tick_now >= next_tick_ns {
+                    next_tick_ns = tick_now + tick_interval_ns
+                }
+                if !coalesced_hbs.is_empty() {
+                    send_coalesced_hbs_to_peers(
+                        config.broker_id,
+                        peers,
+                        coalesced_hbs,
+                        mut poller,
+                        mut raft_out_conns,
+                        mut next_token,
+                        mut part_groups,
+                        max_rpc_frame_bytes,
+                    )
+                }
+                need_flush = true
+            }
+
+            if tick_now >= next_retention_ns {
+                next_retention_ns = tick_now + retention_interval_ns
+                let now_ms: i64 = (tick_now / 1_000_000u64).to_i64()
+                for pg in mut part_groups {
+                    if !pg.node.is_leader() {
+                        continue
+                    }
+                    let (ret_ms, ret_bytes) = topic_retention.lookup(pg.topic) ?? (604_800_000, -1)
+                    if pg.partition.retention_eligible_lso(now_ms, ret_ms, ret_bytes) is .Some(new_lso) {
+                        let wire: Vec<u8> = encode_part_entry(RAFT_ENTRY_RETENTION_ADVANCE, encode_lso_control_payload(new_lso).view_of())
+                        let pr: Result<(u64, u64), nomak.raft.Error> = try {
+                            .Ok(pg.node.propose(wire)?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        if pr is .Ok(_) {
+                            need_flush = true
+                        }
+                    }
+                }
+            }
+
+            if need_flush || !pending.is_empty() {
+                let hs_updates: Vec<GroupDurableState> = []
+                let out_msgs: Vec<nomak.raft.Message> = []
+                let staged_commits: Vec<(u64, Vec<nomak.raft.LogEntry>)> = []
+                for gi in 0..part_groups.len() {
+                    let (hs_dirty, gmsgs, gcommits) = part_groups[gi].stage_ready()?
+                    if hs_dirty {
+                        hs_updates.push(part_groups[gi].durable_state())
+                    }
+                    for mi in 0..gmsgs.len() {
+                        out_msgs.push(gmsgs[mi].clone())
+                    }
+                    if !gcommits.is_empty() {
+                        staged_commits.push((gi, gcommits))
+                    }
+                }
+
+                // Per-shard durability barrier before sending outbound peer Raft RPCs.
+                if !hs_updates.is_empty() {
+                    hs_log.append_batch(hs_updates, true)?
+                }
+                for pg in mut part_groups {
+                    pg.sync_if_dirty()?
+                }
+
+                if !out_msgs.is_empty() {
+                    send_batched_messages_to_peers(
+                        config.broker_id,
+                        peers,
+                        out_msgs,
+                        mut poller,
+                        mut raft_out_conns,
+                        mut next_token,
+                        mut part_groups,
+                        max_rpc_frame_bytes,
+                    )
+                }
+
+                // Apply committed entries (zero-copy HW advance & retention/DeleteRecords compaction).
+                let post_hs_updates: Vec<GroupDurableState> = []
+                for ci in 0..staged_commits.len() {
+                    let (gi, gcommits) = staged_commits[ci]
+                    if gi < part_groups.len() {
+                        if part_groups[gi].apply_committed_entries(gcommits)? {
+                            post_hs_updates.push(part_groups[gi].durable_state())
+                        }
+                    }
+                }
+                if !post_hs_updates.is_empty() {
+                    hs_log.append_batch(post_hs_updates, true)?
+                }
+
+                // Broadcast soft-state leader/ISR changes to peer brokers AND to Shard 0's cache!
+                let status_updates: Vec<nomak.raft.LeaderStatusUpdate> = []
+                for pg in mut part_groups {
+                    if pg.poll_status_update(max_lag_ticks) is .Some(u) {
+                        status_updates.push(u)
+                    }
+                }
+                if !status_updates.is_empty() {
+                    bus.send_to_shard0(ClusterShard0Msg.LeaderStatusBatch {
+                        updates: status_updates.clone(),
+                    })
+                    broadcast_leader_status_updates(
+                        config.broker_id,
+                        peers,
+                        status_updates,
+                        mut poller,
+                        mut raft_out_conns,
+                        mut next_token,
+                        mut part_groups,
+                        max_rpc_frame_bytes,
+                    )
+                }
+
+                evaluate_worker_pending(mut pending, part_groups, bus, tick_now)
+            }
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+}

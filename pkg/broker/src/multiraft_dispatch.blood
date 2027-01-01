@@ -707,7 +707,30 @@ pub fn handle_multiraft_describe_configs(
 }
 
 /// Applies one committed Group 0 [[MetadataCommand]] at `raft_index` idempotently to `meta`,
-/// `group_coordinator`, `part_groups`, and `leader_cache`.
+/// Cross-shard DDL effect produced by applying a Group 0 `MetadataCommand` on Shard 0, to be
+/// forwarded to Worker Shards `1..S-1` when `config.shards > 1`.
+pub enum Group0ShardEffect {
+    OpenPartition {
+        owner_shard: u64
+        topic: str
+        topic_id: nomak.protocol.Uuid
+        topic_slot: u64
+        spec: PartitionSpec
+    }
+    ClosePartition {
+        owner_shard: u64
+        group_id: u64
+    }
+    UpdateTopicRetention {
+        topic: str
+        retention_ms: i64
+        retention_bytes: i64
+    }
+}
+
+/// Applies one committed Group 0 [[MetadataCommand]] deterministically to `meta`,
+/// `group_coordinator`, `part_groups` (Shard 0 partitions only), and `leader_cache`, appending
+/// any cross-shard DDL effects for Worker Shards `1..S-1` into `shard_effects`.
 pub fn apply_group0_command(
     config: Config,
     mut meta: MetadataSnapshot,
@@ -715,6 +738,7 @@ pub fn apply_group0_command(
     mut part_groups: Vec<PartitionRaftGroup>,
     mut hs_log: HardStateLog,
     mut leader_cache: LeaderStatusCache,
+    mut shard_effects: Vec<Group0ShardEffect>,
     raft_index: u64,
     cmd: MetadataCommand,
 ) -> nomak.protocol.ErrorCode needs { std.sys.Fs } fails { Error } {
@@ -729,22 +753,33 @@ pub fn apply_group0_command(
                 return nomak.protocol.ErrorCode.TopicAlreadyExists
             }
             let tid: nomak.protocol.Uuid = uuid_from_hex(topic_id_hex, "meta")?
-            // Open PartitionRaftGroups for any partition replicated on this broker!
+            // Open PartitionRaftGroups for any partition replicated on this broker, routed by owner_shard!
             for i in 0..partitions.len() {
                 let pspec: PartitionSpec = partitions[i]
                 if pspec.group_id >= meta.next_group_id {
                     meta.next_group_id = pspec.group_id + 1
                 }
                 if pspec.replicas.contains(config.broker_id) {
-                    let g: PartitionRaftGroup = PartitionRaftGroup.open(
-                        config,
-                        name,
-                        tid,
-                        topic_slot,
-                        pspec,
-                        hs_log.get(pspec.group_id),
-                    )?
-                    part_groups.push_linear(move g)
+                    let owner: u64 = multiraft_owner_shard(topic_slot, pspec.partition_index, config.shards)
+                    if owner == 0 {
+                        let g: PartitionRaftGroup = PartitionRaftGroup.open(
+                            config,
+                            name,
+                            tid,
+                            topic_slot,
+                            pspec,
+                            hs_log.get(pspec.group_id),
+                        )?
+                        part_groups.push_linear(move g)
+                    } else {
+                        shard_effects.push(Group0ShardEffect.OpenPartition {
+                            owner_shard: owner,
+                            topic: name.clone(),
+                            topic_id: tid,
+                            topic_slot,
+                            spec: pspec.clone(),
+                        })
+                    }
                 }
             }
             if topic_slot >= meta.next_topic_slot {
@@ -757,6 +792,14 @@ pub fn apply_group0_command(
                 configs: configs.clone(),
                 partitions: partitions.clone(),
             })
+            if config.shards > 1 {
+                let (ret_ms, ret_bytes) = topic_retention_settings(meta, name)
+                shard_effects.push(Group0ShardEffect.UpdateTopicRetention {
+                    topic: name.clone(),
+                    retention_ms: ret_ms,
+                    retention_bytes: ret_bytes,
+                })
+            }
             nomak.protocol.ErrorCode.None
         }
         .DeleteTopic { name } => {
@@ -764,13 +807,23 @@ pub fn apply_group0_command(
                 return nomak.protocol.ErrorCode.UnknownTopicOrPartition
             }
             let doomed_gids: Vec<u64> = []
+            let tslot: u64 = meta.topics[ti].topic_slot
             for pi in 0..meta.topics[ti].partitions.len() {
-                let gid: u64 = meta.topics[ti].partitions[pi].group_id
+                let pspec: PartitionSpec = meta.topics[ti].partitions[pi]
+                let gid: u64 = pspec.group_id
                 doomed_gids.push(gid)
                 leader_cache.remove(gid)
-                hs_log.remove_group(gid)
+                let owner: u64 = multiraft_owner_shard(tslot, pspec.partition_index, config.shards)
+                if owner == 0 {
+                    hs_log.remove_group(gid)
+                } else if pspec.replicas.contains(config.broker_id) {
+                    shard_effects.push(Group0ShardEffect.ClosePartition {
+                        owner_shard: owner,
+                        group_id: gid,
+                    })
+                }
             }
-            // Close and remove local PartitionRaftGroups for this topic.
+            // Close and remove local Shard 0 PartitionRaftGroups for this topic.
             let old_groups: Vec<PartitionRaftGroup> = std.mem.replace(mut part_groups, Vec.new_linear<PartitionRaftGroup>())
             let kept_groups: Vec<PartitionRaftGroup> = Vec.new_linear<PartitionRaftGroup>()
             for g in move old_groups {
@@ -784,10 +837,12 @@ pub fn apply_group0_command(
             for g in move empty_g {
                 PartitionRaftGroup.close_quiet(move g)
             }
-            // Remove on-disk topic directory if present.
-            let tdir: str = topic_dir(config.data_dir, name)
-            let rm_res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(tdir)?; .Ok(()) } catch { e => .Err(e) }
-            let _ = rm_res
+            // Remove on-disk topic directory if present (only when single-shard; in multi-shard worker closes fds first).
+            if config.shards <= 1 {
+                let tdir: str = topic_dir(config.data_dir, name)
+                let rm_res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(tdir)?; .Ok(()) } catch { e => .Err(e) }
+                let _ = rm_res
+            }
             // Remove topic from meta.topics.
             let kept_topics: Vec<TopicMeta> = Vec.with_capacity<TopicMeta>(meta.topics.len() - 1)
             for i in 0..meta.topics.len() {
@@ -810,15 +865,26 @@ pub fn apply_group0_command(
                     meta.next_group_id = pspec.group_id + 1
                 }
                 if pspec.replicas.contains(config.broker_id) {
-                    let g: PartitionRaftGroup = PartitionRaftGroup.open(
-                        config,
-                        name,
-                        tid,
-                        tslot,
-                        pspec,
-                        hs_log.get(pspec.group_id),
-                    )?
-                    part_groups.push_linear(move g)
+                    let owner: u64 = multiraft_owner_shard(tslot, pspec.partition_index, config.shards)
+                    if owner == 0 {
+                        let g: PartitionRaftGroup = PartitionRaftGroup.open(
+                            config,
+                            name,
+                            tid,
+                            tslot,
+                            pspec,
+                            hs_log.get(pspec.group_id),
+                        )?
+                        part_groups.push_linear(move g)
+                    } else {
+                        shard_effects.push(Group0ShardEffect.OpenPartition {
+                            owner_shard: owner,
+                            topic: name.clone(),
+                            topic_id: tid,
+                            topic_slot: tslot,
+                            spec: pspec.clone(),
+                        })
+                    }
                 }
                 meta.topics[ti].partitions.push(pspec.clone())
             }
@@ -829,6 +895,14 @@ pub fn apply_group0_command(
                 return nomak.protocol.ErrorCode.UnknownTopicOrPartition
             }
             meta.topics[ti].configs = configs.clone()
+            if config.shards > 1 {
+                let (ret_ms, ret_bytes) = topic_retention_settings(meta, name)
+                shard_effects.push(Group0ShardEffect.UpdateTopicRetention {
+                    topic: name.clone(),
+                    retention_ms: ret_ms,
+                    retention_bytes: ret_bytes,
+                })
+            }
             nomak.protocol.ErrorCode.None
         }
         .AlterBrokerConfigs { configs } => {

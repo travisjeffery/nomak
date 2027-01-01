@@ -19,8 +19,8 @@ priv linear struct RaftInConn {
 }
 
 /// Outbound Raft peer TCP connection sending v2 framed [[nomak.raft.PeerBatchFrame]]s.
-priv linear struct RaftOutConn {
-    peer_id: i32
+pub linear struct RaftOutConn {
+    pub peer_id: i32
     addr: std.sys.SocketAddr
     token: u64
     fd: Option<std.os.Fd>
@@ -77,6 +77,10 @@ priv enum PendingProducePart {
         log_start_offset: i64
         required_acks: u64
     }
+    RemoteWaiting {
+        req_id: u64
+        partition: i32
+    }
 }
 
 priv struct PendingProduceTopic {
@@ -92,11 +96,36 @@ priv enum PendingDeleteRecPart {
         raft_term: u64
         partition: i32
     }
+    RemoteWaiting {
+        req_id: u64
+        partition: i32
+    }
 }
 
 priv struct PendingDeleteRecTopic {
     name: str
     partitions: Vec<PendingDeleteRecPart>
+}
+
+priv enum PendingFetchPart {
+    Done { resp: nomak.protocol.FetchPartitionResponse }
+    RemoteWaiting { req_id: u64, partition: i32 }
+}
+
+priv struct PendingFetchTopic {
+    topic: str
+    topic_id: nomak.protocol.Uuid
+    partitions: Vec<PendingFetchPart>
+}
+
+priv enum PendingListOffsetPart {
+    Done { resp: nomak.protocol.ListOffsetsPartitionResponse }
+    RemoteWaiting { req_id: u64, partition: i32 }
+}
+
+priv struct PendingListOffsetTopic {
+    name: str
+    partitions: Vec<PendingListOffsetPart>
 }
 
 priv enum PendingOpKind {
@@ -108,6 +137,8 @@ priv enum PendingOpKind {
     Group0Single { raft_index: u64, reply: nomak.protocol.ResponseBody, not_ctrl_reply: nomak.protocol.ResponseBody }
     Produce { acks: i16, topics: Vec<PendingProduceTopic> }
     DeleteRecords { topics: Vec<PendingDeleteRecTopic> }
+    ShardedFetch { topics: Vec<PendingFetchTopic> }
+    ShardedListOffsets { topics: Vec<PendingListOffsetTopic> }
 }
 
 priv struct PendingClientOp {
@@ -314,7 +345,7 @@ priv fn bind_nonblocking_listener(addr: std.sys.SocketAddr) -> (std.os.Fd, u16) 
     (move fd, port)
 }
 
-priv fn close_part_groups_quiet(move groups: Vec<PartitionRaftGroup>) needs { std.sys.Fs } {
+pub fn close_part_groups_quiet(move groups: Vec<PartitionRaftGroup>) needs { std.sys.Fs } {
     for g in move groups {
         PartitionRaftGroup.close_quiet(move g)
     }
@@ -399,7 +430,7 @@ pub fn ClusterServer.bind(config: Config) -> (ClusterServer, ClusterServerHandle
         meta_node.set_snapshot_data(std.bytes.of_str(std.json.encode<MetadataSnapshot>(meta_state)))
     }
 
-    // Open shard 0 HardStateLog and recover local PartitionRaftGroups listed in `meta_state`.
+    // Open shard 0 HardStateLog and recover Shard 0's local PartitionRaftGroups listed in `meta_state`.
     let hs_log: HardStateLog = HardStateLog.open(shard_dir(config.data_dir, 0))?
     errdefer HardStateLog.close_quiet(move hs_log)
 
@@ -411,7 +442,9 @@ pub fn ClusterServer.bind(config: Config) -> (ClusterServer, ClusterServerHandle
         let tid: nomak.protocol.Uuid = uuid_from_hex(t.topic_id_hex, "meta")?
         for pi in 0..t.partitions.len() {
             let pspec: PartitionSpec = t.partitions[pi]
-            if pspec.replicas.contains(config.broker_id) {
+            if pspec.replicas.contains(config.broker_id)
+                && multiraft_owner_shard(t.topic_slot, pspec.partition_index, config.shards) == 0
+            {
                 let g: PartitionRaftGroup = PartitionRaftGroup.open(
                     config,
                     t.name,
@@ -615,7 +648,7 @@ priv fn reset_raft_out_conn(mut poller: std.sys.Poller, mut c: RaftOutConn) need
     c.tx.clear()
 }
 
-priv fn close_raft_out_conns(mut poller: std.sys.Poller, move conns: Vec<RaftOutConn>) needs { std.sys.Net, std.sys.Poll } {
+pub fn close_raft_out_conns(mut poller: std.sys.Poller, move conns: Vec<RaftOutConn>) needs { std.sys.Net, std.sys.Poll } {
     for c in move conns {
         let RaftOutConn { fd, .. } = move c
         match move fd {
@@ -628,7 +661,7 @@ priv fn close_raft_out_conns(mut poller: std.sys.Poller, move conns: Vec<RaftOut
     }
 }
 
-priv fn init_raft_out_conns(self_id: i32, peers: Vec<nomak.raft.PeerInfo>) -> Vec<RaftOutConn> fails { Error } {
+pub fn init_raft_out_conns(self_id: i32, peers: Vec<nomak.raft.PeerInfo>) -> Vec<RaftOutConn> fails { Error } {
     let parsed: Vec<(i32, std.sys.SocketAddr)> = []
     for i in 0..peers.len() {
         let p: nomak.raft.PeerInfo = peers[i]
@@ -681,7 +714,7 @@ priv fn find_raft_in_index(conns: Vec<RaftInConn>, token: u64) -> Option<u64> {
     .None
 }
 
-priv fn find_raft_out_by_token(conns: Vec<RaftOutConn>, token: u64) -> Option<u64> {
+pub fn find_raft_out_by_token(conns: Vec<RaftOutConn>, token: u64) -> Option<u64> {
     for i in 0..conns.len() {
         if conns[i].token != 0 && conns[i].token == token {
             return .Some(i)
@@ -862,7 +895,7 @@ priv fn queue_peer_batch_frame(
 }
 
 /// Wakes any quiescent local partition follower groups whose leader was on a failed/disconnected peer.
-priv fn wake_groups_for_failed_peer(mut part_groups: Vec<PartitionRaftGroup>, failed_peer_id: i32) {
+pub fn wake_groups_for_failed_peer(mut part_groups: Vec<PartitionRaftGroup>, failed_peer_id: i32) {
     for i in 0..part_groups.len() {
         if part_groups[i].node.leader_id() == .Some(failed_peer_id) {
             part_groups[i].node.wake()
@@ -870,7 +903,7 @@ priv fn wake_groups_for_failed_peer(mut part_groups: Vec<PartitionRaftGroup>, fa
     }
 }
 
-priv fn service_raft_out_event(
+pub fn service_raft_out_event(
     mut poller: std.sys.Poller,
     mut c: RaftOutConn,
     ev: std.sys.PollEvent,
@@ -977,6 +1010,8 @@ priv fn service_raft_in_event(
     mut part_groups: Vec<PartitionRaftGroup>,
     mut leader_cache: LeaderStatusCache,
     mut hb_replies: Vec<(i32, nomak.raft.CoalescedHeartbeatRespItem)>,
+    bus: ClusterShardBus,
+    group_shard_map: Map<u64, u64>,
     max_rpc_frame_bytes: u64,
 ) needs { std.sys.Net } {
     if ev.error {
@@ -1032,6 +1067,11 @@ priv fn service_raft_in_event(
                                                         let r: nomak.raft.CoalescedHeartbeatRespItem =
                                                             part_groups[gidx].node.step_coalesced_heartbeat_req(from, it)
                                                         hb_replies.push((from, r))
+                                                    } else if bus.num_shards > 1
+                                                        && group_shard_map.lookup(it.group_id) is .Some(sid)
+                                                        && sid > 0
+                                                    {
+                                                        bus.send_to_worker(sid, ClusterWorkerMsg.CoalescedHbReq { from_broker: from, item: it })
                                                     }
                                                 }
                                             }
@@ -1042,6 +1082,11 @@ priv fn service_raft_in_event(
                                                         meta_node.step_coalesced_heartbeat_resp(from, it)
                                                     } else if find_part_group_by_id(part_groups, it.group_id) is .Some(gidx) {
                                                         part_groups[gidx].node.step_coalesced_heartbeat_resp(from, it)
+                                                    } else if bus.num_shards > 1
+                                                        && group_shard_map.lookup(it.group_id) is .Some(sid)
+                                                        && sid > 0
+                                                    {
+                                                        bus.send_to_worker(sid, ClusterWorkerMsg.CoalescedHbResp { from_broker: from, item: it })
                                                     }
                                                 }
                                             }
@@ -1052,6 +1097,11 @@ priv fn service_raft_in_event(
                                                         meta_node.step(m)
                                                     } else if find_part_group_by_id(part_groups, m.group_id) is .Some(gidx) {
                                                         part_groups[gidx].node.step(m)
+                                                    } else if bus.num_shards > 1
+                                                        && group_shard_map.lookup(m.group_id) is .Some(sid)
+                                                        && sid > 0
+                                                    {
+                                                        bus.send_to_worker(sid, ClusterWorkerMsg.RaftMsg { msg: m.clone() })
                                                     }
                                                 }
                                             }
@@ -1069,6 +1119,11 @@ priv fn service_raft_in_event(
                                                         e => .Err(e)
                                                     }
                                                     let _ = tr
+                                                } else if bus.num_shards > 1
+                                                    && group_shard_map.lookup(group_id) is .Some(sid)
+                                                    && sid > 0
+                                                {
+                                                    bus.send_to_worker(sid, ClusterWorkerMsg.TransferLeader { group_id, target_leader })
                                                 }
                                             }
                                         }
@@ -1268,7 +1323,7 @@ priv fn send_kafka_reply_mr(
 }
 
 /// Flushes per-peer outbound `Message` lists as batched v2 `RaftMessageBatch` frames.
-priv fn send_batched_messages_to_peers(
+pub fn send_batched_messages_to_peers(
     self_id: i32,
     peers: Vec<nomak.raft.PeerInfo>,
     all_msgs: Vec<nomak.raft.Message>,
@@ -1305,7 +1360,7 @@ priv fn send_batched_messages_to_peers(
     }
 }
 
-priv fn send_coalesced_hbs_to_peers(
+pub fn send_coalesced_hbs_to_peers(
     self_id: i32,
     peers: Vec<nomak.raft.PeerInfo>,
     hbs: Vec<(i32, nomak.raft.CoalescedHeartbeatItem)>,
@@ -1343,7 +1398,7 @@ priv fn send_coalesced_hbs_to_peers(
     }
 }
 
-priv fn send_coalesced_hb_resps_to_peers(
+pub fn send_coalesced_hb_resps_to_peers(
     self_id: i32,
     peers: Vec<nomak.raft.PeerInfo>,
     resps: Vec<(i32, nomak.raft.CoalescedHeartbeatRespItem)>,
@@ -1381,7 +1436,7 @@ priv fn send_coalesced_hb_resps_to_peers(
     }
 }
 
-priv fn broadcast_leader_status_updates(
+pub fn broadcast_leader_status_updates(
     self_id: i32,
     peers: Vec<nomak.raft.PeerInfo>,
     updates: Vec<nomak.raft.LeaderStatusUpdate>,
@@ -1567,6 +1622,137 @@ priv fn notify_group0_pending(
     }
 }
 
+/// Drains completed Worker Shard replies and soft-state leader updates on Shard 0.
+priv fn apply_shard0_replies(
+    bus: ClusterShardBus,
+    mut leader_cache: LeaderStatusCache,
+    mut pending: Vec<PendingClientOp>,
+) -> bool {
+    let replies: Vec<ClusterShard0Msg> = bus.drain_shard0_replies()
+    if replies.is_empty() {
+        return false
+    }
+    let resolved_any: bool = false
+    for ri in 0..replies.len() {
+        match replies[ri] {
+            .LeaderStatusBatch { updates } => {
+                for ui in 0..updates.len() {
+                    let _ = leader_cache.merge(updates[ui])
+                }
+            }
+            .ProduceDone { req_id, resp } => {
+                for oi in 0..pending.len() {
+                    if pending[oi].kind is PendingOpKind.Produce { acks, topics } {
+                        let changed: bool = false
+                        let new_topics: Vec<PendingProduceTopic> = Vec.with_capacity<PendingProduceTopic>(topics.len())
+                        for ti in 0..topics.len() {
+                            let new_parts: Vec<PendingProducePart> = Vec.with_capacity<PendingProducePart>(topics[ti].partitions.len())
+                            for pi in 0..topics[ti].partitions.len() {
+                                match topics[ti].partitions[pi] {
+                                    .RemoteWaiting { req_id: rid, .. } if rid == req_id => {
+                                        new_parts.push(PendingProducePart.Done { resp: resp.clone() })
+                                        changed = true
+                                    }
+                                    other => new_parts.push(other.clone())
+                                }
+                            }
+                            new_topics.push(PendingProduceTopic { name: topics[ti].name.clone(), partitions: new_parts })
+                        }
+                        if changed {
+                            pending[oi].kind = PendingOpKind.Produce { acks, topics: new_topics }
+                            resolved_any = true
+                            break
+                        }
+                    }
+                }
+            }
+            .FetchDone { req_id, resp } => {
+                for oi in 0..pending.len() {
+                    if pending[oi].kind is PendingOpKind.ShardedFetch { topics } {
+                        let changed: bool = false
+                        let new_topics: Vec<PendingFetchTopic> = Vec.with_capacity<PendingFetchTopic>(topics.len())
+                        for ti in 0..topics.len() {
+                            let new_parts: Vec<PendingFetchPart> = Vec.with_capacity<PendingFetchPart>(topics[ti].partitions.len())
+                            for pi in 0..topics[ti].partitions.len() {
+                                match topics[ti].partitions[pi] {
+                                    .RemoteWaiting { req_id: rid, .. } if rid == req_id => {
+                                        new_parts.push(PendingFetchPart.Done { resp: resp.clone() })
+                                        changed = true
+                                    }
+                                    other => new_parts.push(other.clone())
+                                }
+                            }
+                            new_topics.push(PendingFetchTopic {
+                                topic: topics[ti].topic.clone(),
+                                topic_id: topics[ti].topic_id,
+                                partitions: new_parts,
+                            })
+                        }
+                        if changed {
+                            pending[oi].kind = PendingOpKind.ShardedFetch { topics: new_topics }
+                            resolved_any = true
+                            break
+                        }
+                    }
+                }
+            }
+            .ListOffsetDone { req_id, resp } => {
+                for oi in 0..pending.len() {
+                    if pending[oi].kind is PendingOpKind.ShardedListOffsets { topics } {
+                        let changed: bool = false
+                        let new_topics: Vec<PendingListOffsetTopic> = Vec.with_capacity<PendingListOffsetTopic>(topics.len())
+                        for ti in 0..topics.len() {
+                            let new_parts: Vec<PendingListOffsetPart> = Vec.with_capacity<PendingListOffsetPart>(topics[ti].partitions.len())
+                            for pi in 0..topics[ti].partitions.len() {
+                                match topics[ti].partitions[pi] {
+                                    .RemoteWaiting { req_id: rid, .. } if rid == req_id => {
+                                        new_parts.push(PendingListOffsetPart.Done { resp: resp.clone() })
+                                        changed = true
+                                    }
+                                    other => new_parts.push(other.clone())
+                                }
+                            }
+                            new_topics.push(PendingListOffsetTopic { name: topics[ti].name.clone(), partitions: new_parts })
+                        }
+                        if changed {
+                            pending[oi].kind = PendingOpKind.ShardedListOffsets { topics: new_topics }
+                            resolved_any = true
+                            break
+                        }
+                    }
+                }
+            }
+            .DeleteRecordsDone { req_id, resp } => {
+                for oi in 0..pending.len() {
+                    if pending[oi].kind is PendingOpKind.DeleteRecords { topics } {
+                        let changed: bool = false
+                        let new_topics: Vec<PendingDeleteRecTopic> = Vec.with_capacity<PendingDeleteRecTopic>(topics.len())
+                        for ti in 0..topics.len() {
+                            let new_parts: Vec<PendingDeleteRecPart> = Vec.with_capacity<PendingDeleteRecPart>(topics[ti].partitions.len())
+                            for pi in 0..topics[ti].partitions.len() {
+                                match topics[ti].partitions[pi] {
+                                    .RemoteWaiting { req_id: rid, .. } if rid == req_id => {
+                                        new_parts.push(PendingDeleteRecPart.Done { resp: resp.clone() })
+                                        changed = true
+                                    }
+                                    other => new_parts.push(other.clone())
+                                }
+                            }
+                            new_topics.push(PendingDeleteRecTopic { name: topics[ti].name.clone(), partitions: new_parts })
+                        }
+                        if changed {
+                            pending[oi].kind = PendingOpKind.DeleteRecords { topics: new_topics }
+                            resolved_any = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resolved_any
+}
+
 /// Evaluates partition-level `PendingClientOp`s (`Produce`, `DeleteRecords`) against live
 /// `PartitionRaftGroup` commit indices, `min.insync.replicas` match counts, and deadlines.
 priv fn evaluate_and_complete_pending(
@@ -1600,6 +1786,22 @@ priv fn evaluate_and_complete_pending(
                     for pi in 0..topics[ti].partitions.len() {
                         match topics[ti].partitions[pi] {
                             .Done { resp } => new_parts.push(PendingProducePart.Done { resp: resp.clone() })
+                            .RemoteWaiting { req_id, partition } => {
+                                if timed_out {
+                                    new_parts.push(PendingProducePart.Done {
+                                        resp: nomak.protocol.PartitionProduceResponse {
+                                            index: partition,
+                                            error_code: nomak.protocol.ErrorCode.RequestTimedOut.code(),
+                                            base_offset: -1,
+                                            log_append_time_ms: -1,
+                                            log_start_offset: -1,
+                                        },
+                                    })
+                                } else {
+                                    all_done = false
+                                    new_parts.push(PendingProducePart.RemoteWaiting { req_id, partition })
+                                }
+                            }
                             .Waiting { group_id, raft_index, raft_term, partition, base_offset, log_start_offset, required_acks } => {
                                 match find_part_group_by_id(part_groups, group_id) {
                                     .None => {
@@ -1723,6 +1925,20 @@ priv fn evaluate_and_complete_pending(
                     for pi in 0..topics[ti].partitions.len() {
                         match topics[ti].partitions[pi] {
                             .Done { resp } => new_parts.push(PendingDeleteRecPart.Done { resp: resp.clone() })
+                            .RemoteWaiting { req_id, partition } => {
+                                if timed_out {
+                                    new_parts.push(PendingDeleteRecPart.Done {
+                                        resp: nomak.protocol.DeleteRecordsPartitionResult {
+                                            partition_index: partition,
+                                            low_watermark: -1,
+                                            error_code: nomak.protocol.ErrorCode.RequestTimedOut.code(),
+                                        },
+                                    })
+                                } else {
+                                    all_done = false
+                                    new_parts.push(PendingDeleteRecPart.RemoteWaiting { req_id, partition })
+                                }
+                            }
                             .Waiting { group_id, raft_index, raft_term, partition } => {
                                 match find_part_group_by_id(part_groups, group_id) {
                                     .None => new_parts.push(PendingDeleteRecPart.Done {
@@ -1804,6 +2020,144 @@ priv fn evaluate_and_complete_pending(
                 } else {
                     remaining.push(PendingClientOp {
                         kind: PendingOpKind.DeleteRecords { topics: new_topics },
+                        ..op
+                    })
+                }
+            }
+            .ShardedFetch { topics } => {
+                let all_done: bool = true
+                let new_topics: Vec<PendingFetchTopic> = Vec.with_capacity<PendingFetchTopic>(topics.len())
+                for ti in 0..topics.len() {
+                    let new_parts: Vec<PendingFetchPart> = Vec.with_capacity<PendingFetchPart>(topics[ti].partitions.len())
+                    for pi in 0..topics[ti].partitions.len() {
+                        match topics[ti].partitions[pi] {
+                            .Done { resp } => new_parts.push(PendingFetchPart.Done { resp: resp.clone() })
+                            .RemoteWaiting { req_id, partition } => {
+                                if timed_out {
+                                    new_parts.push(PendingFetchPart.Done {
+                                        resp: nomak.protocol.FetchPartitionResponse {
+                                            partition_index: partition,
+                                            error_code: nomak.protocol.ErrorCode.RequestTimedOut.code(),
+                                            high_watermark: -1,
+                                            last_stable_offset: -1,
+                                            log_start_offset: -1,
+                                            aborted_transactions: .None,
+                                            preferred_read_replica: -1,
+                                            records: .None,
+                                        },
+                                    })
+                                } else {
+                                    all_done = false
+                                    new_parts.push(PendingFetchPart.RemoteWaiting { req_id, partition })
+                                }
+                            }
+                        }
+                    }
+                    new_topics.push(PendingFetchTopic {
+                        topic: topics[ti].topic.clone(),
+                        topic_id: topics[ti].topic_id,
+                        partitions: new_parts,
+                    })
+                }
+                if all_done {
+                    let t_out: Vec<nomak.protocol.FetchTopicResponse> = Vec.with_capacity<nomak.protocol.FetchTopicResponse>(new_topics.len())
+                    for ti in 0..new_topics.len() {
+                        let p_out: Vec<nomak.protocol.FetchPartitionResponse> = Vec.with_capacity<nomak.protocol.FetchPartitionResponse>(new_topics[ti].partitions.len())
+                        for pi in 0..new_topics[ti].partitions.len() {
+                            if new_topics[ti].partitions[pi] is .Done { resp } {
+                                p_out.push(resp.clone())
+                            }
+                        }
+                        t_out.push(nomak.protocol.FetchTopicResponse {
+                            topic: new_topics[ti].topic.clone(),
+                            topic_id: new_topics[ti].topic_id,
+                            partitions: p_out,
+                        })
+                    }
+                    send_kafka_reply_mr(
+                        mut conns,
+                        part_groups,
+                        mut poller,
+                        op.conn_token,
+                        op.correlation_id,
+                        op.api_version,
+                        nomak.protocol.ResponseBody.Fetch(nomak.protocol.FetchResponse {
+                            throttle_time_ms: 0,
+                            error_code: 0i16,
+                            session_id: 0,
+                            responses: t_out,
+                        }),
+                        config.max_frame_size,
+                        total_requests,
+                    )
+                    unblocked_conns.push(op.conn_token)
+                } else {
+                    remaining.push(PendingClientOp {
+                        kind: PendingOpKind.ShardedFetch { topics: new_topics },
+                        ..op
+                    })
+                }
+            }
+            .ShardedListOffsets { topics } => {
+                let all_done: bool = true
+                let new_topics: Vec<PendingListOffsetTopic> = Vec.with_capacity<PendingListOffsetTopic>(topics.len())
+                for ti in 0..topics.len() {
+                    let new_parts: Vec<PendingListOffsetPart> = Vec.with_capacity<PendingListOffsetPart>(topics[ti].partitions.len())
+                    for pi in 0..topics[ti].partitions.len() {
+                        match topics[ti].partitions[pi] {
+                            .Done { resp } => new_parts.push(PendingListOffsetPart.Done { resp: resp.clone() })
+                            .RemoteWaiting { req_id, partition } => {
+                                if timed_out {
+                                    new_parts.push(PendingListOffsetPart.Done {
+                                        resp: nomak.protocol.ListOffsetsPartitionResponse {
+                                            partition_index: partition,
+                                            error_code: nomak.protocol.ErrorCode.RequestTimedOut.code(),
+                                            timestamp: -1,
+                                            offset: -1,
+                                            leader_epoch: -1,
+                                        },
+                                    })
+                                } else {
+                                    all_done = false
+                                    new_parts.push(PendingListOffsetPart.RemoteWaiting { req_id, partition })
+                                }
+                            }
+                        }
+                    }
+                    new_topics.push(PendingListOffsetTopic { name: topics[ti].name.clone(), partitions: new_parts })
+                }
+                if all_done {
+                    let t_out: Vec<nomak.protocol.ListOffsetsTopicResponse> = Vec.with_capacity<nomak.protocol.ListOffsetsTopicResponse>(new_topics.len())
+                    for ti in 0..new_topics.len() {
+                        let p_out: Vec<nomak.protocol.ListOffsetsPartitionResponse> = Vec.with_capacity<nomak.protocol.ListOffsetsPartitionResponse>(new_topics[ti].partitions.len())
+                        for pi in 0..new_topics[ti].partitions.len() {
+                            if new_topics[ti].partitions[pi] is .Done { resp } {
+                                p_out.push(resp.clone())
+                            }
+                        }
+                        t_out.push(nomak.protocol.ListOffsetsTopicResponse {
+                            name: new_topics[ti].name.clone(),
+                            partitions: p_out,
+                        })
+                    }
+                    send_kafka_reply_mr(
+                        mut conns,
+                        part_groups,
+                        mut poller,
+                        op.conn_token,
+                        op.correlation_id,
+                        op.api_version,
+                        nomak.protocol.ResponseBody.ListOffsets(nomak.protocol.ListOffsetsResponse {
+                            throttle_time_ms: 0,
+                            topics: t_out,
+                        }),
+                        config.max_frame_size,
+                        total_requests,
+                    )
+                    unblocked_conns.push(op.conn_token)
+                } else {
+                    remaining.push(PendingClientOp {
+                        kind: PendingOpKind.ShardedListOffsets { topics: new_topics },
                         ..op
                     })
                 }
@@ -2066,6 +2420,8 @@ priv fn flush_multiraft_ready(
     mut part_groups: Vec<PartitionRaftGroup>,
     mut hs_log: HardStateLog,
     mut leader_cache: LeaderStatusCache,
+    bus: ClusterShardBus,
+    mut group_shard_map: Map<u64, u64>,
     mut poller: std.sys.Poller,
     mut raft_out_conns: Vec<RaftOutConn>,
     mut next_token: u64,
@@ -2107,29 +2463,44 @@ priv fn flush_multiraft_ready(
         meta_state = installed
         group_coordinator = GroupCoordinator.restore(meta_state.groups, meta_state.committed_offsets)
         save_group0_snapshot(config.data_dir, meta_state)?
-        // Ensure any local PartitionRaftGroups present in installed snapshot are opened.
+        group_shard_map = build_group_shard_map(meta_state, config.shards)
+        // Ensure any local PartitionRaftGroups present in installed snapshot are opened on their owning shard.
         for ti in 0..meta_state.topics.len() {
             let t: TopicMeta = meta_state.topics[ti]
             let tid: nomak.protocol.Uuid = uuid_from_hex(t.topic_id_hex, "meta_snap")?
             for pi in 0..t.partitions.len() {
                 let pspec: PartitionSpec = t.partitions[pi]
-                if pspec.replicas.contains(config.broker_id)
-                    && find_part_group_by_id(part_groups, pspec.group_id) is .None
-                {
-                    let g: PartitionRaftGroup = PartitionRaftGroup.open(
-                        config,
-                        t.name,
-                        tid,
-                        t.topic_slot,
-                        pspec,
-                        hs_log.get(pspec.group_id),
-                    )?
-                    part_groups.push_linear(move g)
+                if pspec.replicas.contains(config.broker_id) {
+                    let owner: u64 = multiraft_owner_shard(t.topic_slot, pspec.partition_index, config.shards)
+                    if owner == 0 {
+                        if find_part_group_by_id(part_groups, pspec.group_id) is .None {
+                            let g: PartitionRaftGroup = PartitionRaftGroup.open(
+                                config,
+                                t.name,
+                                tid,
+                                t.topic_slot,
+                                pspec,
+                                hs_log.get(pspec.group_id),
+                            )?
+                            part_groups.push_linear(move g)
+                        }
+                    } else if bus.num_shards > 1 {
+                        bus.send_to_worker(
+                            owner,
+                            ClusterWorkerMsg.OpenPartition {
+                                topic: t.name.clone(),
+                                topic_id: tid,
+                                topic_slot: t.topic_slot,
+                                spec: pspec.clone(),
+                            },
+                        )
+                    }
                 }
             }
         }
     }
     let g0_applied_any: bool = false
+    let shard_effects: Vec<Group0ShardEffect> = []
     for i in 0..g0_ready.committed_entries.len() {
         let e: nomak.raft.LogEntry = g0_ready.committed_entries[i]
         let cmd: MetadataCommand = decode_metadata_command(e.data.view_of())?
@@ -2140,6 +2511,7 @@ priv fn flush_multiraft_ready(
             mut part_groups,
             mut hs_log,
             mut leader_cache,
+            mut shard_effects,
             e.index,
             cmd,
         )?
@@ -2147,6 +2519,30 @@ priv fn flush_multiraft_ready(
         g0_applied_any = true
     }
     if g0_applied_any {
+        group_shard_map = build_group_shard_map(meta_state, config.shards)
+        if bus.num_shards > 1 {
+            for ei in 0..shard_effects.len() {
+                match shard_effects[ei] {
+                    .OpenPartition { owner_shard, topic, topic_id, topic_slot, spec } => {
+                        bus.send_to_worker(
+                            owner_shard,
+                            ClusterWorkerMsg.OpenPartition {
+                                topic: topic.clone(),
+                                topic_id,
+                                topic_slot,
+                                spec: spec.clone(),
+                            },
+                        )
+                    }
+                    .ClosePartition { owner_shard, group_id } => {
+                        bus.send_to_worker(owner_shard, ClusterWorkerMsg.ClosePartition { group_id })
+                    }
+                    .UpdateTopicRetention { topic, retention_ms, retention_bytes } => {
+                        bus.broadcast_retention_update(topic, retention_ms, retention_bytes)
+                    }
+                }
+            }
+        }
         save_group0_snapshot(config.data_dir, meta_state)?
         if meta_node.commit_index() > meta_node.snapshot_index()
             && (meta_node.commit_index() - meta_node.snapshot_index()) >= GROUP0_SNAPSHOT_INTERVAL_ENTRIES
@@ -2303,6 +2699,8 @@ priv fn dispatch_multiraft_payload(
     mut group_coordinator: GroupCoordinator,
     mut part_groups: Vec<PartitionRaftGroup>,
     leader_cache: LeaderStatusCache,
+    bus: ClusterShardBus,
+    mut next_remote_req_id: u64,
     cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
     conn_token: u64,
     payload: [u8],
@@ -2631,7 +3029,7 @@ priv fn dispatch_multiraft_payload(
                         })
                         continue
                     }
-                    let .Some((_, pspec)) = meta_find_partition_spec(meta_state, td.name, pd.index) else {
+                    let .Some((ti_idx, pspec)) = meta_find_partition_spec(meta_state, td.name, pd.index) else {
                         p_items.push(PendingProducePart.Done {
                             resp: nomak.protocol.PartitionProduceResponse {
                                 index: pd.index,
@@ -2641,6 +3039,45 @@ priv fn dispatch_multiraft_payload(
                                 log_start_offset: -1,
                             },
                         })
+                        continue
+                    }
+                    let owner: u64 = multiraft_owner_shard(meta_state.topics[ti_idx].topic_slot, pspec.partition_index, config.shards)
+                    if owner > 0 && bus.num_shards > 1 && pspec.replicas.contains(config.broker_id) {
+                        match pd.records {
+                            .None => {
+                                let is_local_leader: bool = leader_cache.get(pspec.group_id) is .Some(st)
+                                    && st.leader_id == config.broker_id
+                                p_items.push(PendingProducePart.Done {
+                                    resp: nomak.protocol.PartitionProduceResponse {
+                                        index: pd.index,
+                                        error_code: if is_local_leader { 0i16 } else { nomak.protocol.ErrorCode.NotLeaderOrFollower.code() },
+                                        base_offset: if is_local_leader { 0 } else { -1 },
+                                        log_append_time_ms: -1,
+                                        log_start_offset: 0,
+                                    },
+                                })
+                            }
+                            .Some(raw) => {
+                                let rid: u64 = next_remote_req_id
+                                next_remote_req_id += 1
+                                bus.send_to_worker(
+                                    owner,
+                                    ClusterWorkerMsg.ProducePart {
+                                        req_id: rid,
+                                        group_id: pspec.group_id,
+                                        partition: pd.index,
+                                        acks: r.acks,
+                                        min_isr,
+                                        records: raw.clone(),
+                                        deadline_ns,
+                                    },
+                                )
+                                if r.acks != 0i16 {
+                                    has_waiting = true
+                                    p_items.push(PendingProducePart.RemoteWaiting { req_id: rid, partition: pd.index })
+                                }
+                            }
+                        }
                         continue
                     }
                     let .Some(gidx) = find_part_group_by_id(part_groups, pspec.group_id) else {
@@ -2752,6 +3189,125 @@ priv fn dispatch_multiraft_payload(
             )
         }
         .Fetch(r) => {
+            if bus.num_shards > 1 && config.shards > 1 {
+                let default_resp_cap: u64 = 52_428_800
+                let rem_bytes: u64 = if r.max_bytes > 0 { r.max_bytes.to_u64() } else { default_resp_cap }
+                let pending_topics: Vec<PendingFetchTopic> = Vec.with_capacity<PendingFetchTopic>(r.topics.len())
+                let has_remote: bool = false
+                for i in 0..r.topics.len() {
+                    let ft: nomak.protocol.FetchTopic = r.topics[i]
+                    let resolved: Option<u64> = if ver >= 13 {
+                        meta_find_topic_by_id(meta_state, ft.topic_id)
+                    } else {
+                        meta_find_topic_by_name(meta_state, ft.topic)
+                    }
+                    let missing_err: nomak.protocol.ErrorCode = if ver >= 13 {
+                        nomak.protocol.ErrorCode.UnknownTopicId
+                    } else {
+                        nomak.protocol.ErrorCode.UnknownTopicOrPartition
+                    }
+                    let p_items: Vec<PendingFetchPart> = Vec.with_capacity<PendingFetchPart>(ft.partitions.len())
+                    for j in 0..ft.partitions.len() {
+                        let fp: nomak.protocol.FetchPartition = ft.partitions[j]
+                        let .Some(t_idx) = resolved else {
+                            p_items.push(PendingFetchPart.Done {
+                                resp: nomak.protocol.FetchPartitionResponse {
+                                    partition_index: fp.partition,
+                                    error_code: missing_err.code(),
+                                    high_watermark: -1,
+                                    last_stable_offset: -1,
+                                    log_start_offset: -1,
+                                    aborted_transactions: .None,
+                                    preferred_read_replica: -1,
+                                    records: .None,
+                                },
+                            })
+                            continue
+                        }
+                        if fp.partition < 0 || fp.partition.to_u64() >= meta_state.topics[t_idx].partitions.len() {
+                            p_items.push(PendingFetchPart.Done {
+                                resp: nomak.protocol.FetchPartitionResponse {
+                                    partition_index: fp.partition,
+                                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                                    high_watermark: -1,
+                                    last_stable_offset: -1,
+                                    log_start_offset: -1,
+                                    aborted_transactions: .None,
+                                    preferred_read_replica: -1,
+                                    records: .None,
+                                },
+                            })
+                            continue
+                        }
+                        let pspec: PartitionSpec = meta_state.topics[t_idx].partitions[fp.partition.to_u64()]
+                        let owner: u64 = multiraft_owner_shard(meta_state.topics[t_idx].topic_slot, pspec.partition_index, config.shards)
+                        let pmax: u64 = if fp.partition_max_bytes > 0 { fp.partition_max_bytes.to_u64() } else { rem_bytes }
+                        let eff_max: u64 = if pmax < rem_bytes { pmax } else { rem_bytes }
+                        if owner > 0 && pspec.replicas.contains(config.broker_id) {
+                            let rid: u64 = next_remote_req_id
+                            next_remote_req_id += 1
+                            bus.send_to_worker(
+                                owner,
+                                ClusterWorkerMsg.FetchPart {
+                                    req_id: rid,
+                                    group_id: pspec.group_id,
+                                    partition: fp.partition,
+                                    fetch_offset: fp.fetch_offset,
+                                    max_bytes: eff_max,
+                                },
+                            )
+                            has_remote = true
+                            p_items.push(PendingFetchPart.RemoteWaiting { req_id: rid, partition: fp.partition })
+                        } else if find_part_group_by_id(part_groups, pspec.group_id) is .Some(gidx)
+                            && part_groups[gidx].node.is_leader()
+                        {
+                            let fout: PartitionFetchOutcome = part_groups[gidx].partition.fetch_batches(fp.fetch_offset, eff_max)
+                            p_items.push(PendingFetchPart.Done {
+                                resp: nomak.protocol.FetchPartitionResponse {
+                                    partition_index: fp.partition,
+                                    error_code: fout.error_code.code(),
+                                    high_watermark: fout.high_watermark,
+                                    last_stable_offset: fout.high_watermark,
+                                    log_start_offset: fout.log_start_offset,
+                                    aborted_transactions: .None,
+                                    preferred_read_replica: -1,
+                                    records: fout.records,
+                                },
+                            })
+                        } else {
+                            p_items.push(PendingFetchPart.Done {
+                                resp: nomak.protocol.FetchPartitionResponse {
+                                    partition_index: fp.partition,
+                                    error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                                    high_watermark: -1,
+                                    last_stable_offset: -1,
+                                    log_start_offset: -1,
+                                    aborted_transactions: .None,
+                                    preferred_read_replica: -1,
+                                    records: .None,
+                                },
+                            })
+                        }
+                    }
+                    pending_topics.push(PendingFetchTopic {
+                        topic: ft.topic.clone(),
+                        topic_id: ft.topic_id,
+                        partitions: p_items,
+                    })
+                }
+                if has_remote {
+                    return ClusterFrameDispatch.Deferred {
+                        op: PendingClientOp {
+                            conn_token,
+                            correlation_id: cid,
+                            api_version: ver,
+                            group0_term: meta_node.current_term(),
+                            deadline_ns,
+                            kind: PendingOpKind.ShardedFetch { topics: pending_topics },
+                        },
+                    }
+                }
+            }
             return encode_cluster_reply(
                 cid,
                 ver,
@@ -2766,6 +3322,84 @@ priv fn dispatch_multiraft_payload(
             )
         }
         .ListOffsets(r) => {
+            if bus.num_shards > 1 && config.shards > 1 {
+                let pending_topics: Vec<PendingListOffsetTopic> = Vec.with_capacity<PendingListOffsetTopic>(r.topics.len())
+                let has_remote: bool = false
+                for i in 0..r.topics.len() {
+                    let lt: nomak.protocol.ListOffsetsTopic = r.topics[i]
+                    let p_items: Vec<PendingListOffsetPart> = Vec.with_capacity<PendingListOffsetPart>(lt.partitions.len())
+                    for j in 0..lt.partitions.len() {
+                        let lp: nomak.protocol.ListOffsetsPartition = lt.partitions[j]
+                        let .Some((t_idx, pspec)) = meta_find_partition_spec(meta_state, lt.name, lp.partition_index) else {
+                            p_items.push(PendingListOffsetPart.Done {
+                                resp: nomak.protocol.ListOffsetsPartitionResponse {
+                                    partition_index: lp.partition_index,
+                                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                                    timestamp: -1,
+                                    offset: -1,
+                                    leader_epoch: -1,
+                                },
+                            })
+                            continue
+                        }
+                        let owner: u64 = multiraft_owner_shard(meta_state.topics[t_idx].topic_slot, pspec.partition_index, config.shards)
+                        if owner > 0 && pspec.replicas.contains(config.broker_id) {
+                            let rid: u64 = next_remote_req_id
+                            next_remote_req_id += 1
+                            bus.send_to_worker(
+                                owner,
+                                ClusterWorkerMsg.ListOffsetPart {
+                                    req_id: rid,
+                                    group_id: pspec.group_id,
+                                    partition: lp.partition_index,
+                                    timestamp: lp.timestamp,
+                                },
+                            )
+                            has_remote = true
+                            p_items.push(PendingListOffsetPart.RemoteWaiting { req_id: rid, partition: lp.partition_index })
+                        } else if find_part_group_by_id(part_groups, pspec.group_id) is .Some(gidx)
+                            && part_groups[gidx].node.is_leader()
+                        {
+                            let lo: PartitionOffsetOutcome = part_groups[gidx].partition.list_offset_with_epoch(
+                                lp.timestamp,
+                                part_groups[gidx].leader_epoch(),
+                            )
+                            p_items.push(PendingListOffsetPart.Done {
+                                resp: nomak.protocol.ListOffsetsPartitionResponse {
+                                    partition_index: lp.partition_index,
+                                    error_code: nomak.protocol.ErrorCode.None.code(),
+                                    timestamp: lo.timestamp,
+                                    offset: lo.offset,
+                                    leader_epoch: lo.leader_epoch,
+                                },
+                            })
+                        } else {
+                            p_items.push(PendingListOffsetPart.Done {
+                                resp: nomak.protocol.ListOffsetsPartitionResponse {
+                                    partition_index: lp.partition_index,
+                                    error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                                    timestamp: -1,
+                                    offset: -1,
+                                    leader_epoch: -1,
+                                },
+                            })
+                        }
+                    }
+                    pending_topics.push(PendingListOffsetTopic { name: lt.name.clone(), partitions: p_items })
+                }
+                if has_remote {
+                    return ClusterFrameDispatch.Deferred {
+                        op: PendingClientOp {
+                            conn_token,
+                            correlation_id: cid,
+                            api_version: ver,
+                            group0_term: meta_node.current_term(),
+                            deadline_ns,
+                            kind: PendingOpKind.ShardedListOffsets { topics: pending_topics },
+                        },
+                    }
+                }
+            }
             return encode_cluster_reply(
                 cid,
                 ver,
@@ -2786,7 +3420,7 @@ priv fn dispatch_multiraft_payload(
                 let p_items: Vec<PendingDeleteRecPart> = Vec.with_capacity<PendingDeleteRecPart>(dt.partitions.len())
                 for j in 0..dt.partitions.len() {
                     let dp: nomak.protocol.DeleteRecordsPartition = dt.partitions[j]
-                    let .Some((_, pspec)) = meta_find_partition_spec(meta_state, dt.name, dp.partition_index) else {
+                    let .Some((t_idx, pspec)) = meta_find_partition_spec(meta_state, dt.name, dp.partition_index) else {
                         p_items.push(PendingDeleteRecPart.Done {
                             resp: nomak.protocol.DeleteRecordsPartitionResult {
                                 partition_index: dp.partition_index,
@@ -2794,6 +3428,24 @@ priv fn dispatch_multiraft_payload(
                                 error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
                             },
                         })
+                        continue
+                    }
+                    let owner: u64 = multiraft_owner_shard(meta_state.topics[t_idx].topic_slot, pspec.partition_index, config.shards)
+                    if owner > 0 && bus.num_shards > 1 && pspec.replicas.contains(config.broker_id) {
+                        let rid: u64 = next_remote_req_id
+                        next_remote_req_id += 1
+                        bus.send_to_worker(
+                            owner,
+                            ClusterWorkerMsg.DeleteRecordsPart {
+                                req_id: rid,
+                                group_id: pspec.group_id,
+                                partition: dp.partition_index,
+                                target_offset: dp.offset,
+                                deadline_ns,
+                            },
+                        )
+                        has_waiting = true
+                        p_items.push(PendingDeleteRecPart.RemoteWaiting { req_id: rid, partition: dp.partition_index })
                         continue
                     }
                     let .Some(gidx) = find_part_group_by_id(part_groups, pspec.group_id) else {
@@ -3772,6 +4424,8 @@ priv fn drain_multiraft_client_frames(
     mut group_coordinator: GroupCoordinator,
     mut part_groups: Vec<PartitionRaftGroup>,
     leader_cache: LeaderStatusCache,
+    bus: ClusterShardBus,
+    mut next_remote_req_id: u64,
     mut pending: Vec<PendingClientOp>,
     cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
     deadline_ns: u64,
@@ -3798,6 +4452,8 @@ priv fn drain_multiraft_client_frames(
                     mut group_coordinator,
                     mut part_groups,
                     leader_cache,
+                    bus,
+                    mut next_remote_req_id,
                     cluster_brokers,
                     conn.token,
                     conn.rx.view_range(payload_start, payload_end),
@@ -3848,6 +4504,8 @@ priv fn service_multiraft_client_event(
     mut group_coordinator: GroupCoordinator,
     mut part_groups: Vec<PartitionRaftGroup>,
     leader_cache: LeaderStatusCache,
+    bus: ClusterShardBus,
+    mut next_remote_req_id: u64,
     mut poller: std.sys.Poller,
     mut pending: Vec<PendingClientOp>,
     cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
@@ -3885,6 +4543,8 @@ priv fn service_multiraft_client_event(
                         mut group_coordinator,
                         mut part_groups,
                         leader_cache,
+                        bus,
+                        mut next_remote_req_id,
                         mut pending,
                         cluster_brokers,
                         deadline_ns,
@@ -3952,9 +4612,11 @@ priv fn service_multiraft_client_event(
 /// triggers `TimeoutNow` leadership transfer (locally or via `TransferLeaderDirective`).
 priv fn run_preferred_leader_rebalance(
     self_id: i32,
+    num_shards: u64,
     meta_state: MetadataSnapshot,
     mut part_groups: Vec<PartitionRaftGroup>,
     leader_cache: LeaderStatusCache,
+    bus: ClusterShardBus,
     mut poller: std.sys.Poller,
     mut out_conns: Vec<RaftOutConn>,
     mut next_token: u64,
@@ -3963,6 +4625,7 @@ priv fn run_preferred_leader_rebalance(
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
     let triggered: u64 = 0
     for ti in 0..meta_state.topics.len() {
+        let tslot: u64 = meta_state.topics[ti].topic_slot
         for pi in 0..meta_state.topics[ti].partitions.len() {
             if triggered >= 4 {
                 return true
@@ -3985,16 +4648,28 @@ priv fn run_preferred_leader_rebalance(
                 continue
             }
             if cur_leader == self_id {
-                if find_part_group_by_id(part_groups, spec.group_id) is .Some(gidx) {
-                    let tr: Result<(), nomak.raft.Error> = try {
-                        part_groups[gidx].node.transfer_leadership(pref)?
-                        .Ok(())
-                    } catch {
-                        e => .Err(e)
+                let owner: u64 = multiraft_owner_shard(tslot, spec.partition_index, num_shards)
+                if owner == 0 {
+                    if find_part_group_by_id(part_groups, spec.group_id) is .Some(gidx) {
+                        let tr: Result<(), nomak.raft.Error> = try {
+                            part_groups[gidx].node.transfer_leadership(pref)?
+                            .Ok(())
+                        } catch {
+                            e => .Err(e)
+                        }
+                        if tr is .Ok(()) {
+                            triggered += 1
+                        }
                     }
-                    if tr is .Ok(()) {
-                        triggered += 1
-                    }
+                } else if bus.num_shards > 1 {
+                    bus.send_to_worker(
+                        owner,
+                        ClusterWorkerMsg.TransferLeader {
+                            group_id: spec.group_id,
+                            target_leader: pref,
+                        },
+                    )
+                    triggered += 1
                 }
             } else {
                 let f: nomak.raft.PeerBatchFrame = nomak.raft.PeerBatchFrame {
@@ -4042,17 +4717,415 @@ priv fn run_leader_retention_check(
 }
 
 /// Runs the Multi-Raft + Kafka non-blocking reactor until `ClusterServerHandle.shutdown` is called.
-pub fn ClusterServer.run(move s: ClusterServer) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn ClusterServer.run(move s: ClusterServer) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Error } {
     ClusterServer.run_until(move s, .None) { false }?
 }
 
+priv struct ClusterShard0LoopState {
+    max_rpc_frame_bytes: u64
+    tick_interval_ns: u64
+    poll_slice_ns: u64
+    req_timeout_ns: u64
+    max_lag_ticks: u64
+    lease_ticks: u64
+    rebalance_interval_ns: u64
+    retention_interval_ns: u64
+    cluster_brokers: Vec<nomak.protocol.MetadataBroker>
+    group_shard_map: Map<u64, u64>
+    next_remote_req_id: u64
+    pending: Vec<PendingClientOp>
+    events: Vec<std.sys.PollEvent>
+    next_token: u64
+    next_tick_ns: u64
+    next_rebalance_ns: u64
+    next_retention_ns: u64
+    fatal_err: Option<Error>
+}
+
+priv fn cluster_shard0_loop_state_new(
+    config: Config,
+    peers: Vec<nomak.raft.PeerInfo>,
+    meta_state: MetadataSnapshot,
+    move fatal_err: Option<Error>,
+) -> ClusterShard0LoopState needs { std.sys.Clock } {
+    let tick_interval_ns: u64 = config.raft_tick_interval_ms * 1_000_000u64
+    let poll_slice_ns: u64 = if tick_interval_ns / 2 < 10_000_000u64 {
+        let half: u64 = tick_interval_ns / 2
+        if half < 1_000_000u64 { 1_000_000u64 } else { half }
+    } else {
+        10_000_000u64
+    }
+    let max_lag_ticks: u64 = {
+        let raw: u64 = config.replica_lag_time_max_ms / config.raft_tick_interval_ms
+        if raw < config.raft_election_max_ticks { config.raft_election_max_ticks } else { raw }
+    }
+    let lease_ticks: u64 = if config.raft_election_min_ticks > 2 {
+        config.raft_election_min_ticks - 1
+    } else {
+        1
+    }
+    let rebalance_interval_ns: u64 = config.leader_rebalance_interval_ms * 1_000_000u64
+    let retention_interval_ns: u64 = 1_000_000_000u64
+    let start_ns: u64 = std.sys.Clock.now()
+
+    ClusterShard0LoopState {
+        max_rpc_frame_bytes: nomak.raft.DEFAULT_MAX_RPC_FRAME_BYTES,
+        tick_interval_ns,
+        poll_slice_ns,
+        req_timeout_ns: config.raft_request_timeout_ms * 1_000_000u64,
+        max_lag_ticks,
+        lease_ticks,
+        rebalance_interval_ns,
+        retention_interval_ns,
+        cluster_brokers: build_cluster_brokers(peers),
+        group_shard_map: build_group_shard_map(meta_state, config.shards),
+        next_remote_req_id: 1,
+        pending: [],
+        events: Vec.with_capacity<std.sys.PollEvent>(64),
+        next_token: CLUSTER_FIRST_DYNAMIC_TOKEN,
+        next_tick_ns: start_ns + tick_interval_ns,
+        next_rebalance_ns: start_ns + rebalance_interval_ns,
+        next_retention_ns: start_ns + retention_interval_ns,
+        fatal_err,
+    }
+}
+
+priv fn cluster_shard0_step(
+    config: Config,
+    peers: Vec<nomak.raft.PeerInfo>,
+    mut meta_node: nomak.raft.Node,
+    mut meta_store: nomak.raft.Store,
+    mut meta_state: MetadataSnapshot,
+    mut group_coordinator: GroupCoordinator,
+    mut part_groups: Vec<PartitionRaftGroup>,
+    mut hs_log: HardStateLog,
+    mut leader_cache: LeaderStatusCache,
+    bus: ClusterShardBus,
+    kafka_listener: std.os.Fd,
+    raft_listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut client_conns: Vec<Conn>,
+    mut raft_in_conns: Vec<RaftInConn>,
+    mut raft_out_conns: Vec<RaftOutConn>,
+    leader_id: std.sync.Shared<std.sync.Atomic<i64>>,
+    current_term: std.sync.Shared<std.sync.Atomic<u64>>,
+    commit_index: std.sync.Shared<std.sync.Atomic<u64>>,
+    last_applied: std.sync.Shared<std.sync.Atomic<u64>>,
+    active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
+    total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
+    rebalance_req: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut st: ClusterShard0LoopState,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.wait(mut poller, mut st.events, .Some(st.poll_slice_ns))?)
+    } catch {
+        e => .Err(e)
+    }
+    match wait_res {
+        .Ok(_) => ()
+        .Err(e) => {
+            st.fatal_err = .Some(wrap_io(e))
+            return false
+        }
+    }
+
+    let now_ns: u64 = std.sys.Clock.now()
+    let now_ms: i64 = (now_ns / 1_000_000u64).to_i64()
+    let _ = group_coordinator.expire_members(now_ms)
+    let need_raft_flush: bool = false
+    let any_client_closed: bool = false
+    let any_raft_in_closed: bool = false
+    let hb_replies: Vec<(i32, nomak.raft.CoalescedHeartbeatRespItem)> = []
+
+    if bus.num_shards > 1 {
+        if apply_shard0_replies(bus, mut leader_cache, mut st.pending) {
+            need_raft_flush = true
+        }
+    }
+
+    for i in 0..st.events.len() {
+        let ev: std.sys.PollEvent = st.events[i]
+        let tok: u64 = ev.token.raw
+        if tok == CLUSTER_KAFKA_LISTENER_TOKEN {
+            accept_pending(kafka_listener, mut poller, mut client_conns, mut st.next_token, active_conns)
+        } else if tok == CLUSTER_RAFT_LISTENER_TOKEN {
+            accept_raft_in_pending(raft_listener, mut poller, mut raft_in_conns, mut st.next_token)
+        } else if tok == CLUSTER_WAKER_TOKEN || tok == CLUSTER_EXTRA_WAKE_TOKEN {
+            ()
+        } else if find_raft_in_index(raft_in_conns, tok) is .Some(ridx) {
+            service_raft_in_event(
+                mut raft_in_conns[ridx],
+                ev,
+                config.broker_id,
+                mut meta_node,
+                mut part_groups,
+                mut leader_cache,
+                mut hb_replies,
+                bus,
+                st.group_shard_map,
+                st.max_rpc_frame_bytes,
+            )
+            need_raft_flush = true
+            if raft_in_conns[ridx].closed {
+                any_raft_in_closed = true
+            }
+        } else if find_raft_out_by_token(raft_out_conns, tok) is .Some(oidx) {
+            let peer_id: i32 = raft_out_conns[oidx].peer_id
+            if service_raft_out_event(mut poller, mut raft_out_conns[oidx], ev) {
+                wake_groups_for_failed_peer(mut part_groups, peer_id)
+            }
+        } else if find_conn_index(client_conns, tok) is .Some(cidx) {
+            if service_multiraft_client_event(
+                mut client_conns[cidx],
+                ev,
+                config,
+                peers,
+                mut meta_node,
+                meta_state,
+                mut group_coordinator,
+                mut part_groups,
+                leader_cache,
+                bus,
+                mut st.next_remote_req_id,
+                mut poller,
+                mut st.pending,
+                st.cluster_brokers,
+                now_ns + st.req_timeout_ns,
+                now_ms,
+                st.max_lag_ticks,
+                st.lease_ticks,
+                total_requests,
+            ) {
+                need_raft_flush = true
+            }
+            if client_conns[cidx].closed {
+                any_client_closed = true
+            }
+        }
+    }
+
+    if !hb_replies.is_empty() {
+        send_coalesced_hb_resps_to_peers(
+            config.broker_id,
+            peers,
+            hb_replies,
+            mut poller,
+            mut raft_out_conns,
+            mut st.next_token,
+            mut part_groups,
+            st.max_rpc_frame_bytes,
+        )
+    }
+
+    let tick_now: u64 = std.sys.Clock.now()
+    if tick_now >= st.next_tick_ns {
+        let coalesced_hbs: Vec<(i32, nomak.raft.CoalescedHeartbeatItem)> = []
+        let ticks: u64 = 0
+        while tick_now >= st.next_tick_ns && ticks < 4 {
+            meta_node.tick_coalesced(mut coalesced_hbs)
+            for pg in mut part_groups {
+                pg.node.tick_coalesced(mut coalesced_hbs)
+            }
+            st.next_tick_ns += st.tick_interval_ns
+            ticks += 1
+        }
+        if tick_now >= st.next_tick_ns {
+            st.next_tick_ns = tick_now + st.tick_interval_ns
+        }
+        if !coalesced_hbs.is_empty() {
+            send_coalesced_hbs_to_peers(
+                config.broker_id,
+                peers,
+                coalesced_hbs,
+                mut poller,
+                mut raft_out_conns,
+                mut st.next_token,
+                mut part_groups,
+                st.max_rpc_frame_bytes,
+            )
+        }
+        need_raft_flush = true
+    }
+
+    // Preferred-leader rebalance (periodic or explicitly triggered on Group 0 controller).
+    let manual_rebal: bool = take_atomic_bool(rebalance_req)
+    if meta_node.is_leader() && (manual_rebal || tick_now >= st.next_rebalance_ns) {
+        st.next_rebalance_ns = tick_now + st.rebalance_interval_ns
+        if run_preferred_leader_rebalance(
+            config.broker_id,
+            config.shards,
+            meta_state,
+            mut part_groups,
+            leader_cache,
+            bus,
+            mut poller,
+            mut raft_out_conns,
+            mut st.next_token,
+            st.max_lag_ticks,
+            st.max_rpc_frame_bytes,
+        ) {
+            need_raft_flush = true
+        }
+    }
+
+    // Leader-driven deterministic retention check.
+    if tick_now >= st.next_retention_ns {
+        st.next_retention_ns = tick_now + st.retention_interval_ns
+        if run_leader_retention_check(meta_state, mut part_groups, (tick_now / 1_000_000u64).to_i64()) {
+            need_raft_flush = true
+        }
+    }
+
+    if need_raft_flush || !st.pending.is_empty() {
+        let flush_res: Result<Vec<u64>, Error> = try {
+            .Ok(flush_multiraft_ready(
+                config,
+                peers,
+                mut meta_node,
+                mut meta_store,
+                mut meta_state,
+                mut group_coordinator,
+                mut part_groups,
+                mut hs_log,
+                mut leader_cache,
+                bus,
+                mut st.group_shard_map,
+                mut poller,
+                mut raft_out_conns,
+                mut st.next_token,
+                mut client_conns,
+                mut st.pending,
+                st.cluster_brokers,
+                st.max_rpc_frame_bytes,
+                tick_now,
+                st.max_lag_ticks,
+                leader_id,
+                current_term,
+                commit_index,
+                last_applied,
+                total_requests,
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        match flush_res {
+            .Ok(unblocked) => {
+                let re_proposed: bool = false
+                for u in 0..unblocked.len() {
+                    if find_conn_index(client_conns, unblocked[u]) is .Some(cidx) {
+                        if drain_multiraft_client_frames(
+                            mut client_conns[cidx],
+                            config,
+                            peers,
+                            mut meta_node,
+                            meta_state,
+                            mut group_coordinator,
+                            mut part_groups,
+                            leader_cache,
+                            bus,
+                            mut st.next_remote_req_id,
+                            mut st.pending,
+                            st.cluster_brokers,
+                            tick_now + st.req_timeout_ns,
+                            (tick_now / 1_000_000u64).to_i64(),
+                            st.max_lag_ticks,
+                            st.lease_ticks,
+                            total_requests,
+                        ) {
+                            re_proposed = true
+                        }
+                        if !client_conns[cidx].closed && conn_has_pending_tx(client_conns[cidx]) {
+                            flush_multiraft_conn_tx(mut client_conns[cidx], part_groups)
+                        }
+                        if client_conns[cidx].closed {
+                            any_client_closed = true
+                        }
+                    }
+                }
+                if re_proposed {
+                    let flush2: Result<Vec<u64>, Error> = try {
+                        .Ok(flush_multiraft_ready(
+                            config,
+                            peers,
+                            mut meta_node,
+                            mut meta_store,
+                            mut meta_state,
+                            mut group_coordinator,
+                            mut part_groups,
+                            mut hs_log,
+                            mut leader_cache,
+                            bus,
+                            mut st.group_shard_map,
+                            mut poller,
+                            mut raft_out_conns,
+                            mut st.next_token,
+                            mut client_conns,
+                            mut st.pending,
+                            st.cluster_brokers,
+                            st.max_rpc_frame_bytes,
+                            tick_now,
+                            st.max_lag_ticks,
+                            leader_id,
+                            current_term,
+                            commit_index,
+                            last_applied,
+                            total_requests,
+                        )?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    if flush2 is .Err(e) {
+                        st.fatal_err = .Some(e)
+                        return false
+                    }
+                }
+            }
+            .Err(e) => {
+                st.fatal_err = .Some(e)
+                return false
+            }
+        }
+    }
+
+    if any_raft_in_closed {
+        raft_in_conns = sweep_closed_raft_in(mut poller, move raft_in_conns)
+    }
+    if any_client_closed {
+        client_conns = sweep_closed_cluster_conns(mut poller, mut group_coordinator, move client_conns, active_conns)
+    }
+    true
+}
+
+priv fn sweep_closed_cluster_conns(
+    mut poller: std.sys.Poller,
+    mut group_coordinator: GroupCoordinator,
+    move conns: Vec<Conn>,
+    active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Vec<Conn> needs { std.sys.Net, std.sys.Poll } {
+    let kept: Vec<Conn> = Vec.new_linear<Conn>()
+    for c in move conns {
+        if c.closed {
+            let Conn { token, fd, .. } = move c
+            group_coordinator.drop_waiters_for_conn(token)
+            deregister_fd_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            atomic_dec(active_conns)
+        } else {
+            kept.push_linear(move c)
+        }
+    }
+    kept
+}
+
 /// Runs the Multi-Raft + Kafka reactor until `ClusterServerHandle.shutdown` is called or
-/// `should_stop()` returns true.
+/// `should_stop()` returns true. When `config.shards > 1`, spawns `config.shards - 1` dedicated
+/// thread-per-core Worker Shards via `std.tasks.Tasks` (`scope`/`fork`).
+@inline
 pub fn ClusterServer.run_until(
     move s: ClusterServer,
     wake_fd: Option<std.os.BorrowedFd>,
     should_stop: || -> bool from { should_stop },
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Error } {
     let ClusterServer {
         config,
         meta_node,
@@ -4077,28 +5150,6 @@ pub fn ClusterServer.run_until(
         ..
     } = move s
 
-    let max_rpc_frame_bytes: u64 = nomak.raft.DEFAULT_MAX_RPC_FRAME_BYTES
-    let tick_interval_ns: u64 = config.raft_tick_interval_ms * 1_000_000u64
-    let poll_slice_ns: u64 = if tick_interval_ns / 2 < 10_000_000u64 {
-        let half: u64 = tick_interval_ns / 2
-        if half < 1_000_000u64 { 1_000_000u64 } else { half }
-    } else {
-        10_000_000u64
-    }
-    let req_timeout_ns: u64 = config.raft_request_timeout_ms * 1_000_000u64
-    let max_lag_ticks: u64 = {
-        let raw: u64 = config.replica_lag_time_max_ms / config.raft_tick_interval_ms
-        if raw < config.raft_election_max_ticks { config.raft_election_max_ticks } else { raw }
-    }
-    let lease_ticks: u64 = if config.raft_election_min_ticks > 2 {
-        config.raft_election_min_ticks - 1
-    } else {
-        1
-    }
-    let rebalance_interval_ns: u64 = config.leader_rebalance_interval_ms * 1_000_000u64
-    let retention_interval_ns: u64 = 1_000_000_000u64
-
-    let cluster_brokers: Vec<nomak.protocol.MetadataBroker> = build_cluster_brokers(peers)
     let client_conns: Vec<Conn> = Vec.new_linear<Conn>()
     let raft_in_conns: Vec<RaftInConn> = Vec.new_linear<RaftInConn>()
     let out_init_res: Result<Vec<RaftOutConn>, Error> = try {
@@ -4129,11 +5180,7 @@ pub fn ClusterServer.run_until(
         }
     }
 
-    let pending: Vec<PendingClientOp> = []
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64)
-    let next_token: u64 = CLUSTER_FIRST_DYNAMIC_TOKEN
-    let fatal_err: Option<Error> = .None
-
+    let init_fatal: Option<Error> = .None
     if wake_fd is .Some(wfd) {
         let reg_res: Result<(), std.sys.IoError> = try {
             std.sys.Poll.register_fd(
@@ -4147,275 +5194,93 @@ pub fn ClusterServer.run_until(
             e => .Err(e)
         }
         if reg_res is .Err(e) {
-            fatal_err = .Some(wrap_io(e))
+            init_fatal = .Some(wrap_io(e))
         }
     }
 
-    let start_ns: u64 = std.sys.Clock.now()
-    let next_tick_ns: u64 = start_ns + tick_interval_ns
-    let next_rebalance_ns: u64 = start_ns + rebalance_interval_ns
-    let next_retention_ns: u64 = start_ns + retention_interval_ns
+    let st: ClusterShard0LoopState = cluster_shard0_loop_state_new(config, peers, meta_state, move init_fatal)
     sync_raft_telemetry(meta_node, leader_id, current_term, commit_index, last_applied)
 
-    while fatal_err is .None && !is_atomic_true(stopped) && !should_stop() {
-        let wait_res: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(poll_slice_ns))?)
+    let worker_err: Option<Error> = .None
+    let bus_res: Result<(ClusterShardBus, Vec<std.sync.Channel<ClusterWorkerInit>>), Error> = try {
+        let shard0_waker: std.sys.Waker = try {
+            poller.waker(std.sys.Token { raw: CLUSTER_WAKER_TOKEN })?
         } catch {
-            e => .Err(e)
+            e => fail wrap_io(e)
         }
-        match wait_res {
-            .Ok(_) => ()
-            .Err(e) => {
-                fatal_err = .Some(wrap_io(e))
-                break
-            }
+        .Ok(init_cluster_shard_bus(config.shards, config, peers, meta_state, move shard0_waker)?)
+    } catch {
+        e => .Err(e)
+    }
+
+    match move bus_res {
+        .Err(e) => {
+            st.fatal_err = .Some(e)
         }
-
-        let now_ns: u64 = std.sys.Clock.now()
-        let now_ms: i64 = (now_ns / 1_000_000u64).to_i64()
-        let _ = group_coordinator.expire_members(now_ms)
-        let need_raft_flush: bool = false
-        let any_client_closed: bool = false
-        let any_raft_in_closed: bool = false
-        let hb_replies: Vec<(i32, nomak.raft.CoalescedHeartbeatRespItem)> = []
-
-        for i in 0..events.len() {
-            let ev: std.sys.PollEvent = events[i]
-            let tok: u64 = ev.token.raw
-            if tok == CLUSTER_KAFKA_LISTENER_TOKEN {
-                accept_pending(kafka_listener, mut poller, mut client_conns, mut next_token, active_conns)
-            } else if tok == CLUSTER_RAFT_LISTENER_TOKEN {
-                accept_raft_in_pending(raft_listener, mut poller, mut raft_in_conns, mut next_token)
-            } else if tok == CLUSTER_WAKER_TOKEN || tok == CLUSTER_EXTRA_WAKE_TOKEN {
-                ()
-            } else if find_raft_in_index(raft_in_conns, tok) is .Some(ridx) {
-                service_raft_in_event(
-                    mut raft_in_conns[ridx],
-                    ev,
-                    config.broker_id,
-                    mut meta_node,
-                    mut part_groups,
-                    mut leader_cache,
-                    mut hb_replies,
-                    max_rpc_frame_bytes,
-                )
-                need_raft_flush = true
-                if raft_in_conns[ridx].closed {
-                    any_raft_in_closed = true
-                }
-            } else if find_raft_out_by_token(raft_out_conns, tok) is .Some(oidx) {
-                let peer_id: i32 = raft_out_conns[oidx].peer_id
-                if service_raft_out_event(mut poller, mut raft_out_conns[oidx], ev) {
-                    wake_groups_for_failed_peer(mut part_groups, peer_id)
-                }
-            } else if find_conn_index(client_conns, tok) is .Some(cidx) {
-                if service_multiraft_client_event(
-                    mut client_conns[cidx],
-                    ev,
-                    config,
-                    peers,
-                    mut meta_node,
-                    meta_state,
-                    mut group_coordinator,
-                    mut part_groups,
-                    leader_cache,
-                    mut poller,
-                    mut pending,
-                    cluster_brokers,
-                    now_ns + req_timeout_ns,
-                    now_ms,
-                    max_lag_ticks,
-                    lease_ticks,
-                    total_requests,
-                ) {
-                    need_raft_flush = true
-                }
-                if client_conns[cidx].closed {
-                    any_client_closed = true
-                }
-            }
-        }
-
-        if !hb_replies.is_empty() {
-            send_coalesced_hb_resps_to_peers(
-                config.broker_id,
-                peers,
-                hb_replies,
-                mut poller,
-                mut raft_out_conns,
-                mut next_token,
-                mut part_groups,
-                max_rpc_frame_bytes,
-            )
-        }
-
-        let tick_now: u64 = std.sys.Clock.now()
-        if tick_now >= next_tick_ns {
-            let coalesced_hbs: Vec<(i32, nomak.raft.CoalescedHeartbeatItem)> = []
-            let ticks: u64 = 0
-            while tick_now >= next_tick_ns && ticks < 4 {
-                meta_node.tick_coalesced(mut coalesced_hbs)
-                for pg in mut part_groups {
-                    pg.node.tick_coalesced(mut coalesced_hbs)
-                }
-                next_tick_ns += tick_interval_ns
-                ticks += 1
-            }
-            if tick_now >= next_tick_ns {
-                next_tick_ns = tick_now + tick_interval_ns
-            }
-            if !coalesced_hbs.is_empty() {
-                send_coalesced_hbs_to_peers(
-                    config.broker_id,
-                    peers,
-                    coalesced_hbs,
-                    mut poller,
-                    mut raft_out_conns,
-                    mut next_token,
-                    mut part_groups,
-                    max_rpc_frame_bytes,
-                )
-            }
-            need_raft_flush = true
-        }
-
-        // Preferred-leader rebalance (periodic or explicitly triggered on Group 0 controller).
-        let manual_rebal: bool = take_atomic_bool(rebalance_req)
-        if meta_node.is_leader() && (manual_rebal || tick_now >= next_rebalance_ns) {
-            next_rebalance_ns = tick_now + rebalance_interval_ns
-            if run_preferred_leader_rebalance(
-                config.broker_id,
-                meta_state,
-                mut part_groups,
-                leader_cache,
-                mut poller,
-                mut raft_out_conns,
-                mut next_token,
-                max_lag_ticks,
-                max_rpc_frame_bytes,
-            ) {
-                need_raft_flush = true
-            }
-        }
-
-        // Leader-driven deterministic retention check.
-        if tick_now >= next_retention_ns {
-            next_retention_ns = tick_now + retention_interval_ns
-            if run_leader_retention_check(meta_state, mut part_groups, (tick_now / 1_000_000u64).to_i64()) {
-                need_raft_flush = true
-            }
-        }
-
-        if need_raft_flush || !pending.is_empty() {
-            let flush_res: Result<Vec<u64>, Error> = try {
-                .Ok(flush_multiraft_ready(
-                    config,
-                    peers,
-                    mut meta_node,
-                    mut meta_store,
-                    mut meta_state,
-                    mut group_coordinator,
-                    mut part_groups,
-                    mut hs_log,
-                    mut leader_cache,
-                    mut poller,
-                    mut raft_out_conns,
-                    mut next_token,
-                    mut client_conns,
-                    mut pending,
-                    cluster_brokers,
-                    max_rpc_frame_bytes,
-                    tick_now,
-                    max_lag_ticks,
-                    leader_id,
-                    current_term,
-                    commit_index,
-                    last_applied,
-                    total_requests,
-                )?)
-            } catch {
-                e => .Err(e)
-            }
-            match flush_res {
-                .Ok(unblocked) => {
-                    let re_proposed: bool = false
-                    for u in 0..unblocked.len() {
-                        if find_conn_index(client_conns, unblocked[u]) is .Some(cidx) {
-                            if drain_multiraft_client_frames(
-                                mut client_conns[cidx],
-                                config,
-                                peers,
-                                mut meta_node,
-                                meta_state,
-                                mut group_coordinator,
-                                mut part_groups,
-                                leader_cache,
-                                mut pending,
-                                cluster_brokers,
-                                tick_now + req_timeout_ns,
-                                (tick_now / 1_000_000u64).to_i64(),
-                                max_lag_ticks,
-                                lease_ticks,
-                                total_requests,
-                            ) {
-                                re_proposed = true
-                            }
-                            if !client_conns[cidx].closed && conn_has_pending_tx(client_conns[cidx]) {
-                                flush_multiraft_conn_tx(mut client_conns[cidx], part_groups)
-                            }
-                            if client_conns[cidx].closed {
-                                any_client_closed = true
-                            }
+        .Ok((bus, init_chs)) => {
+            worker_err = scope {
+                let tasks: Vec<std.tasks.Task<Result<(), Error>, std.tasks.NoError>> =
+                    Vec.new_linear<std.tasks.Task<Result<(), Error>, std.tasks.NoError>>()
+                if config.shards > 1 && st.fatal_err is .None {
+                    for sid in 1..config.shards {
+                        let s_id: u64 = sid
+                        let ich_idx: u64 = sid - 1
+                        let t = fork {
+                            run_cluster_worker_shard(
+                                s_id,
+                                bus,
+                                init_chs[ich_idx],
+                            )
                         }
-                    }
-                    if re_proposed {
-                        let flush2: Result<Vec<u64>, Error> = try {
-                            .Ok(flush_multiraft_ready(
-                                config,
-                                peers,
-                                mut meta_node,
-                                mut meta_store,
-                                mut meta_state,
-                                mut group_coordinator,
-                                mut part_groups,
-                                mut hs_log,
-                                mut leader_cache,
-                                mut poller,
-                                mut raft_out_conns,
-                                mut next_token,
-                                mut client_conns,
-                                mut pending,
-                                cluster_brokers,
-                                max_rpc_frame_bytes,
-                                tick_now,
-                                max_lag_ticks,
-                                leader_id,
-                                current_term,
-                                commit_index,
-                                last_applied,
-                                total_requests,
-                            )?)
-                        } catch {
-                            e => .Err(e)
-                        }
-                        if flush2 is .Err(e) {
-                            fatal_err = .Some(e)
-                            break
-                        }
+                        tasks.push_linear(move t)
                     }
                 }
-                .Err(e) => {
-                    fatal_err = .Some(e)
-                    break
-                }
-            }
-        }
 
-        if any_raft_in_closed {
-            raft_in_conns = sweep_closed_raft_in(mut poller, move raft_in_conns)
-        }
-        if any_client_closed {
-            client_conns = sweep_closed_conns(mut poller, mut broker, move client_conns, active_conns)
+                while st.fatal_err is .None && !is_atomic_true(stopped) && !should_stop() {
+                    if !cluster_shard0_step(
+                        config,
+                        peers,
+                        mut meta_node,
+                        mut meta_store,
+                        mut meta_state,
+                        mut group_coordinator,
+                        mut part_groups,
+                        mut hs_log,
+                        mut leader_cache,
+                        bus,
+                        kafka_listener,
+                        raft_listener,
+                        mut poller,
+                        mut client_conns,
+                        mut raft_in_conns,
+                        mut raft_out_conns,
+                        leader_id,
+                        current_term,
+                        commit_index,
+                        last_applied,
+                        active_conns,
+                        total_requests,
+                        rebalance_req,
+                        mut st,
+                    ) {
+                        break
+                    }
+                }
+
+                if config.shards > 1 {
+                    bus.broadcast_shutdown()
+                }
+                let first_werr: Option<Error> = .None
+                for t in move tasks {
+                    let r: Result<(), Error> = std.tasks.Task.join_ok(move t)
+                    if r is .Err(e) && first_werr is .None {
+                        first_werr = .Some(e)
+                    }
+                }
+                first_werr
+            }
+            close_init_channels_quiet(move init_chs)
+            ClusterShardBus.close(move bus)
         }
     }
 
@@ -4440,7 +5305,8 @@ pub fn ClusterServer.run_until(
     std.sync.Shared.release_atomic(move total_requests)
     std.sync.Shared.release_atomic(move rebalance_req)
 
-    if fatal_err is .Some(e) { fail e }
+    if st.fatal_err is .Some(e) { fail e }
+    if worker_err is .Some(e) { fail e }
     if pg_close is .Err(e) { fail e }
     if hs_close is .Err(e) { fail e }
     if store_close is .Err(e) { fail wrap_raft(e) }

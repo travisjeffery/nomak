@@ -69,10 +69,11 @@ priv fn make_3node_cluster_configs(
             .with_auto_create_topics(false)
             .with_raft_listen_addr(std.sys.SocketAddr.localhost(rp))
             .with_peers(peers)
-            .with_raft_tick_interval_ms(15)
-            .with_raft_election_ticks(6, 12)
+            .with_raft_tick_interval_ms(20)
+            .with_raft_election_ticks(8, 16)
             .with_raft_heartbeat_ticks(2)
             .with_raft_request_timeout_ms(5_000)
+            .with_leader_rebalance_interval_ms(300)
         cfgs.push(cfg)
     }
     cfgs
@@ -87,7 +88,7 @@ priv fn drain_handle_channel(move ch: std.sync.Channel<ClusterServerHandle>) {
 priv fn spawn_cluster_node(
     cfg: Config,
     ch: std.sync.Channel<ClusterServerHandle>,
-) -> Result<(), Error> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) -> Result<(), Error> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let bound: Result<(ClusterServer, ClusterServerHandle), Error> = try {
         .Ok(ClusterServer.bind(cfg)?)
     } catch {
@@ -528,13 +529,17 @@ priv fn run_cluster_e2e_client_inner(
         orders_id = ct.topics[0].topic_id
     }
 
-    // 3. Wait for all 6 partition Raft groups to elect leaders and verify all 3 brokers lead partitions.
+    // 3. Wait for all 6 partition Raft groups to elect their preferred leaders (spread across all 3 brokers).
     let leaders: Vec<i32> = []
     let seen_b0: bool = false
     let seen_b1: bool = false
     let seen_b2: bool = false
     for p in 0..6i32 {
-        let .Some(mp) = wait_for_partition_meta(ctrl_port, "orders", p, 1, -1, 2, 5_000) else {
+        let .Some(mp0) = wait_for_partition_meta(ctrl_port, "orders", p, 1, -1, 2, 5_000) else {
+            return false
+        }
+        let pref: i32 = if !mp0.replica_nodes.is_empty() { mp0.replica_nodes[0] } else { mp0.leader_id }
+        let .Some(mp) = wait_for_partition_specific_leader(ctrl_port, "orders", p, pref, 1, 5_000) else {
             return false
         }
         if mp.replica_nodes.len() != 3 || mp.leader_epoch < 1 {
@@ -786,7 +791,7 @@ test "3-node loopback Multi-Raft cluster survives partition leader failover, pre
 
                     if create_ok {
                         // Wait for partition 0 (preferred leader 0) and partition 1 (preferred leader 1).
-                        if wait_for_partition_meta(ctrl_port, "ledger", 0, 1, -1, 3, 5_000) is .Some(mp0)
+                        if wait_for_partition_specific_leader(ctrl_port, "ledger", 0, 0, 1, 5_000) is .Some(mp0)
                             && wait_for_partition_meta(ctrl_port, "ledger", 1, 1, -1, 3, 5_000) is .Some(mp1)
                         {
                             let p0_lid: i32 = mp0.leader_id
@@ -1222,13 +1227,16 @@ test "3-node loopback Multi-Raft preferred-leader rebalancing transfers leadersh
                     }
                     let created: bool = created_res is .Ok(true)
                     if created {
-                        // Find whichever partition of "rebal" (0..3) has broker 0 as its preferred leader!
+                        // Find whichever partition of "rebal" (0..3) has broker 0 as its preferred leader
+                        // and wait for broker 0 to hold leadership on it.
                         let found_p: i32 = -1
                         for p in 0..3i32 {
                             if wait_for_partition_meta(ctrl_port, "rebal", p, 1, -1, 3, 5_000) is .Some(mp) {
-                                if mp.leader_id == 0 && !mp.replica_nodes.is_empty() && mp.replica_nodes[0] == 0 {
-                                    found_p = p
-                                    break
+                                if !mp.replica_nodes.is_empty() && mp.replica_nodes[0] == 0 {
+                                    if wait_for_partition_specific_leader(ctrl_port, "rebal", p, 0, 1, 5_000) is .Some(_) {
+                                        found_p = p
+                                        break
+                                    }
                                 }
                             }
                         }
@@ -1681,5 +1689,225 @@ test "offline migrate-multiraft converts legacy v1 cluster dirs, fails closed be
         assert r0 is .Ok(())
         assert r1 is .Ok(())
         assert r2 is .Ok(())
+    }
+}
+
+test "3-node loopback Multi-Raft with --shards 2 spreads partitions across Shard 0 and Worker Shard 1, serves Produce/Fetch/ListOffsets/DeleteRecords, and survives --shards 2 to 1 reshard restart" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-sharded-mr-")?
+        defer close_tempdir_quiet_cluster(move tmp)
+
+        let ports: Vec<u16> = reserve_ephemeral_ports(6)?
+        let kafka_ports: Vec<u16> = [ports[0], ports[1], ports[2]]
+        let raft_ports: Vec<u16> = [ports[3], ports[4], ports[5]]
+        let base_cfgs: Vec<Config> = make_3node_cluster_configs(tmp.path(), kafka_ports, raft_ports)
+        let cfgs2: Vec<Config> = [
+            base_cfgs[0].with_shards(2),
+            base_cfgs[1].with_shards(2),
+            base_cfgs[2].with_shards(2),
+        ]
+
+        // Phase A: Run 3-node cluster with --shards 2.
+        let sharded_ok: bool = false
+        let (r0, r1, r2): (Result<(), Error>, Result<(), Error>, Result<(), Error>) = {
+            let ch0: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+            let ch1: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+            let ch2: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+            defer drain_handle_channel(move ch0)
+            defer drain_handle_channel(move ch1)
+            defer drain_handle_channel(move ch2)
+
+            scope {
+                let t0 = fork { spawn_cluster_node(cfgs2[0], ch0) }
+                let t1 = fork { spawn_cluster_node(cfgs2[1], ch1) }
+                let t2 = fork { spawn_cluster_node(cfgs2[2], ch2) }
+
+                let h0_opt: Option<ClusterServerHandle> = recv_handle_opt(ch0)
+                let h1_opt: Option<ClusterServerHandle> = recv_handle_opt(ch1)
+                let h2_opt: Option<ClusterServerHandle> = recv_handle_opt(ch2)
+
+                if h0_opt is .Some(h0) && h1_opt is .Some(h1) && h2_opt is .Some(h2) {
+                    if wait_for_cluster_leader(h0, h1, h2, true, true, true, 1, 5_000) is .Some((ctrl_id, _)) {
+                        let ctrl_port: u16 = kafka_ports[ctrl_id.to_u64()]
+                        let res: Result<bool, Error> = try {
+                            // Create 6-partition topic so Shard 0 owns 0,2,4 and Worker Shard 1 owns 1,3,5.
+                            let cfd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(ctrl_port), .None)?
+                            defer std.sys.Net.close_quiet(move cfd)
+                            let (_, ct_body) = tcp_rpc(
+                                cfd,
+                                nomak.protocol.ApiKey.CreateTopics,
+                                7i16,
+                                1,
+                                nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+                                    topics: [nomak.protocol.CreatableTopic { name: "sharded", num_partitions: 6, replication_factor: 3i16 }],
+                                }),
+                            )?
+                            if !(ct_body is nomak.protocol.ResponseBody.CreateTopics(ct) && ct.topics[0].error_code == 0i16) {
+                                .Ok(false)
+                            } else {
+                                let all_ok: bool = true
+                                let p1_leader: i32 = -1
+                                for p in 0..6i32 {
+                                    if wait_for_partition_meta(ctrl_port, "sharded", p, 1, -1, 2, 6_000) is .Some(mp) {
+                                        if p == 1 { p1_leader = mp.leader_id }
+                                        let lp: u16 = kafka_ports[mp.leader_id.to_u64()]
+                                        let (ec, bo) = produce_one_batch_to_port(lp, "sharded", p, -1i16, ["sh-$p-0", "sh-$p-1"], 1_700_000_000_000)?
+                                        if ec != 0i16 || bo != 0 {
+                                            all_ok = false
+                                            break
+                                        }
+                                        let fp: nomak.protocol.FetchPartitionResponse = fetch_one_partition_from_port(lp, "sharded", p, 0)?
+                                        if fp.error_code != 0i16 || fp.high_watermark != 2 {
+                                            all_ok = false
+                                            break
+                                        }
+                                        // Also test ListOffsets on Worker Shard 1 partition (p == 1)!
+                                        if p == 1 {
+                                            let lfd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(lp), .None)?
+                                            defer std.sys.Net.close_quiet(move lfd)
+                                            let (_, lo_body) = tcp_rpc(
+                                                lfd,
+                                                nomak.protocol.ApiKey.ListOffsets,
+                                                7i16,
+                                                15,
+                                                nomak.protocol.RequestBody.ListOffsets(nomak.protocol.ListOffsetsRequest {
+                                                    replica_id: -1,
+                                                    isolation_level: 0i8,
+                                                    topics: [nomak.protocol.ListOffsetsTopic {
+                                                        name: "sharded",
+                                                        partitions: [nomak.protocol.ListOffsetsPartition {
+                                                            partition_index: 1,
+                                                            current_leader_epoch: -1,
+                                                            timestamp: nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP,
+                                                        }],
+                                                    }],
+                                                }),
+                                            )?
+                                            let lo_ok: bool = lo_body is nomak.protocol.ResponseBody.ListOffsets(lo)
+                                                && lo.topics[0].partitions[0].error_code == 0i16
+                                                && lo.topics[0].partitions[0].offset == 2
+                                            if !lo_ok {
+                                                all_ok = false
+                                                break
+                                            }
+                                        }
+                                    } else {
+                                        all_ok = false
+                                        break
+                                    }
+                                }
+                                // Exercise DeleteRecords on Worker Shard 1 partition 1!
+                                if all_ok && p1_leader >= 0 {
+                                    let dfd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(kafka_ports[p1_leader.to_u64()]), .None)?
+                                    defer std.sys.Net.close_quiet(move dfd)
+                                    let (_, dr_body) = tcp_rpc(
+                                        dfd,
+                                        nomak.protocol.ApiKey.DeleteRecords,
+                                        2i16,
+                                        20,
+                                        nomak.protocol.RequestBody.DeleteRecords(nomak.protocol.DeleteRecordsRequest {
+                                            topics: [nomak.protocol.DeleteRecordsTopic {
+                                                name: "sharded",
+                                                partitions: [nomak.protocol.DeleteRecordsPartition { partition_index: 1, offset: 2 }],
+                                            }],
+                                            timeout_ms: 5_000,
+                                        }),
+                                    )?
+                                    all_ok = dr_body is nomak.protocol.ResponseBody.DeleteRecords(dr)
+                                        && dr.topics[0].partitions[0].error_code == 0i16
+                                        && dr.topics[0].partitions[0].low_watermark == 2
+                                }
+                                .Ok(all_ok)
+                            }
+                        } catch {
+                            std.sys.IoError { kind, path } => .Err(Error.Io { kind, path })
+                            e => .Err(wrap_protocol(e))
+                        }
+                        sharded_ok = res is .Ok(true)
+                    }
+                    h0.shutdown()
+                    h1.shutdown()
+                    h2.shutdown()
+                } else {
+                    if h0_opt is .Some(h) { h.shutdown() }
+                    if h1_opt is .Some(h) { h.shutdown() }
+                    if h2_opt is .Some(h) { h.shutdown() }
+                }
+                release_handle_opt(move h0_opt)
+                release_handle_opt(move h1_opt)
+                release_handle_opt(move h2_opt)
+
+                (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+            }
+        }
+
+        assert sharded_ok
+        assert r0 is .Ok(())
+        assert r1 is .Ok(())
+        assert r2 is .Ok(())
+        // Confirm both shard 0 and shard 1 persisted HardStateLogs independently on disk!
+        assert std.sys.Fs.exists(std.path.join(shard_dir(cfgs2[0].data_dir, 0), "hard_state.log"))?
+        assert std.sys.Fs.exists(std.path.join(shard_dir(cfgs2[0].data_dir, 1), "hard_state.log"))?
+
+        // Phase B: Restart the same 3 data dirs with `--shards 1` (triggering HardStateLog resharding!)
+        // and verify records from both former Shard 0 (p0) and former Shard 1 (p3) survived intact!
+        let reshard_ok: bool = false
+        let (s0, s1, s2): (Result<(), Error>, Result<(), Error>, Result<(), Error>) = {
+            let ch0: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+            let ch1: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+            let ch2: std.sync.Channel<ClusterServerHandle> = std.sync.Channel.new(1)
+            defer drain_handle_channel(move ch0)
+            defer drain_handle_channel(move ch1)
+            defer drain_handle_channel(move ch2)
+
+            scope {
+                let t0 = fork { spawn_cluster_node(base_cfgs[0], ch0) }
+                let t1 = fork { spawn_cluster_node(base_cfgs[1], ch1) }
+                let t2 = fork { spawn_cluster_node(base_cfgs[2], ch2) }
+
+                let h0_opt: Option<ClusterServerHandle> = recv_handle_opt(ch0)
+                let h1_opt: Option<ClusterServerHandle> = recv_handle_opt(ch1)
+                let h2_opt: Option<ClusterServerHandle> = recv_handle_opt(ch2)
+
+                if h0_opt is .Some(h0) && h1_opt is .Some(h1) && h2_opt is .Some(h2) {
+                    if wait_for_cluster_leader(h0, h1, h2, true, true, true, 1, 5_000) is .Some((ctrl_id, _)) {
+                        let ctrl_port: u16 = kafka_ports[ctrl_id.to_u64()]
+                        if wait_for_partition_meta(ctrl_port, "sharded", 0, 1, -1, 2, 6_000) is .Some(mp0)
+                            && wait_for_partition_meta(ctrl_port, "sharded", 3, 1, -1, 2, 6_000) is .Some(mp3)
+                        {
+                            let rres: Result<bool, Error> = try {
+                                let fp0: nomak.protocol.FetchPartitionResponse = fetch_one_partition_from_port(kafka_ports[mp0.leader_id.to_u64()], "sharded", 0, 0)?
+                                let fp3: nomak.protocol.FetchPartitionResponse = fetch_one_partition_from_port(kafka_ports[mp3.leader_id.to_u64()], "sharded", 3, 0)?
+                                let (ec3, bo3) = produce_one_batch_to_port(kafka_ports[mp3.leader_id.to_u64()], "sharded", 3, -1i16, ["after-reshard"], 1_700_000_010_000)?
+                                .Ok(fp0.error_code == 0i16 && fp0.high_watermark == 2
+                                    && fp3.error_code == 0i16 && fp3.high_watermark == 2
+                                    && ec3 == 0i16 && bo3 == 2)
+                            } catch {
+                                std.sys.IoError { kind, path } => .Err(Error.Io { kind, path })
+                                e => .Err(wrap_protocol(e))
+                            }
+                            reshard_ok = rres is .Ok(true)
+                        }
+                    }
+                    h0.shutdown()
+                    h1.shutdown()
+                    h2.shutdown()
+                } else {
+                    if h0_opt is .Some(h) { h.shutdown() }
+                    if h1_opt is .Some(h) { h.shutdown() }
+                    if h2_opt is .Some(h) { h.shutdown() }
+                }
+                release_handle_opt(move h0_opt)
+                release_handle_opt(move h1_opt)
+                release_handle_opt(move h2_opt)
+
+                (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+            }
+        }
+
+        assert reshard_ok
+        assert s0 is .Ok(())
+        assert s1 is .Ok(())
+        assert s2 is .Ok(())
     }
 }
