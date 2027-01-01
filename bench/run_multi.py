@@ -117,6 +117,34 @@ class Bench:
             all_cpus = [c for g in ccds for c in g]
             self.broker_cpus = all_cpus
             self.client_cpus = all_cpus
+        online = {c for g in ccds for c in g}
+        broker_spec = getattr(args, "broker_cpus", "")
+        client_spec = getattr(args, "client_cpus", "")
+        if broker_spec:
+            if not self.pin_enabled:
+                raise SystemExit("--broker-cpus needs pinning; drop --no-pin")
+            want = sorted(parse_cpu_list(broker_spec))
+            missing = [c for c in want if c not in online]
+            if not want or missing:
+                raise SystemExit(f"--broker-cpus {broker_spec!r}: no such online CPUs {missing}")
+            self.broker_cpus = want
+        if client_spec:
+            if not self.pin_enabled:
+                raise SystemExit("--client-cpus needs pinning; drop --no-pin")
+            if client_spec == "rest":
+                want = sorted(online - set(self.broker_cpus))
+                if not want:
+                    raise SystemExit("--client-cpus rest: no CPUs left after --broker-cpus")
+            else:
+                want = sorted(parse_cpu_list(client_spec))
+                missing = [c for c in want if c not in online]
+                if not want or missing:
+                    raise SystemExit(f"--client-cpus {client_spec!r}: no such online CPUs {missing}")
+            self.client_cpus = want
+        if (broker_spec or client_spec) and not self.split_mode:
+            overlap = sorted(set(self.broker_cpus) & set(self.client_cpus))
+            if overlap:
+                raise SystemExit(f"--broker-cpus overlaps the load-generator CPUs: {overlap}")
 
     # ---- compose helpers -------------------------------------------------
     def compose_files(self):
@@ -226,7 +254,8 @@ class Bench:
                     f" --num-records {per_client} --record-size {size} --throughput -1"
                     f" --producer-props bootstrap.servers={bootstrap} acks={acks}"
                     f" batch.size={self.args.batch_size} compression.type=none"
-                    " max.block.ms=60000 delivery.timeout.ms=600000"
+                    + (f" linger.ms={self.args.linger_ms}" if getattr(self.args, "linger_ms", 0) > 0 else "")
+                    + " max.block.ms=60000 delivery.timeout.ms=600000"
                 )
             else:
                 tool = (
@@ -333,8 +362,14 @@ class Bench:
             "client_cpu_pct": (l1 - l0) / CLK / span * 100.0,
             "clients": rows,
         }
+        cpeak = peak_cpu_pct(samples, 2)
+        if cpeak is not None:
+            result["client_peak_cpu_pct"] = cpeak
         if b0 is not None and b1 is not None:
             result["broker_cpu_pct"] = (b1 - b0) / CLK / span * 100.0
+            bpeak = peak_cpu_pct(samples, 1)
+            if bpeak is not None:
+                result["broker_peak_cpu_pct"] = bpeak
         if kind == "consume":
             result["sum_fetch_rps"] = sum(r["fetch_records_per_sec"] for r in rows)
         return result
@@ -375,6 +410,29 @@ class Bench:
                 return
             time.sleep(0.5)
         raise TimeoutError(f"topic {topic} was not deleted before timeout")
+
+
+def peak_cpu_pct(samples, idx, window_s=1.0):
+    """Max CPU%% over any sliding window >= window_s from (t, broker_us, client_us) samples."""
+    pts = [(s[0], s[idx]) for s in samples if s[idx] is not None]
+    if len(pts) < 2:
+        return None
+    best = 0.0
+    found = False
+    j = 0
+    for i in range(len(pts)):
+        while j + 1 < len(pts) and pts[j][0] - pts[i][0] < window_s:
+            j += 1
+        dt = pts[j][0] - pts[i][0]
+        if dt >= window_s:
+            pct = (pts[j][1] - pts[i][1]) / CLK / dt * 100.0
+            if pct > best:
+                best = pct
+            found = True
+    if not found:
+        dt = max(pts[-1][0] - pts[0][0], 1e-9)
+        best = (pts[-1][1] - pts[0][1]) / CLK / dt * 100.0
+    return best
 
 
 def parse_cpu_list(spec):
@@ -634,6 +692,8 @@ def meta_stub(args, b, load_start):
         "warmup_records": args.warmup_records,
         "repeats": args.repeats,
         "partitions": args.partitions,
+        "batch_size": args.batch_size,
+        "linger_ms": getattr(args, "linger_ms", 0),
         "clients": args.clients,
         "load_start": list(load_start),
         "cpus_limit": os.environ.get("BENCH_CPUS", "4"),
@@ -661,9 +721,22 @@ def build_arg_parser():
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--partitions", type=int, default=16)
     ap.add_argument("--batch-size", type=int, default=16384)
+    ap.add_argument("--linger-ms", type=int, default=0, help="producer linger.ms (default 0, omitted when 0)")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--produce-only", action="store_true")
     ap.add_argument("--no-pin", action="store_true", help="skip taskset CCD pinning (e.g. single-CCD hosts)")
+    ap.add_argument(
+        "--broker-cpus",
+        default="",
+        help="restrict the broker to these CPUs (e.g. 0,16 or 0-1,16-17) instead of all of CCD 0; "
+        "load generators stay on the other CCD(s) unless --client-cpus is set",
+    )
+    ap.add_argument(
+        "--client-cpus",
+        default="",
+        help="pin load generators to these CPUs (e.g. 1-15,17-31) or 'rest' for all online CPUs "
+        "not in --broker-cpus",
+    )
     # Split two-machine options
     ap.add_argument("--broker-only", action="store_true", help="start one published broker and wait until stopped")
     ap.add_argument("--client-only", action="store_true", help="run loadgen clients against --bootstrap <host:port>")
