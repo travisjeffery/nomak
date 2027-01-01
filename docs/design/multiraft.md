@@ -39,79 +39,90 @@ This single-log design leaves four structural bottlenecks and gaps:
    or prefix compaction, and `ClusterServer` uses `Broker.handle_fetch` (copying
    bytes) instead of single-broker `Server`'s zero-copy `sendfile` path
    (`Partition.plan_fetch_range` + `TxChunk.File`).
-4. **Incompatibility with thread-per-core shards:** The in-progress multi-core
-   design (`docs/design/multicore.md` on `feat/multicore`) introduces
-   shared-nothing partition shards (`--shards N`), where partition
-   `(topic_slot, partition_index)` is owned by
-   `(topic_slot + partition_index) % S` and Shard 0 owns metadata and
-   `GroupCoordinator`. Because a single global Raft log requires strict total
-   application order across all partitions, `Config.validate()` rejects
+4. **Incompatibility with thread-per-core shards:** The multi-core design
+   (`docs/design/multicore.md` on `feat/multicore`) introduces shared-nothing
+   partition shards (`--shards N`), where partition `(topic_slot, partition_index)`
+   is owned by `(topic_slot + partition_index) % S` and Shard 0 owns metadata
+   and `GroupCoordinator`. Because a single global Raft log requires strict
+   total application order across all partitions, `Config.validate()` rejects
    `shards > 1` when `is_clustered()` is true.
 
 This document specifies **Multi-Raft per-partition replication** for `nomak`:
-separating cluster metadata into its own Raft group (**Group 0**), running an
-independent Raft group per topic-partition with leaders spread across brokers,
-batching heartbeats and disk `fdatasync`s across groups, tying Raft log
-truncation to Kafka retention, and composing cleanly with `--shards N`.
+separating cluster metadata into its own Raft group (**Group 0**, selectable via
+`--controller-peers`), running an independent Raft group per topic-partition
+whose **Raft log IS the partition's own segment log** (Redpanda-style, zero
+double write of produced payloads), coalescing heartbeats and batching per-shard
+`fdatasync`s across dirty partitions, tying Raft log truncation to Kafka
+retention, and composing cleanly with `--shards N`.
 
 ## Goals & Non-Goals
 
 - **Goals:**
-  - Separate **Metadata Raft group (Group 0)** from **per-partition Raft
+  - Separate **Metadata Raft group (Group 0)** (configured via
+    `--controller-peers`, defaulting to `--peers`) from **per-partition Raft
     groups** (`group_id >= 1`), scaling write and read throughput across both
     brokers and CPU shards.
-  - Rack-aware replica and leader placement across brokers, with online leader
-    rebalancing (`TimeoutNow`) and safe replica moves (`AddLearner` ->
-    `PromoteVoter` -> `RemoveNode`).
+  - **Unified Partition Log (no double write):** Produced `RecordBatch v2`
+    payload bytes are written once directly into `<data_dir>/topics/<topic>/<partition>/<base>.log`,
+    preserving zero-copy `sendfile` fetches while carrying Raft index/term
+    metadata alongside in a compact per-partition `raft.idx` sidecar.
+  - Replicate `GroupCoordinator` state and committed offsets through Group 0.
+  - Rack-aware replica and leader placement across the static `--peers` cluster,
+    with online preferred-leader rebalancing (`TimeoutNow`) and safe replica
+    reassignment (`AddLearner` -> `PromoteVoter` -> `RemoveNode`) among the
+    configured brokers.
   - Accurate Kafka `MetadataResponse` (`leader_id`, monotonic `leader_epoch`,
-    `replica_nodes`, dynamic `isr_nodes`, `offline_replicas`), `acks=0/1/all`
-    semantics, high watermark (`HW`) safety, and `min.insync.replicas`
-    enforcement.
-  - Coalesced heartbeats, quiescence, and per-shard batched WAL `fdatasync` so
-    hundreds to thousands of partition groups do not overwhelm CPU, sockets, or
-    disk IOPS.
+    `replica_nodes`, dynamic `isr_nodes`, `offline_replicas`), Kafka-matching
+    `acks=0/1/all` semantics (`acks=1` replies after leader local write;
+    `acks=all` waits for Raft majority + `min.insync.replicas`), high watermark
+    (`HW`) safety, and monotonic leader leases.
+  - Coalesced heartbeats, quiescence, and per-shard batched appends and
+    `fdatasync`s across dirty partition logs and shard hard state.
   - Bounded Raft memory and disk via Group 0 snapshots and partition log
     truncation tied directly to `retention.ms`, `retention.bytes`,
     `log_start_offset`, and `DeleteRecords`.
+  - Offline migration CLI (`nomak migrate-multiraft`) from the v1 single-log
+    format reusing existing partition `.log` segments in place.
   - Clean composition with `--shards N` (`multicore.md`) and `--shards 1`
-    single-reactor operation, preserving zero-copy `sendfile` fetches.
-  - Formal verification via Blood's `verify.spec` / `verify.property` and live
-    multi-node loopback tests.
-- **Non-Goals (initial Multi-Raft milestone):**
+    single-reactor operation, verified by Blood's `verify.spec` /
+    `verify.property` and live multi-node loopback tests.
+- **Non-Goals (out of scope for this milestone):**
+  - Follower fetching / rack-local follower reads (KIP-392 `preferred_read_replica`).
+  - Dynamic cluster-wide broker membership (adding/removing brokers without
+    static `--peers`).
+  - Idempotent-producer sequence-number deduplication (`producer_id` +
+    `base_sequence` tracking).
   - Cross-partition atomic transactions (`AddPartitionsToTxn` / `EndTxn` 2PC).
   - Log compaction (`cleanup.policy=compact`).
-  - Online zero-downtime rolling upgrade from the v1 single-log format (an
-    offline migration tool is specified instead).
-  - Dynamic cluster-wide Raft membership join without `--peers` (deferred to a
-    follow-up phase; see [Open questions for Travis](#14-open-questions-for-travis)).
+  - Online zero-downtime rolling upgrade from the v1 single-log format.
 
 ## Design References (Prior Art)
 
 Three production Multi-Raft systems inform specific mechanisms in this design:
 
+- **Redpanda (Thread-per-Core + Unified Per-Partition Raft Log):** Closest
+  structural match to `nomak` + `--shards`. Runs a dedicated **controller Raft
+  group (Group 0)** for cluster metadata alongside **one Raft group per Kafka
+  partition**; pins each partition Raft group and its storage exclusively to one
+  thread-per-core shard (shared-nothing, zero locks on the partition hot path);
+  **unifies the Raft log and the Kafka partition log** so `RecordBatch v2`
+  payloads are written once with zero double-write amplification; balances
+  partition leadership using Raft `TimeoutNow` transfers; and runs leader-driven
+  deterministic retention so all replicas agree on `log_start_offset`.
 - **CockroachDB (Multi-Raft over Ranges):** Multiplexes thousands of Raft groups
-  ("Ranges") per store over a single peer transport; uses **coalesced
+  ("Ranges") per node over a shared peer transport; uses **coalesced
   heartbeats** (`CoalescedHeartbeatRequest`/`Response`) to pack periodic ticks
   across all groups sharing a `(src, dst)` broker pair into one RPC; uses
   **quiescence** so idle groups stop ticking until woken by traffic or node
-  liveness failure; batches `Ready` writes across all groups into one shared
-  per-store WAL `fsync`; separates pure consensus (`raft.RawNode`) from I/O,
-  matching `nomak.raft.Node`.
+  liveness failure; separates pure consensus (`raft.RawNode`) from I/O, matching
+  `nomak.raft.Node`.
 - **TiKV (Multi-Raft over Regions):** Maps Regions to Raft groups processed by
-  thread-pinned FSM workers (`StoreFsm` + `PeerFsm`) that batch `Ready` writes
-  to a shared per-store Raft WAL (`raft-engine` / RocksDB); separates placement
-  and leader balancing decisions into a controller plane (PD) driven by leader
-  status reports; uses **leader leases** / `ReadIndex` for linearizable reads
-  without per-read Raft log appends; uses non-voting **learners** during
-  replica moves so catch-up cannot shrink quorum availability.
-- **Redpanda (Thread-per-Core + Per-Partition Raft):** Closest structural match
-  to `nomak` + `--shards`. Runs a dedicated **controller Raft group (Group 0)**
-  for cluster metadata alongside **one Raft group per Kafka partition**; pins
-  each partition Raft group and its storage exclusively to one thread-per-core
-  shard (shared-nothing, no locks on the partition hot path); maps Kafka
-  `RecordBatch v2` directly to partition segments; balances partition leadership
-  using Raft `TimeoutNow` leadership transfers; runs leader-driven deterministic
-  retention so all replicas agree on `log_start_offset`.
+  thread-pinned FSM workers (`StoreFsm` + `PeerFsm`) that batch `Ready` disk
+  syncs per worker turn; separates placement and leader balancing into a
+  controller plane driven by leader status reports; uses **leader leases** for
+  linearizable reads without per-read Raft log appends; uses non-voting
+  **learners** during replica moves so catch-up cannot shrink quorum
+  availability.
 
 ---
 
@@ -120,38 +131,46 @@ Three production Multi-Raft systems inform specific mechanisms in this design:
 `nomak` partitions consensus into two tiers keyed by `pub type GroupId = u64`:
 
 ```
-Cluster (Brokers 0, 1, 2, ... N-1)
+Static Cluster (--peers: Brokers 0, 1, 2, ... N-1)
 │
 ├── Group 0 (Metadata / Controller Raft Group)
-│     Voters: controller quorum (all peers when N <= 5, or configured voters)
-│     Hosted on: Shard 0 of each voter broker (replicated read cache on all)
+│     Voters: --controller-peers (defaults to all --peers when omitted)
+│     Learners: any remaining brokers in --peers not listed in --controller-peers
+│     Hosted on: Shard 0 of every broker
+│     Storage: <data_dir>/meta/raft/ + <data_dir>/meta/snapshots/
 │     Log contents: MetadataCommand (topics, partition assignments, configs,
-│                   producer ID blocks, broker registry, group metadata)
+│                   producer ID blocks, broker registry, GroupCoordinator state)
 │     Leader = Kafka controller_id
 │
 └── Partition Raft Groups (group_id = 1, 2, 3, ...)
       One group per (topic_id, partition_index)
       Voters: PartitionSpec.replicas (size = replication_factor <= N)
       Hosted on: owner_shard(topic_slot, partition_index, S) on replica brokers
-      Log contents: PartitionCommand (ProduceBatch, DeleteRecords,
-                    RetentionAdvance, ConfChange, NoOp)
+      Storage: Unified partition log <data_dir>/topics/<topic>/<partition>/
+               (<base>.log + <base>.index + raft.idx) + shard hard_state.log
+      Log contents: PartitionCommand (ProduceBatch payloads in .log; control
+                    entries in raft.idx)
       Leader = Kafka MetadataPartition.leader_id
 ```
 
 ### 1.1 Group 0 — Metadata / Controller Raft Group (`METADATA_GROUP_ID = 0`)
 
-- **Membership:** Every broker in `--peers` when `peers.len() <= 5`, or an
-  explicit `--controller-peers` subset (odd size 3 or 5) for larger clusters so
-  controller consensus latency stays bounded as data brokers scale out.
-  Non-voter brokers follow Group 0 as **Raft Learners** (receiving committed
-  metadata without voting) so every broker maintains an up-to-date local
-  `MetadataState` and can answer `MetadataRequest` and `DescribeClusterRequest`.
+- **Controller Voter Selection (`--controller-peers`):**
+  - `nomak serve` adds `--controller-peers <id_list>` (comma-separated subset of
+    broker IDs from `--peers`, e.g., `--controller-peers 1,2,3`).
+  - When `--controller-peers` is omitted, all brokers in `--peers` are Group 0
+    voters (preserving simple 3- and 5-broker setups).
+  - When `--controller-peers` is specified, `Config.validate()` requires it to
+    be non-empty, duplicate-free, and a subset of `--peers`. Listed brokers run
+    Group 0 as Raft **Voters**; any remaining brokers in `--peers` follow Group
+    0 as non-voting Raft **Learners** so every broker still receives committed
+    metadata updates and answers `MetadataRequest` / `DescribeClusterRequest`.
 - **Shard Placement:** Pinned exclusively to **Shard 0** on every broker,
   directly matching `docs/design/multicore.md` where Shard 0 owns authoritative
   metadata, `GroupCoordinator`, and DDL control synchronization.
 - **State Machine (`MetadataCommand`):** Replaces `ClusterCommand` for all
-  control-plane mutations (fixing the current gap where M5 admin/group writes
-  bypass Raft in `cluster_server.blood`):
+  control-plane and consumer-group mutations (fixing the current gap where M5
+  admin/group writes bypass Raft in `cluster_server.blood`):
 
   | `MetadataCommand` variant | Purpose |
   | --- | --- |
@@ -161,11 +180,11 @@ Cluster (Brokers 0, 1, 2, ... N-1)
   | `CreateTopic { name, topic_id, topic_slot, configs, partitions: Vec<PartitionSpec> }` | Allocates monotonic `topic_slot: u64` and unique `group_id: u64` per partition |
   | `DeleteTopic { topic_id, name }` | Marks topic deleted and triggers shard-local group/log teardown |
   | `CreatePartitions { topic_id, new_partitions: Vec<PartitionSpec> }` | Online partition expansion with fresh `group_id`s and replica sets |
-  | `UpdatePartitionReassignment { group_id, assignment_epoch, phase, replicas, preferred_leader }` | Durable reassignment state machine for replica moves |
+  | `UpdatePartitionReassignment { group_id, assignment_epoch, phase, replicas, preferred_leader }` | Durable reassignment state machine for replica moves among static peers |
   | `AlterConfigs { resource_type, resource_name, configs }` / `IncrementalAlterConfigs` | Cluster-wide topic and broker dynamic configs (`retention.ms`, `min.insync.replicas`, etc.) |
   | `AllocateProducerIdBlock { broker_id, block_start, block_size }` | KRaft-style block allocation so `InitProducerId` avoids a Raft round-trip per call |
   | `UpsertTransactionalProducer { transactional_id, producer_id, producer_epoch }` | Durable transactional producer ID/epoch allocation |
-  | `GroupStateOp { ... }` | Replicated `GroupCoordinator` mutations (`generation_id`, committed offsets, group/offset deletes) in initial Multi-Raft phase |
+  | `GroupStateOp { ... }` | Replicated `GroupCoordinator` state and committed offsets (`JoinGroup` generation bumps, `OffsetCommit`, `OffsetDelete`, `DeleteGroups`) |
 
 - **Monotonic `group_id` and `topic_slot` Allocation:** Group 0 persists
   `next_group_id: u64` (starting at `1`) and `next_topic_slot: u64` (starting at
@@ -173,7 +192,8 @@ Cluster (Brokers 0, 1, 2, ... N-1)
   delayed network frames from a deleted partition cannot collide with a
   recreated topic of the same name.
 - **No Data-Plane Traffic:** Group 0 never carries `ProduceBatch` payloads. Its
-  log stays small and snapshots cleanly.
+  log lives under `<data_dir>/meta/raft/` and snapshots cleanly to
+  `<data_dir>/meta/snapshots/`.
 
 ### 1.2 Per-Partition Raft Groups (`group_id >= 1`)
 
@@ -195,40 +215,47 @@ pub struct PartitionSpec {
   a lightweight route entry in `MetadataState` / `LocalClusterRouteTable` and
   reject data-plane requests for that partition with
   `ErrorCode.NotLeaderOrFollower` (6).
-- **State Machine (`PartitionCommand`):**
-  - `NoOp` — Raft election barrier.
-  - `ProduceBatch { leader_epoch: i32, base_offset: i64, next_offset: i64, records: Vec<u8> }` —
+- **Unified Log Entries (`PartitionEntry`):**
+  - `Data { leader_epoch: i32, base_offset: i64, next_offset: i64, records: Vec<u8> }` —
     One or more validated Kafka `RecordBatch v2` frames spanning
     `[base_offset, next_offset)`. The leader validates framing and CRC-32C
     (`fast_crc32c` via `shareable NativeCrc`), assigns `base_offset`
     monotonically from `proposed_next_offset`, patches each batch's
     `base_offset` and `partition_leader_epoch = current_term.to_i32()` in place
     (outside the CRC-32C covered region starting at
-    `RECORD_BATCH_ATTRIBUTES_OFFSET = 21`), and proposes the entry. On commit,
-    every replica applies the batch(es) to its local `Partition` at exact
-    `base_offset`.
+    `RECORD_BATCH_ATTRIBUTES_OFFSET = 21`), and appends the bytes **once**
+    directly into the partition's active `<base>.log` segment alongside one
+    fixed-size index record in `raft.idx` (see §7).
+  - `NoOp` — Raft election barrier (stored in `raft.idx` only; consumes zero
+    Kafka offsets and writes zero bytes to `.log`).
   - `DeleteRecords { new_log_start_offset: i64 }` — Replicated low-watermark
-    advancement from Kafka `DeleteRecords` (API key 21).
+    advancement from Kafka `DeleteRecords` (API key 21; stored in `raft.idx`).
   - `RetentionAdvance { new_log_start_offset: i64 }` — Leader-driven
-    deterministic retention advancement (`retention.ms` / `retention.bytes`).
+    deterministic retention advancement (`retention.ms` / `retention.bytes`;
+    stored in `raft.idx`).
   - `ConfChange { kind: ConfChangeKind, node_id: i32, assignment_epoch: u64 }` —
     Single-server membership change (`AddLearner`, `PromoteVoter`, `RemoveNode`)
-    for replica rebalancing.
+    for moving partition replicas among the static `--peers` (stored in
+    `raft.idx`).
 
 ### 1.3 Required `pkg/raft` Extensions
 
 `nomak.raft.Node` (`pkg/raft/src/node.blood`) stays pure (`needs {}`) and
 deterministic, gaining five targeted extensions:
 
-1. **Group-scoped RPCs & `PreVote`:** Add `group_id: u64` to `Message` (or the
-   multiplexed transport envelope) and `pre_vote: bool` to `RequestVoteRequest`
-   / `RequestVoteResponse` (Ongaro thesis §9.6) so isolated brokers do not bump
+1. **Group-scoped RPCs & `PreVote`:** Add `group_id: u64` to the multiplexed
+   peer envelope and `pre_vote: bool` to `RequestVoteRequest` /
+   `RequestVoteResponse` (Ongaro thesis §9.6) so isolated brokers do not bump
    terms across hundreds of groups and cause election storms upon heal.
-2. **Bounded Log / Prefix Compaction + `InstallSnapshot`:** Replace unbounded
-   `log: Vec<LogEntry>` (1-based forever) with a `snapshot_index: u64` /
-   `snapshot_term: u64` floor plus a bounded in-memory tail window backed by a
-   disk reader callback/interface for lagging followers, and add
-   `InstallSnapshotReq` / `InstallSnapshotResp` to `MessagePayload`.
+2. **Metadata-Only / Bounded Log + Prefix Compaction + `InstallSnapshot`:**
+   Decouple `Node`'s consensus log index from holding unbounded `Vec<u8>`
+   payload copies in RAM. `Node` tracks `snapshot_index: u64`,
+   `snapshot_term: u64`, and entry headers `(index, term, kind)` (with an
+   optional bounded in-memory tail cache for hot replication), while reading
+   historical `Data` entry payloads on demand directly from the unified
+   partition `.log` segment via a storage callback when building
+   `AppendEntriesRequest`. Add `InstallSnapshotReq` / `InstallSnapshotResp` to
+   `MessagePayload`.
 3. **Leadership Transfer (`TimeoutNow`):** Add `Node.transfer_leadership(target: i32)`
    and `MessagePayload.TimeoutNow { term: u64 }` (Ongaro thesis §3.10) for
    zero-timeout preferred-leader rebalancing.
@@ -238,7 +265,7 @@ deterministic, gaining five targeted extensions:
    affecting quorum or starting elections). Allow at most one uncommitted
    `ConfChange` in flight at a time (Ongaro thesis §4.1).
 5. **Replica Liveness & Leader Lease Metadata:** Expose per-peer
-   `last_ack_tick: Map<i32, u64>` and quorum-verified `lease_valid_until_tick: u64`
+   `last_ack_tick: Map<i32, u64>` and quorum-verified `lease_valid_until_tick`
    on `Node` so `Broker` can compute Kafka `isr_nodes` and serve linearizable
    leader reads without extra Raft RPCs.
 
@@ -249,16 +276,18 @@ deterministic, gaining five targeted extensions:
 ### 2.1 Initial Replica Placement (`CreateTopic` / `CreatePartitions`)
 
 Group 0's active controller computes `PartitionSpec.replicas` deterministically
-before proposing `MetadataCommand.CreateTopic` or `CreatePartitions`:
+across the static `--peers` set before proposing `MetadataCommand.CreateTopic`
+or `CreatePartitions`:
 
 1. **Manual Assignment:** If `CreatableTopic.assignments` (or
    `CreatePartitionsTopic.assignments`) is non-empty, validate that partition
-   indices are contiguous, broker IDs are distinct members of the cluster, and
+   indices are contiguous, broker IDs are distinct members of `--peers`, and
    honor the exact broker order (`replicas[0]` becomes `preferred_leader`).
 2. **Automatic Rack-Aware Round-Robin Placement:**
-   - Collect all live, unfenced brokers (adding optional `--rack <name>` CLI
-     flag on `nomak serve`, propagated into `MetadataBroker.rack`, which already
-     exists as `Option<str>` in `pkg/protocol/src/metadata.blood`).
+   - Collect all live, unfenced brokers from `--peers` (adding optional
+     `--rack <name>` CLI flag on `nomak serve`, propagated into
+     `MetadataBroker.rack`, which already exists as `Option<str>` in
+     `pkg/protocol/src/metadata.blood`).
    - Order brokers by interleaving distinct racks (standard Kafka rack-aware
      alternation), or by `broker_id` when no racks are configured, giving
      ordered ring `B[0..N)`.
@@ -283,21 +312,18 @@ clustered on whichever brokers stayed online. To restore even leader spread:
 
 - **Initial Election Bias:** When a newly created partition group boots on its
   replica brokers, `preferred_leader` uses the lower half of the election
-  timeout window (or starts an election immediately once peers are reachable)
-  while non-preferred replicas wait a slightly longer initial timeout, so
-  initial leadership almost always lands on `preferred_leader` on the first
-  election.
+  timeout window while non-preferred replicas use the upper half, so initial
+  leadership typically lands on `preferred_leader` on the first election.
 - **Periodic Leader Balancer (Group 0 Controller):**
-  - Every `leader_rebalance_interval_ms` (default configurable on `Config`,
-    e.g., 30 s), the active controller compares each live broker's current
-    leader count against its preferred leader count.
-  - Whenever a broker's leader imbalance exceeds a configurable threshold (e.g.,
-    `leader_imbalance_percent`) and a partition's `preferred_leader` is online
-    and in `isr_nodes`, the controller sends a rate-limited
-    `TransferLeaderDirective { group_id, target_id: preferred_leader }` to the
-    partition's current leader over the peer mesh.
+  - Every `leader_rebalance_interval_ms` (configurable on `Config`), the active
+    controller compares each live broker's current leader count against its
+    preferred leader count.
+  - Whenever a broker's leader imbalance exceeds `leader_imbalance_percent` and
+    a partition's `preferred_leader` is online and in `isr_nodes`, the
+    controller sends a rate-limited `TransferLeaderDirective { group_id, target_id: preferred_leader }`
+    to the partition's current leader over the peer mesh.
   - The current leader calls `node.transfer_leadership(preferred_leader)`:
-    1. Rejects/queues new client `Produce` proposals briefly (bounded by
+    1. Pauses new client `Produce` proposals briefly (bounded by
        `transfer_timeout_ticks`),
     2. Flushes any trailing `AppendEntries` so
        `match_index[preferred_leader] == last_log_index`,
@@ -308,16 +334,17 @@ clustered on whichever brokers stayed online. To restore even leader spread:
   - Transfers are rate-limited per broker (`max_concurrent_leader_transfers`) so
     rebalancing never triggers a client metadata refresh storm.
 
-### 2.3 Replica Rebalancing (Moving Replicas Across Brokers)
+### 2.3 Replica Rebalancing (Moving Replicas Among Static Peers)
 
-Moving a replica of `group_id` from broker `A` to broker `D` (e.g., when adding
-a new broker or draining a failed broker) executes a four-stage state machine
-persisted in Group 0 (`UpdatePartitionReassignment`):
+Moving a replica of `group_id` from broker `A` to broker `D` (within the static
+`--peers` cluster, e.g., to rebalance disk/partition load) executes a four-stage
+state machine persisted in Group 0 (`UpdatePartitionReassignment`):
 
 1. **`AddingLearner`:** Controller directs partition leader to propose
    `ConfChange.AddLearner(D)`. Leader streams missing history to `D` via
-   `InstallSnapshot` (if behind `log_start_offset`) and `AppendEntries`. Quorum
-   size is unchanged, so availability is unaffected during bulk copy.
+   `InstallSnapshot` (if behind `log_start_offset`) and `AppendEntries` read
+   directly from the unified partition `.log`. Quorum size is unchanged, so
+   availability is unaffected during bulk copy.
 2. **`PromotingVoter`:** Once `D` catches up within a small lag threshold of
    `last_log_index`, leader proposes `ConfChange.PromoteVoter(D)`. The group
    briefly has `RF + 1` voters.
@@ -326,11 +353,11 @@ persisted in Group 0 (`UpdatePartitionReassignment`):
    surviving voter).
 4. **`RemovingOldVoter`:** New leader proposes `ConfChange.RemoveNode(A)`. Once
    committed, Group 0 marks the reassignment complete; broker `A` tears down its
-   local `PartitionRaftGroup` and deletes its local partition segment files.
+   local `PartitionRaftGroup` and deletes its local partition directory.
 
 Because every transition is a single-server Raft `ConfChange` persisted in both
-the partition log and Group 0, a crash of the partition leader or controller at
-any step resumes safely without ever forming disjoint quorums.
+the partition's `raft.idx` and Group 0, a crash of the partition leader or
+controller at any step resumes safely without ever forming disjoint quorums.
 
 ---
 
@@ -404,12 +431,13 @@ rolling restarts. Instead, `nomak` splits metadata into two consistency tiers:
 
 1. **Durable structural topology (Group 0 Raft log):** `topics`, `topic_id`,
    `topic_slot`, `group_id`, `replicas`, `preferred_leader`, `configs`,
-   `broker_registry`. Strongly consistent on every broker.
+   `broker_registry`, `GroupCoordinator` state. Strongly consistent on every
+   broker (including non-controller learner brokers).
 2. **Soft-state leadership & ISR table (`LeaderStatusCache`):** Each partition
    leader broadcasts lightweight `PartitionLeaderUpdate { group_id, leader_id, leader_term, isr_version, isr_nodes }`
-   messages over the peer mesh (piggybacked on `PeerBatchFrame` to the
-   controller and peers) whenever leadership, term, or ISR membership changes,
-   plus periodic reconciliation. Receivers merge updates using monotonic ordering
+   messages over the peer mesh (piggybacked on `PeerBatchFrame` to peers)
+   whenever leadership, term, or ISR membership changes, plus periodic
+   reconciliation. Receivers merge updates using monotonic ordering
    `(leader_term, isr_version)` so stale gossip can never overwrite a newer term.
    If a client hits a broker with a briefly stale `leader_id`, that broker
    returns `NotLeaderOrFollower` (6) and the client refreshes `Metadata` — standard
@@ -421,52 +449,56 @@ rolling restarts. Instead, `nomak` splits metadata into two consistency tiers:
 
 ### 4.1 High Watermark (`HW`) vs. Log End Offset (`LEO`)
 
-Each `PartitionCommand.ProduceBatch` at Raft index `i` carries a contiguous
-Kafka offset interval `[base_offset, last_offset]`, with
-`next_offset = last_offset + 1`. Control entries (`NoOp`, `ConfChange`,
-`RetentionAdvance`, `DeleteRecords`) do **not** consume Kafka offsets.
+Each `Data` entry at Raft index `i` in the unified partition log owns a
+contiguous Kafka offset interval `[base_offset, next_offset)` stored directly
+in `<base>.log` and indexed in `raft.idx`. Control entries (`NoOp`,
+`ConfChange`, `RetentionAdvance`, `DeleteRecords`) live only in `raft.idx` and
+do **not** consume Kafka offsets.
 
 ```
-Raft index:    ...  10 (Data: 100..109)  11 (NoOp)  12 (Data: 110..114)  13 (Data: 115..119)
+raft.idx index: ...  10 (Data: 100..110)  11 (NoOp)  12 (Data: 110..115)  13 (Data: 115..120)
                                                             ^                     ^
                                                       commit_index          last_log_index
-Kafka offset:                                            HW = 115              LEO = 120
+.log offsets:                                            HW = 115              LEO = 120
 ```
 
-- **High Watermark (`HW`):** `next_offset` of the highest **committed and
-  applied** `ProduceBatch` entry (`raft_index <= commit_index`).
-- **Log End Offset (`LEO`):** `next_offset` of the highest locally proposed
-  `ProduceBatch` entry on the leader (including any uncommitted tail).
+- **High Watermark (`HW`):** `committed_next_offset`, equal to `next_offset` of
+  the highest **committed** `Data` entry (`raft_index <= commit_index`).
+- **Log End Offset (`LEO`):** `next_offset` of the highest locally appended
+  `Data` entry in `<base>.log` (including any uncommitted tail).
 - **Strict Consumer Visibility Invariant:** `Fetch` and `ListOffsets(LATEST)`
-  **never read past `HW`**. Even if `acks=1` acknowledged an uncommitted batch
-  at offset `115..119`, consumers cannot observe it until Raft index `13`
-  commits on a quorum and advances `HW` to `120`. This guarantees consumers
-  never see rolled-back records after a leader crash.
+  **never read past `HW`**. Even though an `acks=1` batch at offset `115..120`
+  is already written into `<base>.log` on the leader, `Partition.plan_fetch_range`,
+  `Partition.fetch_batches`, and `Partition.list_offset(LATEST)` cap strictly at
+  `HW` (`115`). Consumers observe offsets `115..120` only after Raft index `13`
+  commits on a majority quorum and advances `HW` to `120` — a zero-copy metadata
+  update! This guarantees consumers never observe uncommitted records that could
+  be truncated on failover.
 
 ### 4.2 Mapping `acks` Values onto Per-Partition Raft
 
 | `ProduceRequest.acks` | Leader Execution Path | When Client Reply Is Sent | Durability / Failure Contract |
 | --- | --- | --- | --- |
-| `acks = -1` (`all`) | Validate CRC-32C & `min.insync.replicas` -> assign `base_offset` -> `node.propose()` -> persist to `ShardRaftWal` (`fdatasync`) -> replicate via `AppendEntries` | After Raft `commit_index >= idx` **and** `acked_voters >= max(Q, min_isr)` **and** applied to `Partition` (advancing `HW`) | Zero acknowledged data loss across up to `floor((RF-1)/2)` broker failures |
-| `acks = 1` | Validate CRC-32C & active leader lease -> assign `base_offset` -> `node.propose()` -> append to local `ShardRaftWal` (synced if `--sync-on-append`, else page-cache append) | Immediately after leader local WAL append, **before** waiting for follower `AppendEntriesResp` RTT | Matches Kafka `acks=1`: lower latency, but an un-replicated tail may be lost if the leader crashes before quorum ack; consumers only see it once committed |
-| `acks = 0` | Validate CRC-32C & active leader lease -> assign `base_offset` -> `node.propose()` asynchronously (or drop silently if not leader) | **No reply** (`FrameOutcome.NoReply`), connection does not block | Fire-and-forget; best-effort replication in FIFO order per connection |
+| `acks = -1` (`all`) | Validate CRC-32C & `min.insync.replicas` -> assign `base_offset` -> append once to `<base>.log` + `raft.idx` -> batch `fdatasync` -> replicate via `AppendEntries` | After Raft `commit_index >= idx` **and** `acked_voters >= max(Q, min_isr)` (advancing `HW`) | Zero acknowledged data loss across up to `floor((RF-1)/2)` broker failures |
+| `acks = 1` | Validate CRC-32C & active leader lease -> assign `base_offset` -> append once to leader's `<base>.log` + `raft.idx` (synced if `--sync-on-append`, else page-cache append) | Immediately after leader's local write, **before** waiting for follower `AppendEntriesResp` RTT | Matches Kafka `acks=1`: lower latency, but an un-replicated tail may be lost if the leader crashes before quorum ack; consumers only see it once `HW` advances |
+| `acks = 0` | Validate CRC-32C & active leader lease -> assign `base_offset` -> propose & append asynchronously (or drop silently if not leader) | **No reply** (`FrameOutcome.NoReply`), connection does not block | Fire-and-forget; best-effort replication in FIFO order per connection |
 
 **Offset Assignment Determinism on Leader Step-Down:** The leader tracks
-`proposed_next_offset: i64`. On election (`become_leader`), the leader
-initializes `proposed_next_offset` from the last `ProduceBatch` in its Raft log
-(committed + any uncommitted entries it inherited). If a leader steps down
-before an `acks=1` proposal commits, the newly elected leader starts from its
-own log tail — so committed offsets remain strictly contiguous with zero gaps.
+`proposed_next_offset: i64` (= partition `LEO`). On election (`become_leader`),
+the leader initializes `proposed_next_offset` from its recovered unified log's
+`LEO`. If an old leader steps down with uncommitted `acks=1` entries that a new
+leader does not have, the old leader later truncates those uncommitted entries
+from both `raft.idx` and `<base>.log` upon receiving the new leader's
+`AppendEntries` (`truncate_from`), keeping committed offsets strictly contiguous
+with zero gaps.
 
 ### 4.3 Linearizable Leader Reads via Monotonic Leader Leases
 
-Serving `Fetch` or `ListOffsets` directly from a partitioned old leader before
-it discovers a higher term would serve stale `HW` values (or stale offsets).
-Running a full Raft `ReadIndex` quorum round-trip on every `Fetch` would add
-unnecessary latency to the hot path.
-
-Instead (following TiKV and Redpanda), each partition leader maintains a
-**monotonic-clock leader lease** using `std.sys.Clock.now()`:
+Follower reads (KIP-392) are out of scope; all `Fetch` and `ListOffsets`
+requests are served by the partition's Raft leader. To prevent a partitioned old
+leader from serving stale `HW` values without paying a Raft `ReadIndex`
+round-trip per `Fetch`, each partition leader maintains a **monotonic-clock
+leader lease** using `std.sys.Clock.now()`:
 
 - Whenever a majority quorum of voters acknowledges `AppendEntries` or
   `CoalescedHeartbeat` for the current term (recorded with the send timestamp
@@ -547,7 +579,7 @@ batch body:
 - **`CoalescedHeartbeatResp` item (17 bytes fixed):**
   `[group_id: u64][term: u64][flags: u8]`
   (`flags` bit 0 = `accepted`, bit 1 = `need_entries` so a lagging follower
-  immediately prompts the leader to send full `AppendEntries`!).
+  immediately prompts the leader to send full `AppendEntries`).
 - **`RaftMessageBatch` item:**
   `[group_id: u64][kind: u8][payload...]` carrying non-heartbeat RPCs
   (`AppendEntriesReq` with entries, `AppendEntriesResp`, `RequestVoteReq/Resp`
@@ -589,80 +621,151 @@ batch body:
 
 ---
 
-## 7. Batching Log Appends and `fdatasync`s Across Groups
+## 7. Unified Partition Log & Per-Shard Batched `fdatasync`
 
-### 7.1 The `fsync` Problem at Scale
+### 7.1 Eliminating the Double Write (Redpanda-Style Unified Log)
 
-In current `ClusterServer`, every `Ready` calls `Store.persist_ready(ready, true)`,
-which writes `hard_state.json`, appends to `CommitLog`, calls `CommitLog.sync()`
-(`SyncMode.Stable` on both `.log` and `.index`), then `apply_cluster_command`
-rewrites `metadata.json` and calls `Partition.append_batches(..., sync=true)`.
-Doing that independently for `G` active partition groups on a shard would issue
-`O(G)` `fdatasync` syscalls per poll turn.
-
-### 7.2 Per-Shard Shared Raft WAL (`ShardRaftWal`)
-
-Following CockroachDB's per-store WAL and TiKV's `raft-engine`, each shard `s`
-owns **one** linear `ShardRaftWal` under `<data_dir>/shards/<s_id>/raft-wal/`:
+In current `ClusterServer`, every `ProduceBatch` is written twice (once to
+`<data_dir>/raft/log/`, then again to `<data_dir>/topics/<topic>/<partition>/<base>.log`)
+and rewrites `metadata.json` on every apply. Under Multi-Raft, **a partition's
+Raft log IS its partition segment log**:
 
 ```text
-Shard s Poll Iteration:
-  1. Drain inbox / Raft peer RPCs / Kafka Produce requests / Tick across all groups on shard s
-  2. For every dirty group g on shard s:
-       ready = g.node.take_ready()
-       serialize (hard_state?, truncate_from?, new_entries[]) into shard.wal_batch_buf
-  3. ONE write_all(wal_fd, wal_batch_buf) + ONE fdatasync (SyncMode.Ordered)
-  4. Flush outbound PeerBatchFrames to raft_out_conns (strictly AFTER WAL fdatasync!)
-  5. Reply to local acks=1 Produce requests
-  6. Apply committed entries to local Partitions (append with sync=false) & complete acks=all replies
+<data_dir>/topics/<topic>/<partition>/
+  00000000000000000000.log      // Raw contiguous Kafka RecordBatch v2 frames (written ONCE!)
+  00000000000000000000.index    // Existing sparse 8-byte BE Kafka offset -> file_pos index
+  raft.idx                      // Compact CRC-32C Raft index <-> Kafka offset / control sidecar
 ```
 
-- **WAL Record Layout:** Reuses `nomak.storage.Segment`'s CRC-32C-framed
-  segmented log format (`[offset: u64 BE][payload_len: u32 BE][crc32c: u32 BE][payload]`,
-  with torn-tail truncation on recovery). Each WAL record payload is a
-  `WalBatch` containing tagged sub-records across arbitrary groups on shard `s`:
-  - `HardState { group_id, current_term, voted_for, commit_index }` — eliminates
-    per-group `hard_state.json` write/rename/fsync storms completely!
-  - `AppendEntry { group_id, raft_index, raft_term, cmd_tag, payload }`
-  - `TruncateSuffix { group_id, from_raft_index }` (Raft conflict truncation)
-  - `CompactPrefix { group_id, snapshot_index, snapshot_term, log_start_offset }`
-  - `Checkpoint { group_id, applied_raft_index, applied_kafka_offset }`
-- **Why `Partition` Appends Run with `sync = false` on the Hot Path:**
-  Once `ShardRaftWal` has completed its single `fdatasync`, every committed
-  batch is already crash-durable in the WAL. Appending committed batches to
-  `<data_dir>/topics/<topic>/<partition>/<base>.log` with `sync = false` keeps
-  them immediately readable from the OS page cache for zero-copy `sendfile`
-  `Fetch`es without paying a second `fdatasync` per partition on every turn.
-- **Periodic WAL Checkpointing & Segment Recycling:**
-  - When the active `ShardRaftWal` segment reaches `wal_segment_max_bytes`
-    (default 64 MiB) or a checkpoint timer fires, shard `s`:
-    1. Issues one `fdatasync` (`SyncMode.Ordered`) on each `PartitionSegment`
-       dirtied since the previous checkpoint (reusing `multicore.md`'s
-       `dirty_sync` unique-partition set),
-    2. Atomically writes `<data_dir>/shards/<s_id>/checkpoint.json` recording,
-       for every group hosted on shard `s`, its latest `HardState`,
-       `applied_raft_index`, `snapshot_index`, `snapshot_term`, and
-       `log_start_offset`,
-    3. Deletes rolled `ShardRaftWal` segments whose entries are all
-       `<= applied_raft_index` for every group.
-  - **Eliminating `metadata.json` from the Data Path:** `last_applied_raft_index`
-    is no longer written to `metadata.json` on `ProduceBatch`. Only Group 0
-    control-plane mutations update Group 0's metadata state / snapshot.
-  - **Crash Recovery:** On startup, shard `s` loads `checkpoint.json`, opens its
-    `Partition`s (which verify CRC-32C and truncate torn tails as today), and
-    replays `ShardRaftWal` segments forward from the checkpoint — restoring
-    every group's `HardState`, uncommitted Raft suffix, and idempotently
-    re-applying any committed entries not yet flushed to `PartitionSegment`.
-- **Tradeoff vs. Unified Partition Log (Redpanda-style):**
-  `ShardRaftWal` + `PartitionSegment` performs two sequential writes for
-  produced payload bytes (once to the WAL, once to the partition `.log`), in
-  exchange for **one `fdatasync` across all groups per shard**, zero changes to
-  `PartitionSegment`'s contiguous Kafka `RecordBatch v2` format (preserving
-  zero-copy `sendfile` unmodified), and clean isolation between uncommitted Raft
-  tails and committed partition segments. A future optimization (writing large
-  batches directly into `PartitionSegment` with WAL holding only metadata
-  pointers + small batches) is noted in
-  [Open questions for Travis](#14-open-questions-for-travis).
+- **Zero Double Write of Payload Bytes:**
+  - When a leader proposes a `Produce` batch (or a follower appends a `Data`
+    entry from `AppendEntriesReq`), the validated Kafka `RecordBatch v2` bytes
+    (with `base_offset` and `partition_leader_epoch = raft_term.to_i32()`
+    patched in place) are written **once**, directly into the partition's active
+    `<base>.log` segment via `PartitionSegment`.
+  - When Raft commits the entry, **zero bytes are copied or rewritten**: commit
+    simply advances `Partition.high_watermark` (`committed_next_offset`),
+    immediately exposing the already-written `.log` bytes to zero-copy
+    `sendfile` (`TxChunk.File`).
+- **Raft Index <-> Kafka Offset Mapping (`raft.idx`):**
+  - Each partition keeps a compact append-only `raft.idx` file (one linear `Fd`
+    owned by `Partition` on its shard) storing one CRC-32C-verified record per
+    Raft log index:
+    ```text
+    [raft_index: u64 BE]          // 1-based monotonic Raft log index
+    [raft_term: u64 BE]           // Raft term of this entry
+    [entry_kind: u8]              // 0=NoOp, 1=Data, 2=DeleteRecords,
+                                  // 3=RetentionAdvance, 4=ConfChange
+    [flags: u8]                   // reserved (0)
+    [inline_len: u16 BE]          // 0 for Data/NoOp; 8..16B for control entries
+    [kafka_base_offset: i64 BE]   // Data: first Kafka offset; Control: current LEO
+    [kafka_next_offset: i64 BE]   // Data: last_offset + 1; Control: == kafka_base_offset
+    [seg_base_offset: u64 BE]     // Data: segment base offset in <base>.log
+    [file_pos: u64 BE]            // Data: byte offset inside <base>.log
+    [byte_len: u32 BE]            // Data: byte length inside <base>.log
+    [crc32c: u32 BE]              // CRC-32C over the 52-byte header + inline payload
+    [inline_payload: [u8; inline_len]]
+    ```
+  - Every `Data` entry maps bijectively between `raft_index` and
+    `(kafka_base_offset, kafka_next_offset, seg_base_offset, file_pos, byte_len)`.
+  - Control entries (`NoOp`, `DeleteRecords`, `RetentionAdvance`, `ConfChange`)
+    store their tiny payload inline in `raft.idx` without writing anything to
+    `.log` or consuming Kafka offsets.
+  - Because `BatchIndexEntry` already indexes every batch in RAM, an in-memory
+    `Vec<RaftIndexEntry>` (52 bytes/entry above `snapshot_index`, or paged on
+    very long logs) provides `O(1)` lookup of `term_at(raft_index)`,
+    `kafka_offset_for(raft_index)`, and the `.log` extent to `pread` when
+    serving `AppendEntries` to a lagging follower.
+
+### 7.2 Per-Shard Hard-State Batching & Dirty-Partition `fdatasync`
+
+While payload bytes live directly in each partition's own `.log`, two
+mechanisms preserve cross-group batching on every shard `s`:
+
+1. **Per-Shard `hard_state.log` (`<data_dir>/shards/<s_id>/hard_state.log`):**
+   - Persisting `HardState` (`current_term`, `voted_for`, plus `snapshot_index`,
+     `snapshot_term`, `log_start_offset`) as a separate `hard_state.json` per
+     partition would cause an `open`/`write`/`rename`/`fsync` storm across
+     hundreds of partitions during elections or failovers.
+   - Instead, each shard `s` owns **one** linear, append-only CRC-32C-framed
+     `hard_state.log` (reusing `nomak.storage.Segment` framing) recording tiny
+     fixed records `(group_id, current_term, voted_for, snapshot_index, snapshot_term, log_start_offset)`.
+   - All `HardState` and snapshot-floor updates across every group on shard `s`
+     in a poll turn are batched into **one `write_all` + one `fdatasync`
+     (`SyncMode.Ordered`)** on `hard_state.log`. When `hard_state.log` exceeds a
+     small size cap (e.g., 4 MiB), shard `s` compacts it atomically to one live
+     record per hosted group.
+2. **Per-Shard Turn Batching of Partition Appends & `fdatasync`s:**
+   - Within one `std.sys.Poll` iteration on shard `s`:
+     ```text
+     1. Drain inbox / Raft peer RPCs / Kafka Produce requests / Tick across all groups on shard s.
+     2. For every group g with Ready work:
+          - If g.ready.hard_state_changed or snapshot floor advanced:
+              encode HardState record into shard.hs_batch_buf.
+          - If g.ready.truncate_from is Some(from_idx):
+              truncate g's raft.idx and uncommitted .log/.index tail; mark g dirty.
+          - For each new_entry in g.ready.new_entries:
+              append Data bytes directly to g's active <base>.log (sync=false),
+              append metadata/control entry to g's buffered raft.idx,
+              and add g to shard.dirty_partitions (unique set).
+     3. Durability barrier (strictly BEFORE sending Raft RPCs or acking acks=all):
+          - If !shard.hs_batch_buf.is_empty():
+              write_all + fdatasync (SyncMode.Ordered) shard.hard_state_log ONCE.
+          - For each unique partition p in shard.dirty_partitions needing sync
+            (any partition with Raft replication, follower AppendEntries, or acks=all):
+              flush buffered raft.idx + .index,
+              fdatasync (SyncMode.Ordered) p.active_log_fd and p.raft_idx_fd ONCE.
+     4. Flush outbound PeerBatchFrames to raft_out_conns.
+     5. Reply immediately to local acks=1 Produce requests (whose local append finished).
+     6. Advance HW (committed_next_offset) and apply committed control entries for
+        all newly committed indices; complete acks=all Produce replies.
+     ```
+   - Multiple concurrent `Produce` requests and `AppendEntries` targeting the
+     same partition in one poll turn coalesce into **one** `write_all` (where
+     contiguous) and **one** `fdatasync` per dirty partition — directly
+     extending `multicore.md`'s `shard.dirty_sync` batching to Multi-Raft.
+   - **Eliminating `metadata.json` from the Data Path:** Partition appends never
+     touch `metadata.json`. Only Group 0 control-plane commits update Group 0's
+     metadata log / snapshots.
+
+### 7.3 Conflict Truncation & Crash Recovery on the Unified Log
+
+- **Raft Conflict Truncation (`Ready.truncate_from = Some(from_raft_index)`):**
+  - Raft guarantees `from_raft_index > commit_index`, so every truncated entry
+    is strictly uncommitted (`base_offset >= HW`, never served to any `Fetch`).
+  - Look up `from_raft_index` in `raft.idx`:
+    1. Truncate `raft.idx` at the byte position of `from_raft_index`.
+    2. Find the lowest `kafka_base_offset` among truncated `Data` entries (if
+       any), close and remove any rolled `.log`/`.index` segments whose
+       `base_offset >= target_kafka_offset`, and truncate the active `.log` and
+       `.index` in place to `file_pos` (reusing the exact truncation mechanics
+       of `nomak.storage.CommitLog.truncate_to`).
+    3. Drop in-memory `BatchIndexEntry` items at/above `target_kafka_offset` and
+       reset `LEO = target_kafka_offset`.
+- **Crash-Atomic Tail Reconciliation on Startup:**
+  - When a broker restarts after a hard crash, shard `s`:
+    1. Replays `shards/<s_id>/hard_state.log` (truncating any torn tail) to
+       restore each group's `HardState` and `PartitionSnapshotMeta`.
+    2. Opens each partition's `.log` segments via `Partition.open` (which
+       already verifies every `RecordBatch v2` CRC-32C, rebuilds `.index`, and
+       truncates any torn `.log` tail).
+    3. Scans `raft.idx` from `snapshot_index + 1` (verifying per-record CRC-32C
+       and truncating any torn `raft.idx` tail).
+    4. **Reconciles the two tails:**
+       - If `.log` has valid bytes *beyond* the last surviving `Data` entry in
+         `raft.idx` (crash between `.log` write and `raft.idx` write): truncate
+         `.log` and `.index` back to `last_raft_data.file_pos + byte_len`.
+       - If `raft.idx` references bytes *beyond* the recovered `.log` length
+         (crash between `raft.idx` write and `.log` flush, or torn `.log` tail):
+         truncate `raft.idx` back to the last entry whose `.log` extent is
+         completely intact.
+    5. Because step 3 of the poll loop `fdatasync`s **both** `.log` and
+       `raft.idx` before transmitting any `AppendEntries` / `AppendEntriesResp`
+       or completing `acks=all`, any tail trimmed during reconciliation was
+       strictly uncommitted and never acknowledged to a quorum!
+    6. Restores `nomak.raft.Node` from `(HardState, snapshot_meta, raft.idx)`.
+       (`HW` initializes to `snapshot.log_start_offset` and advances as soon as
+       the leader commits or the follower receives `leader_commit`.)
 
 ---
 
@@ -670,45 +773,43 @@ Shard s Poll Iteration:
 
 ### 8.1 Bounded Memory in `nomak.raft.Node`
 
-Today `nomak.raft.Node` stores `log: Vec<LogEntry>` in RAM from index `1`
-without bound (`pkg/raft/src/node.blood:17`). In Multi-Raft, a broker hosting
-many partitions with gigabytes of retained Kafka data cannot hold full
-`LogEntry.data` payloads in heap memory.
+Today `nomak.raft.Node` holds `log: Vec<LogEntry>` (with full `data: Vec<u8>`)
+in RAM from index `1` forever (`pkg/raft/src/node.blood:17`). With the unified
+partition log:
 
-- `Node` retains in memory only:
-  1. Compact entry metadata `(index, term, kafka_base_offset, kafka_last_offset, kind)`
-     above `snapshot_index` (or a rolling tail cache of recent `LogEntry`
-     payloads sized by `raft_log_cache_bytes` per shard so caught-up followers
-     replicate straight from RAM with zero disk reads).
-  2. When a lagging follower requests an older `next_index` that has been
-     evicted from the RAM tail cache (but is still `> snapshot_index`), the
-     leader reads the `RecordBatch v2` bytes directly from `PartitionSegment`
-     using `(kafka_base_offset, kafka_last_offset)` (or from `ShardRaftWal` for
-     unapplied tail entries) and populates `AppendEntriesRequest`.
+- `PartitionRaftGroup` keeps **no duplicate payload copies in `Node`**: `Node`
+  tracks only lightweight entry headers above `snapshot_index` (plus an optional
+  small per-shard ring cache of the newest `Produce` frames for zero-`pread`
+  replication to caught-up followers).
+- When a lagging follower requests `next_index` that is above `snapshot_index`
+  but evicted from the hot cache, the leader reads the `RecordBatch v2` bytes
+  directly from `<base>.log` using the `(seg_base_offset, file_pos, byte_len)`
+  pointer in `raft.idx`.
 
 ### 8.2 Group 0 (Metadata) Snapshots
 
 Group 0's state machine (`MetadataState` + `GroupCoordinator` snapshot) is small
-and serializable:
+and lives under `<data_dir>/meta/`:
 
-- Trigger: When Group 0's uncompacted Raft log exceeds
-  `metadata_snapshot_entries` (e.g., 10,000) or `metadata_snapshot_bytes`
+- Trigger: When Group 0's uncompacted Raft log under `<data_dir>/meta/raft/`
+  exceeds `metadata_snapshot_entries` (e.g., 10,000) or `metadata_snapshot_bytes`
   (e.g., 16 MiB).
 - Persistence: Shard 0 writes `<data_dir>/meta/snapshots/<index>-<term>.snap`
   atomically (`std.sys.Fs.write` + CRC-32C footer), calls
-  `group0.node.compact_to(index, term)`, and records `CompactPrefix` in Shard
-  0's `ShardRaftWal`.
-- Catch-up: A follower/learner whose `next_index <= group0.snapshot_index`
-  receives the snapshot via chunked `InstallSnapshotReq` frames, replaces its
-  in-memory `MetadataState`, syncs worker shard route tables via `ControlMsg`,
-  and resumes `AppendEntries` at `snapshot_index + 1`.
+  `group0.node.compact_to(index, term)`, and deletes rolled Group 0 Raft log
+  segments strictly below `index`.
+- Catch-up: A follower or non-controller learner whose
+  `next_index <= group0.snapshot_index` receives the snapshot via chunked
+  `InstallSnapshotReq` frames, replaces its `MetadataState`, syncs worker shard
+  route tables via `ControlMsg`, and resumes `AppendEntries` at
+  `snapshot_index + 1`.
 
 ### 8.3 Partition Log Truncation Tied to Retention & `DeleteRecords`
 
 A Kafka partition's state is the bounded stream `[log_start_offset, HW)`.
-Records below `log_start_offset` are logically gone, so a partition "snapshot"
-at `log_start_offset` requires **zero data payload bytes** — only a fixed-size
-`PartitionSnapshotMeta`:
+Records below `log_start_offset` are logically expired/deleted, so a partition
+"snapshot" at `log_start_offset` carries **zero data payload bytes** — only a
+fixed-size `PartitionSnapshotMeta`:
 
 ```blood
 @derive(Copy, Eq)
@@ -723,14 +824,15 @@ pub struct PartitionSnapshotMeta {
 ```
 
 #### Deterministic Retention (`retention.ms` / `retention.bytes`)
-If each replica independently deleted segments based on local wall-clock time,
+If each replica expired segments independently on local wall-clock time,
 `log_start_offset` and `ListOffsets(EARLIEST)` would diverge across replicas.
-Instead, retention is **leader-driven and replicated through Raft**:
+Instead, retention is **leader-driven and replicated through the partition's
+Raft group**:
 
-1. Periodically (e.g., every `retention_check_interval_ms`), each partition
-   **leader** inspects its rolled (non-active) `PartitionSegment`s against the
-   topic's effective `retention.ms` and `retention.bytes` (from Group 0 topic
-   configs, falling back to broker defaults).
+1. Periodically (every `retention_check_interval_ms`), each partition **leader**
+   evaluates its rolled (non-active) `PartitionSegment`s against the topic's
+   effective `retention.ms` and `retention.bytes` (from Group 0 topic configs,
+   falling back to broker defaults).
 2. A rolled segment `seg` is eligible for deletion iff all its records are
    committed (`seg.next_offset <= HW`) AND either:
    - `seg_max_timestamp < now_ms - retention_ms` (when `retention.ms >= 0`;
@@ -739,18 +841,18 @@ Instead, retention is **leader-driven and replicated through Raft**:
      `retention.bytes >= 0`), deleting oldest rolled segments first.
 3. If one or more rolled segments are eligible, the leader computes
    `new_lso = highest_expired_segment.next_offset` and proposes
-   `PartitionCommand.RetentionAdvance { new_log_start_offset: new_lso }` through
-   the partition's Raft group.
+   `PartitionEntry.RetentionAdvance { new_log_start_offset: new_lso }`.
 4. Upon Raft commit, **every replica** applies `RetentionAdvance` identically:
    - Advances `partition.log_start_offset = max(partition.log_start_offset, new_lso)`.
-   - Drops fully expired `PartitionSegment`s (`seg.next_offset <= log_start_offset`)
-     and their `BatchIndexEntry` prefix, closing and removing the `.log` and
-     `.index` files (deferring `close_and_remove` for any segment currently
-     referenced by an in-flight zero-copy `TxChunk.File` until that transmit
-     chunk finishes draining!).
-   - Advances the partition Raft group's `snapshot_index` to the highest Raft
-     index whose records are strictly below `log_start_offset` (or the index of
-     `RetentionAdvance`), permitting `ShardRaftWal` compaction.
+   - Closes and unlinks all fully expired `.log` and `.index` segments where
+     `seg.next_offset <= log_start_offset` (deferring `close_and_remove` for any
+     segment currently referenced by an in-flight zero-copy `TxChunk.File` until
+     that transmit chunk finishes draining).
+   - Advances `snapshot_index` / `snapshot_term` to the highest Raft index whose
+     data lies strictly below `log_start_offset`, persists the new floor to
+     `shards/<s_id>/hard_state.log`, and compacts the discarded prefix of
+     `raft.idx` (by segmenting `raft.idx` or atomically rewriting its live
+     suffix).
 
 #### `DeleteRecords` (Kafka API Key 21)
 - Add `DeleteRecords` (key 21, v0–v2) to `pkg/protocol` and advertise it in
@@ -760,13 +862,13 @@ Instead, retention is **leader-driven and replicated through Raft**:
   - `offset > high_watermark` returns `ErrorCode.OffsetOutOfRange` (1),
   - `offset <= log_start_offset` succeeds immediately returning current
     `log_start_offset`.
-- Leader proposes `PartitionCommand.DeleteRecords { new_log_start_offset: target }`
+- Leader proposes `PartitionEntry.DeleteRecords { new_log_start_offset: target }`
   through the partition's Raft group and returns `low_watermark = log_start_offset`
   once committed.
-- Even when `log_start_offset` advances into the middle of a segment,
-  `Partition.fetch_batches` and `Partition.plan_fetch_range` already enforce
+- Even when `log_start_offset` lands mid-segment, `Partition.fetch_batches` and
+  `Partition.plan_fetch_range` already enforce
   `fetch_offset < p.log_start_offset -> ErrorCode.OffsetOutOfRange`. Physical
-  segment deletion occurs as soon as `seg.next_offset <= log_start_offset`.
+  segment deletion happens once `seg.next_offset <= log_start_offset`.
 
 #### Lagging Follower Catch-Up Past Truncated Prefix
 If a follower restarts after retention or `DeleteRecords` has compacted past its
@@ -774,18 +876,19 @@ If a follower restarts after retention or `DeleteRecords` has compacted past its
 
 1. Leader sends a single `InstallSnapshotReq` containing `PartitionSnapshotMeta`
    (~48 bytes).
-2. Follower persists the snapshot metadata in its `ShardRaftWal`
-   (`CompactPrefix`), closes and removes all local segments below
-   `snapshot.log_start_offset`, opens a new empty `PartitionSegment` starting at
+2. Follower persists the new snapshot floor in `shards/<s_id>/hard_state.log`,
+   closes and removes all local `.log`/`.index` segments below
+   `snapshot.log_start_offset`, resets `raft.idx` to start at
+   `snapshot_index + 1`, opens a fresh empty `PartitionSegment` at
    `base_offset = snapshot.log_start_offset` (`Partition.open` already supports
-   arbitrary non-zero `segments[0].base_offset`!), sets `next_offset` / `HW`,
-   and replies `InstallSnapshotResp(success=true)`.
+   arbitrary non-zero `segments[0].base_offset`), sets `log_start_offset`,
+   `HW`, and `LEO`, and replies `InstallSnapshotResp(success=true)`.
 3. Leader resumes normal `AppendEntries` from `snapshot_index + 1`.
 
 > Note: `nomak.raft.Store.open` (`pkg/raft/src/store.blood:128`) currently fails
 > with `Error.CorruptState` if `log.earliest_offset() != 0`. Under Multi-Raft,
-> `ShardRaftWal` and `Node.restore` accept any `snapshot_index >= 0` as the
-> valid log floor.
+> both Group 0's `Store` and the unified partition log accept any
+> `snapshot_index >= 0` as the valid log floor.
 
 ---
 
@@ -803,7 +906,7 @@ rejects `shards > 1` when `is_clustered()` is true.
  Raft listener --->|  - Poller + round-robin Kafka FD handoff           |
  Signal wake_fd -->|  - Group 0 (Metadata Raft) + GroupCoordinator      |
                    |  - Local Conns + Partition Raft Groups (owner==0)  |
-                   |  - ShardRaftWal[0] + RaftOutConns[0]               |
+                   |  - shards/0/hard_state.log + RaftOutConns[0]       |
                    +-------+-----------------------+--------------------+
                            | accept_ch[s], ctrl[s] | inbox[s] (ShardMsg)
                            | raft_inbox[s]         | + Atomic<bool> + Waker
@@ -815,7 +918,9 @@ rejects `shards > 1` when `is_clustered()` is true.
   |  - Own Kafka Conns    | |  - Own Kafka Conns    | |  - Own Kafka Conns    |
   |  - Own Raft Groups    | |  - Own Raft Groups    | |  - Own Raft Groups    |
   |    & linear Partitions| |    & linear Partitions| |    & linear Partitions|
-  |  - ShardRaftWal[1]    | |  - ShardRaftWal[2]    | |  - ShardRaftWal[S-1]  |
+  |    (.log/.index/      | |    (.log/.index/      | |    (.log/.index/      |
+  |     raft.idx)         | |     raft.idx)         | |     raft.idx)         |
+  |  - hard_state.log[1]  | |  - hard_state.log[2]  | |  - hard_state.log[S-1]|
   |  - RaftOutConns[1]    | |  - RaftOutConns[2]    | |  - RaftOutConns[S-1]  |
   |  - LocalClusterRoutes | |  - LocalClusterRoutes | |  - LocalClusterRoutes |
   +-----------------------+ +-----------------------+ +-----------------------+
@@ -829,9 +934,9 @@ rejects `shards > 1` when `is_clustered()` is true.
     owner_shard(topic_slot, partition_index, S) = (topic_slot + partition_index.to_u64()) % S
     ```
   - Because `topic_slot` is allocated deterministically by Group 0, a partition's
-    `nomak.raft.Node`, its linear `Partition` (and segment `Fd`s), its
-    `PendingProduceOp` waiters, its ISR/lease state, and its `ShardRaftWal` all
-    live on **one OS thread** with zero mutexes.
+    `nomak.raft.Node`, its unified `Partition` (linear `.log`, `.index`, and
+    `raft.idx` `Fd`s), its `PendingProduceOp` waiters, and its ISR/lease state
+    all live on **one OS thread** with zero mutexes.
 - **`--shards 1` Zero-Overhead Path:** When `config.shards == 1` (default),
   `ClusterServer` runs Shard 0 directly on the calling thread with no
   cross-shard channels or worker threads.
@@ -840,24 +945,19 @@ rejects `shards > 1` when `is_clustered()` is true.
 
 - **Outbound (zero cross-shard hops):** Each shard `s` owns its own
   `RaftOutConns[s]` (one non-blocking TCP socket per remote broker). When shard
-  `s` flushes `Ready` batches after its `ShardRaftWal` `fdatasync`, it encodes
-  one `PeerBatchFrame` per remote broker directly from shard `s` — never
+  `s` flushes `Ready` batches after its per-shard `fdatasync` barrier, it
+  encodes one `PeerBatchFrame` per remote broker directly from shard `s` — never
   funnelling data-plane replication traffic back through Shard 0.
 - **Inbound:**
   - `raft_listener` on Shard 0 accepts incoming peer TCP connections.
   - Because each broker registers its `shard_count` in Group 0 (and exchanges
     `PeerHello` on connect), a sender can optionally open one outbound socket
-    per `(local_shard, dst_broker)` with `dst_shard_hint` set when targeting a
-    single destination shard, OR send mixed-group `PeerBatchFrame`s on one
-    socket per `(local_shard, dst_broker)`:
-    - If a socket is dedicated to destination shard `d`, Shard 0 hands the
-      accepted `std.os.Fd` directly to shard `d`'s `Poller` (zero-hop inbound
-      receive!).
-    - Otherwise (including when brokers run heterogeneous `--shards` counts),
-      Shard 0 reads `PeerBatchFrame`, slices entries by local
-      `group_id -> owner_shard`, and pushes one `InboundRaftBatch` per target
-      shard over `raft_inbox[d]` using `multicore.md`'s coalesced
-      `Atomic<bool>` + `std.sys.Waker` protocol.
+    per destination shard (when `dst_shard_hint != 0xFFFF`, Shard 0 hands the
+    accepted `std.os.Fd` straight to that shard's `Poller` for zero-hop
+    inbound receive), or send mixed-group `PeerBatchFrame`s that Shard 0 slices
+    by local `group_id -> owner_shard` into `raft_inbox[d]` using `multicore.md`'s
+    coalesced `Atomic<bool>` + `std.sys.Waker` protocol (supporting
+    heterogeneous `--shards` across brokers seamlessly).
 
 ### 9.3 Client Request Routing & Pipelining Across Shards
 
@@ -869,8 +969,8 @@ Reuses `multicore.md`'s `ShardConn` + FIFO `PendingReq` queue directly:
     (else return `NotLeaderOrFollower`), then execute in-place with zero-copy
     `sendfile` (`TxChunk.File`) up to `HW`.
   - `Produce`: Validate CRC-32C via `shareable NativeCrc`, propose directly into
-    `raft_groups[g]`, park `PendingReq` on `ShardConn` until WAL append
-    (`acks=1`) or Raft commit + `min.insync.replicas` (`acks=all`).
+    `raft_groups[g]`, write once to `.log` + `raft.idx`, and reply on local
+    write (`acks=1`) or Raft commit + `min.insync.replicas` (`acks=all`).
 - **Cross-shard data path (`<= S - 1` hops):** Remote partitions are grouped
   into **one `ShardMsg` per target shard** (packed contiguous `std.bytes.Bytes`
   for `Produce` batches), executed on each owning shard's Raft group, and
@@ -911,17 +1011,15 @@ topics/<topic>/<partition>/
 ```text
 metadata.json                         // METADATA_FORMAT_VERSION = 2 (cluster_mode, broker_id, cluster_id, shard_count)
 meta/
+  raft/                               // Group 0 metadata Raft WAL + hard_state.json
   snapshots/<index>-<term>.snap       // Group 0 compacted metadata snapshots
 shards/
-  0/
-    checkpoint.json                   // Per-group HardState, applied_raft_index, snapshot_index/term
-    raft-wal/00000000000000000000.{log,index}
+  0/hard_state.log                    // Batched per-group HardState & PartitionSnapshotMeta for Shard 0
   ...
-  <S-1>/
-    checkpoint.json
-    raft-wal/00000000000000000000.{log,index}
+  <S-1>/hard_state.log                // Batched per-group HardState & PartitionSnapshotMeta for Shard S-1
 topics/<topic>/<partition>/
-  00000000000000000000.{log,index}    // Unchanged contiguous RecordBatch v2 segments!
+  00000000000000000000.{log,index}    // Unified Raft + Kafka RecordBatch v2 segments (UNCHANGED format!)
+  raft.idx                            // Per-partition Raft index <-> Kafka offset / control sidecar
 ```
 
 ### 10.2 Compatibility Rules & Offline Migration
@@ -932,35 +1030,40 @@ topics/<topic>/<partition>/
    boots with `--peers` against a `<data_dir>` containing legacy
    `raft/hard_state.json` or `metadata.json` (`version == 1`,
    `last_applied_raft_index > 0`), it refuses to start with `Error.InvalidConfig`
-   pointing to the migration subcommand — never silently discarding or
-   corrupting v1 logs.
-3. **Offline migration CLI (`nomak migrate-multiraft --data-dir <dir> --peers <list> [--shards <N>]`):**
+   instructing the operator to run `nomak migrate-multiraft` — never silently
+   discarding or corrupting v1 logs.
+3. **Offline migration CLI (`nomak migrate-multiraft --data-dir <dir> --peers <list> [--controller-peers <ids>] [--shards <N>]`):**
    - Run after cleanly stopping all brokers in the legacy v1 cluster:
    - Reads legacy `metadata.json` and replays any committed-but-unapplied
      `ClusterCommand` entries from `raft/log/` into `topics/<topic>/<partition>/`.
-   - Builds an initial Group 0 snapshot at `(index=1, term=1)` preserving all
-     existing topics, BLAKE3 `topic_id`s, dynamic configs, `next_producer_id`,
-     `transactional_producers`, and `GroupCoordinator` groups/offsets.
+   - Builds an initial Group 0 snapshot under `<data_dir>/meta/snapshots/` at
+     `(index=1, term=1)` preserving all existing topics, BLAKE3 `topic_id`s,
+     dynamic configs, `next_producer_id`, `transactional_producers`, and
+     `GroupCoordinator` groups/offsets.
    - Assigns deterministic `topic_slot`s and `group_id`s (sorted by topic name)
      with `replicas = sorted legacy peer IDs` and round-robin `preferred_leader`s
      (safe because every v1 broker already holds a full copy of every
-     partition's `.log` files!).
-   - Writes initial `PartitionSnapshotMeta` entries into each shard's
-     `checkpoint.json` at `(snapshot_index=1, snapshot_term=1, log_start_offset, next_offset)`
-     so existing `topics/<topic>/<partition>/*.log` files are reused **in place
-     with zero byte copying**.
+     partition's `.log` files).
+   - Writes an initial `PartitionSnapshotMeta` for each partition into
+     `shards/<owner_shard>/hard_state.log` at
+     `(snapshot_index=1, snapshot_term=1, log_start_offset, next_offset)` and an
+     empty `raft.idx` starting at index 2, reusing all existing
+     `topics/<topic>/<partition>/*.log` files **in place with zero byte copying**.
    - Moves `<data_dir>/raft/` to `<data_dir>/raft.v1.bak/` (preserving a backup)
      and writes `metadata.json` v2.
 4. **Changing `--shards` across restarts (`S_old -> S_new`):**
-   - Because `topics/<topic>/<partition>/` sits outside `shards/`, partition
-     segment files do not move when `--shards` changes.
+   - Because `topics/<topic>/<partition>/` (`.log`, `.index`, and `raft.idx`)
+     sits outside `shards/`, partition data and Raft index files **never move**
+     when `--shards` changes!
    - On startup, if `metadata.json`'s recorded `shard_count != config.shards`,
-     Shard 0 performs an automatic startup WAL re-bucketing: replays all old
-     `shards/*/raft-wal/` against `checkpoint.json` into per-group state, writes
-     fresh `checkpoint.json` + uncheckpointed Raft entries into the new
-     `owner_shard(topic_slot, partition_index, S_new)` directories, syncs, and
-     updates `shard_count`.
-5. **Wire Compatibility:**
+     Shard 0 reads all existing `shards/*/hard_state.log` files, re-buckets the
+     latest per-group `HardState` / `PartitionSnapshotMeta` record into the new
+     `shards/<owner_shard(topic_slot, partition_index, S_new)>/hard_state.log`
+     files, syncs them, and updates `shard_count`.
+5. **CLI & Wire Compatibility:**
+   - **New CLI flags on `nomak serve`:** `--controller-peers <id_list>`
+     (optional subset of `--peers` running Group 0 voters) and `--rack <name>`
+     (optional rack tag for rack-aware placement).
    - **Kafka client wire (`pkg/protocol`):** Fully backward-compatible with
      existing `compat/kafka-cli` (Apache Kafka 4.0.2) and `compat/franz-go`
      clients; adds `DeleteRecords` (key 21) to `ApiVersions`.
@@ -975,11 +1078,11 @@ topics/<topic>/<partition>/
 | Scenario | System Behavior | Invariants Preserved |
 | --- | --- | --- |
 | **Single broker crash (`RF=3`)** | Partitions led by the crashed broker detect missed coalesced heartbeats (or peer socket reset waking quiescent groups), elect a new leader from the 2/3 majority in a higher term (`leader_epoch`), commit a `NoOp`, and broadcast `PartitionLeaderUpdate`. Partitions led by the two surviving brokers continue serving reads/writes with **zero interruption** and shrink `isr_nodes` to 2 after `replica_lag_time_max_ms`. If the crashed node was Group 0 leader, Group 0 fails over independently without interrupting data-plane partitions. | No acknowledged `acks=all` data lost; `HW <= commit_index`; unaffected partitions experience zero stall. |
-| **Crashed broker restarts & rejoins** | Replays per-shard `ShardRaftWal` + recovers `PartitionSegment`s. Conflicting uncommitted tails are truncated via `conflict_term`/`conflict_index` fast backtracking. If retention or `DeleteRecords` ran while offline, receives metadata-only `InstallSnapshotReq` to jump to `log_start_offset` and resumes `AppendEntries`. Once back in `isr_nodes`, leader balancer restores preferred leadership via `TimeoutNow`. | Exact log convergence (`Log Matching`); `log_start_offset` agrees across replicas; smooth leader return without election-timeout pause. |
+| **Crashed broker restarts & rejoins** | Replays `shards/<s_id>/hard_state.log` and reconciles `.log` vs. `raft.idx` tails. Conflicting uncommitted tails are truncated from both `raft.idx` and `.log`/`.index` via `conflict_term`/`conflict_index` fast backtracking. If retention or `DeleteRecords` ran while offline, receives metadata-only `InstallSnapshotReq` to jump to `log_start_offset` and resumes `AppendEntries`. Once back in `isr_nodes`, leader balancer restores preferred leadership via `TimeoutNow`. | Exact log convergence (`Log Matching`); `log_start_offset` agrees across replicas; smooth leader return without election-timeout pause. |
 | **Network partition (1 broker isolated from 2)** | Isolated broker's leader leases expire (`< election_timeout_min_ticks * tick_interval_ms`); it stops serving `Fetch`/`ListOffsets` and rejects `Produce` with `NotLeaderOrFollower`/`NotEnoughReplicas`. Majority elects new leaders. Because `PreVote` is enabled, the isolated broker does **not** inflate `current_term` across its groups, preventing an election storm when the partition heals. | No split-brain writes or stale reads; clean heal without leader disruption. |
 | **Quorum loss (2 of 3 brokers down)** | Surviving broker's leases expire; `acks=all` fails fast with `NotEnoughReplicas` (19); `Fetch` fences on lease expiry. Cluster resumes automatically once a second broker returns. | CP safety: zero divergent commits or silent data loss. |
 | **Crash mid-replica-rebalance** | Reassignment state (`AddingLearner` -> `PromotingVoter` -> `TransferringLeader` -> `RemovingOldVoter`) is persisted in Group 0, and each step is a single-server Raft `ConfChange`. New controller/leader resumes from the persisted phase cleanly. | Never drops below safe quorum; never creates disjoint quorums. |
-| **Local disk / `fdatasync` error on one shard** | `ShardRaftWal` write or `SyncMode.Ordered` failure fails closed immediately before sending outbound Raft RPCs or acking clients, shutting down the broker rather than acknowledging unpersisted state. | Raft persistence rule (hard state & log durable before RPC transmission) never violated. |
+| **Local disk / `fdatasync` error on one shard** | Any failure writing or `fdatasync`ing `hard_state.log`, `<base>.log`, or `raft.idx` fails closed immediately before sending outbound Raft RPCs or acking `acks=all` clients, shutting down the broker rather than acknowledging unpersisted state. | Raft persistence rule (hard state & unified log durable before RPC transmission) never violated. |
 
 ---
 
@@ -1016,32 +1119,35 @@ loopback TCP tests.
      and elects a new leader, `<> HasLeader`).
    - Mutation gate (`verify.breaks`): `BrokenSilentQuiesceModel` (omits
      broker-failure wakeup of quiescent followers -> caught by `Spec.liveness`).
-3. **Broker Multi-Raft Data-Plane Proofs (`pkg/broker/src/multiraft_broker_spec_tests.blood`):**
+3. **Unified Partition Log & Broker Multi-Raft Proofs (`pkg/broker/src/multiraft_broker_spec_tests.blood`):**
    - Extending the pattern in `pkg/broker/src/broker_spec_tests.blood` and
-     `group_spec_tests.blood`, model a 3-replica partition with actions
-     `Produce(acks=1)`, `Produce(acks=all)`, `Fetch`, `ListOffsets`,
-     `RetentionAdvance`, `DeleteRecords`, `CrashLeader`, `RestartReplica`, and
+     `group_spec_tests.blood`, model a 3-replica unified-log partition with
+     actions `Produce(acks=1)`, `Produce(acks=all)`, `Fetch`, `ListOffsets`,
+     `RetentionAdvance`, `DeleteRecords`, `CrashLeader` (including asymmetric
+     `.log` vs. `raft.idx` torn-tail crashes), `RestartReplica`, and
      `Partition`/`Heal`.
    - Prove:
-     - `Fetch` never returns offsets `>= HW` (uncommitted `acks=1` tail is
-       invisible until quorum commit),
+     - `Fetch` never returns offsets `>= HW` (uncommitted `acks=1` tail in
+       `.log` is invisible until quorum commit),
      - Every `acks=all`-acknowledged batch survives any single-replica crash at
        its exact returned `base_offset`,
      - `min.insync.replicas` enforcement (`M=3` on `RF=3` never acks `acks=all`
        when only 2 replicas are in ISR),
-     - `log_start_offset <= HW` and monotonic `leader_epoch` across all replicas.
+     - `log_start_offset <= HW`, monotonic `leader_epoch`, and exact `.log` <->
+       `raft.idx` consistency across conflict truncations and crash recovery.
    - Mutation gates (`verify.breaks`):
      - `BrokenReadUncommittedModel` (`Fetch` reads up to `LEO` instead of `HW` ->
        caught after leader crash),
      - `BrokenDivergentRetentionModel` (replicas expire segments locally without
        Raft -> caught as cross-replica `log_start_offset` mismatch).
-   - `Spec.conform` SUT driving 3 real `PartitionRaftGroup` + `ShardRaftWal`
+   - `Spec.conform` SUT driving 3 real unified-log `PartitionRaftGroup`
      instances over `std.sys.MemFs`.
 4. **Randomized `verify.property` Fuzzing:**
-   - Multi-group `ShardRaftWal` + `Node` + `Partition` randomized trials over
+   - Multi-group unified partition log + `hard_state.log` randomized trials over
      `std.sys.MemFs` with random ticks, coalesced heartbeats, packet
-     drops/duplication/reordering, broker kills, simulated torn WAL tails, WAL
-     checkpoint recycling, and `--shards` count changes across restarts.
+     drops/duplication/reordering, broker kills, simulated `.log` / `raft.idx`
+     asymmetric torn tails, conflict truncations, and `--shards` count changes
+     across restarts.
 
 ### 12.2 Live Multi-Node Loopback Integration Tests (`pkg/broker/src/cluster_tests.blood`)
 
@@ -1049,20 +1155,22 @@ Keep and update the existing 3-node loopback TCP tests (using
 `reserve_ephemeral_ports`, `make_3node_cluster_configs`, `ClusterServerHandle`,
 and `std.tasks.PoolTasks` `scope`/`fork`), and add end-to-end Multi-Raft cases:
 
-- **Multi-leader distribution & parallel writes:** Create a multi-partition
+- **3-broker leader election & multi-leader spread:** Create a multi-partition
   topic (`RF=3`) on 3 loopback brokers; assert `MetadataResponse` distributes
   partition `leader_id`s across all 3 brokers and clients can `Produce` and
   `Fetch` directly against each partition's respective leader concurrently.
-- **Subset replication:** On a 3-node cluster with `RF=1` or `RF=2` (and 5-node
-  cluster with `RF=3`), verify non-replica brokers do not create local partition
-  directories and return `NotLeaderOrFollower`.
-- **Selective failover & uninterrupted sibling partitions:** Kill broker 0;
-  verify partitions led by brokers 1 and 2 continue accepting `Produce(acks=all)`
-  without error while broker 0's partitions fail over with incremented
-  `leader_epoch` and shrunk `isr_nodes`.
-- **Preferred leader rebalance:** Restart broker 0, wait for catch-up into
-  `isr_nodes`, trigger/observe `TimeoutNow` leadership transfer returning
-  preferred partitions to broker 0 without interrupting clients.
+- **`--controller-peers` subset test:** Boot a 3-broker cluster with a subset
+  configured in `--controller-peers` (e.g., 1 or 3 voters, or 5 brokers with 3
+  controllers), verifying non-controller learner brokers serve accurate
+  `MetadataResponse` and lead data partitions normally.
+- **Partition leader failover & `acks=all` durability across leader kill:**
+  Produce `acks=all` batches across multiple partitions, kill broker 0, verify
+  partitions led by brokers 1 and 2 remain writable without interruption while
+  broker 0's partitions fail over with incremented `leader_epoch`, shrunk
+  `isr_nodes`, and every acknowledged record intact on the new leader.
+- **Leader rebalancing:** Restart broker 0, wait for catch-up into `isr_nodes`,
+  trigger/verify `TimeoutNow` leadership transfer returning preferred partitions
+  to broker 0 without dropping client traffic.
 - **`min.insync.replicas` enforcement:** Configure `min.insync.replicas=3` via
   `AlterConfigs` on `RF=3`, kill 1 broker, verify `Produce(acks=-1)` fails fast
   with `ErrorCode.NotEnoughReplicas` (19) while `Produce(acks=1)` still succeeds
@@ -1075,10 +1183,11 @@ and `std.tasks.PoolTasks` `scope`/`fork`), and add end-to-end Multi-Raft cases:
 - **Sharded Multi-Raft cluster (`--shards > 1`):** Run a 3-node loopback cluster
   with multiple shards per broker, exercising pipelined cross-shard `Produce`,
   zero-copy `Fetch`, and concurrent `CreateTopics`/`CreatePartitions`/`DeleteTopics`.
-- **Legacy migration & compat suites:** Verify `nomak migrate-multiraft`
-  converts a populated v1 single-log 3-node data directory cleanly, and run both
-  `compat/kafka-cli/run.py` and `compat/franz-go` against a live 3-broker
-  Multi-Raft cluster.
+- **Offline migration & compat suites:** Verify `nomak migrate-multiraft`
+  converts a populated v1 single-log 3-node data directory in place (zero log
+  data loss, preserved topic UUIDs and consumer offsets), and run both
+  `compat/kafka-cli/run.py` and `compat/franz-go` against a live broker /
+  cluster.
 
 ---
 
@@ -1093,6 +1202,11 @@ Multi-Raft is implemented; no measured figures are claimed here.
   (up to client, network, or disk saturation), whereas the current single-log
   `ClusterServer` plateaus at a single broker's leader throughput regardless of
   cluster size.
+- **Eliminated write amplification via unified partition log:** Writing produced
+  `RecordBatch v2` payloads once directly into `<base>.log` (instead of once to
+  a separate Raft WAL and again to the partition segment) is expected to roughly
+  halve sequential disk write bandwidth per broker compared to a dual-log design
+  and eliminate the copy-on-commit CPU overhead.
 - **Per-broker multi-core scaling:** Lifting the `--shards 1` restriction in
   clustered mode is expected to allow each broker to saturate multiple CPU cores
   across its owned partition leaders for CRC-32C validation, TCP I/O, Raft
@@ -1107,19 +1221,18 @@ Multi-Raft is implemented; no measured figures are claimed here.
 - **Latency tradeoff (`acks=all` vs. `acks=1` vs. single-broker):**
   - Under `acks=all`, per-batch produce latency is expected to be higher than
     single-broker `RF=1` by at least one inter-broker network round-trip plus
-    follower `ShardRaftWal` persistence, while remaining lower than the current
-    single-log `ClusterServer` under multi-partition concurrency because
-    independent partition groups no longer serialize behind one global Raft log
-    and one `metadata.json` rewrite.
-  - Under `acks=1`, leader-local WAL acknowledgment is expected to keep latency
-    close to single-broker mode while still replicating asynchronously in the
-    background.
-- **Group-commit `fdatasync` amortization on real disks:** On real NVMe/SSD
-  storage (unlike `tmpfs`), batching all dirty groups on a shard into a single
-  `ShardRaftWal` `fdatasync` per poll turn is expected to reduce `fdatasync`
-  syscalls from proportional to the number of active partitions down to a
-  constant per shard turn, substantially improving `acks=all` throughput and
-  tail latency when many partitions receive concurrent writes.
+    follower persistence, while remaining lower than the current single-log
+    `ClusterServer` under multi-partition concurrency because independent
+    partition groups no longer serialize behind one global Raft log and one
+    `metadata.json` rewrite.
+  - Under `acks=1`, replying after the leader's local write is expected to keep
+    latency close to single-broker mode while still replicating asynchronously
+    in the background.
+- **Per-shard `fdatasync` batching on real disks:** On real NVMe/SSD storage
+  (unlike `tmpfs`), coalescing concurrent writes to each dirty partition into
+  one `fdatasync` per dirty partition per shard turn — plus one shared
+  `fdatasync` for `hard_state.log` across all groups on the shard — is expected
+  to reduce `fdatasync` overhead substantially under high client concurrency.
 - **Idle group overhead:** Coalesced heartbeats and quiescence are expected to
   keep idle CPU utilization and inter-broker packet rate nearly flat as topic
   and partition counts grow, rather than scaling linearly with partition count.
@@ -1131,83 +1244,83 @@ Multi-Raft is implemented; no measured figures are claimed here.
 
 ---
 
-## 14. Open questions for Travis
+## 14. Decisions
 
-1. **Partition storage architecture — Shared `ShardRaftWal` + `PartitionSegment`
-   vs. Unified Partition Log:**
-   This design proposes a per-shard `ShardRaftWal` (for single-`fdatasync` group
-   commit across all groups on a shard, keeping `PartitionSegment`'s contiguous
-   `RecordBatch v2` layout and zero-copy `sendfile` untouched) at the cost of
-   writing produced payload bytes twice sequentially (WAL + partition `.log`).
-   Should we start with `ShardRaftWal` + `PartitionSegment`, or invest upfront
-   in a Redpanda-style unified partition log (single write of payload bytes,
-   requiring Raft-to-Kafka offset translation or control-batch framing and
-   per-dirty-partition `fdatasync`)?
-2. **Consumer groups & committed offsets replication (`GroupCoordinator`):**
-   Should `GroupCoordinator` state and committed offsets be replicated through
-   Group 0 in the initial Multi-Raft release (simple, fits `multicore.md` where
-   Shard 0 owns `GroupCoordinator`), or should we implement Kafka's internal
-   `__consumer_offsets` topic as sharded partition Raft groups right away?
-3. **`acks=1` durability contract:**
-   Should `acks=1` acknowledge immediately after leader local WAL append (true
-   Kafka `acks=1` latency, accepting possible loss of un-replicated tail on
-   leader crash), or should `acks=1` wait for Raft quorum commit (stronger
-   durability at the cost of a follower RTT), or be governed by a broker config
-   toggle?
-4. **Controller quorum sizing (`--controller-peers`):**
-   For initial Multi-Raft, is keeping Group 0's voter set equal to all `--peers`
-   (targeting 3- or 5-broker clusters) sufficient, or should we introduce a
-   separate `--controller-peers` flag from Phase 1 for larger clusters?
-5. **Migration path from v1 single-log clusters:**
-   Is the offline `nomak migrate-multiraft` subcommand (stop cluster, convert
-   data dirs, restart on v2) acceptable, or is a live rolling upgrade from v1
-   single-log to v2 Multi-Raft needed?
-6. **Follower fetching (KIP-392 `preferred_read_replica`):**
-   Should `Fetch` remain leader-only initially (simplest, matches current
-   behavior), or should we plan rack-local follower fetches reading up to the
-   follower's committed `HW`?
-7. **Dynamic cluster membership (broker join / decommission):**
-   Should Phase 1–5 keep static `--peers` configuration for cluster boot (with
-   replica rebalancing moving partitions among configured brokers), or should
-   dynamic Group 0 broker addition/removal be pulled into the initial scope?
-8. **Idempotent producer sequence deduplication:**
-   Under Multi-Raft leader failovers, Kafka producers will retry in-flight
-   batches more frequently. Should per-partition `(producer_id, producer_epoch,
-   base_sequence)` duplicate/out-of-order tracking (`DuplicateSequenceNumber` /
-   `OutOfOrderSequenceNumber`) be bundled into the Multi-Raft milestone or
-   tracked separately?
+Approved design decisions governing this implementation:
+
+1. **Unified partition log (Redpanda-style, no double write):** The Raft log and
+   the partition log are the same log. Produced `RecordBatch v2` payloads are
+   written once directly into `<data_dir>/topics/<topic>/<partition>/<base>.log`,
+   with Raft index/term/control metadata stored alongside in `raft.idx` and
+   per-shard `HardState` batched in `shards/<s_id>/hard_state.log`. Per-shard
+   poll turns batch appends and issue at most one `fdatasync` per dirty
+   partition log per turn.
+2. **Consumer groups and committed offsets in Group 0:** `GroupCoordinator`
+   state and committed offsets remain replicated through the Group 0 metadata
+   Raft group on Shard 0 for now (rather than separate `__consumer_offsets`
+   partition Raft groups).
+3. **`acks=1` vs. `acks=all` semantics:** `acks=1` replies immediately after
+   the leader's local write (matching Kafka); `acks=all` (`-1`) waits for a Raft
+   majority quorum (and `min.insync.replicas` when configured above majority).
+   Consumers never read past `HW` (committed Raft index).
+4. **Explicit controller selection (`--controller-peers`):** Add a
+   `--controller-peers` CLI flag to choose which brokers from `--peers` run
+   Group 0 as voters (defaulting to all `--peers` when omitted; remaining peers
+   follow Group 0 as learners).
+5. **Offline migration (`nomak migrate-multiraft`):** Upgrading from the v1
+   single-log format uses an offline migration CLI subcommand; live rolling
+   v1-to-v2 upgrade is out of scope.
+6. **Follower reads (KIP-392) out of scope:** All `Fetch` and `ListOffsets`
+   requests are served by the partition leader; follower fetching comes later.
+7. **Static `--peers` membership:** Cluster membership is static via `--peers`;
+   dynamic broker join/leave is out of scope. Partition replica rebalancing
+   operates among the configured static peers.
+8. **Idempotent-producer deduplication out of scope:** Per-partition
+   `(producer_id, producer_epoch, base_sequence)` deduplication is deferred to
+   separate work.
 
 ---
 
 ## 15. Suggested Phased Implementation Plan
 
-Each phase is scoped to land cleanly on `main` with full `blood check`,
-`blood lint`, `blood test`, and `verify.spec` coverage before starting the next.
+Each phase is scoped to land cleanly with full `blood check`, `blood lint`,
+`blood test`, and `verify.spec` coverage before starting the next.
 
 ### Phase 1 — `pkg/raft` Multi-Raft Engine Foundations
 - Add `PreVote`, `TimeoutNow` leadership transfer, single-step `ConfChange`
   (voters + learners), `snapshot_index`/`snapshot_term` prefix compaction,
-  `InstallSnapshotReq`/`Resp`, bounded in-memory log tail with external log
-  reader interface, and lease/lag tracking to `nomak.raft.Node`.
+  `InstallSnapshotReq`/`Resp`, metadata-only/bounded log tail with external
+  payload reader support, and lease/lag tracking to `nomak.raft.Node`.
 - Implement `RPC_WIRE_VERSION = 2` (`PeerBatchFrame`: `CoalescedHeartbeatReq/Resp`,
   `RaftMessageBatch`, `PeerHello`, `LeaderStatusBatch`) in `pkg/raft/src/rpc.blood`.
 - Extend `pkg/raft/src/raft_spec_tests.blood` and add
   `pkg/raft/src/multiraft_spec_tests.blood` (`verify.spec` safety, liveness,
   `verify.breaks` mutants, and `verify.property`).
 
-### Phase 2 — Per-Shard `ShardRaftWal`, Storage Prefix Truncation, & `DeleteRecords`
-- Implement linear `ShardRaftWal` (multi-group batch append, single `fdatasync`,
-  torn-tail recovery, checkpointing, and segment recycling).
-- Extend `Partition` (`pkg/broker/src/partition.blood`) with `leader_epoch` in
-  `BatchIndexEntry`, deterministic prefix segment deletion (`advance_log_start_offset`),
-  deferred unlink for active `TxChunk.File` extents, and non-zero initial
-  segment opening after snapshot install.
+### Phase 2 — Unified Partition Log (`raft.idx`, `HW` vs. `LEO`, `hard_state.log`) & `DeleteRecords`
+- Extend `Partition` (`pkg/broker/src/partition.blood`) to serve directly as the
+  unified Raft + Kafka log:
+  - Per-partition `raft.idx` sidecar mapping `raft_index <-> (kafka_base_offset, kafka_next_offset, seg_base_offset, file_pos, byte_len)` and storing inline control entries,
+  - Separate `high_watermark` (`committed_next_offset`) vs. `next_offset` (`LEO`),
+    capping `Fetch` and `ListOffsets(LATEST)` strictly at `HW`,
+  - `leader_epoch` tracked in `BatchIndexEntry` for accurate `ListOffsets`,
+  - Conflict suffix truncation across both `raft.idx` and uncommitted
+    `.log`/`.index` tails, plus crash-atomic `.log` <-> `raft.idx` tail
+    reconciliation on open,
+  - Deterministic prefix segment deletion (`advance_log_start_offset`) with
+    deferred unlink for active `TxChunk.File` extents, and snapshot reset to
+    arbitrary `log_start_offset`.
+- Implement linear per-shard `HardStateLog` (`shards/<s_id>/hard_state.log`)
+  with batched `fdatasync` and compaction.
 - Add Kafka `DeleteRecords` (API key 21, v0–v2) to `pkg/protocol` and `Broker`.
 
-### Phase 3 — Group 0 Controller + Per-Partition Raft Groups (`--shards 1`)
-- Split `ClusterCommand` into `MetadataCommand` (Group 0) and `PartitionCommand`
-  (partition groups); replicate M5 admin and `GroupCoordinator` mutations
-  through Group 0; add Group 0 snapshots.
+### Phase 3 — Group 0 Controller (`--controller-peers`) + Per-Partition Raft Groups (`--shards 1`)
+- Add `--controller-peers` and `--rack` flags to `nomak.broker.Config` and
+  `app/src/main.blood`.
+- Split `ClusterCommand` into `MetadataCommand` (Group 0 under
+  `<data_dir>/meta/raft/` + snapshots) and `PartitionEntry` (per-partition
+  unified logs); replicate M5 admin and `GroupCoordinator` mutations through
+  Group 0.
 - Implement rack-aware replica placement, `PartitionRaftGroup` lifecycle,
   soft-state `LeaderStatusCache` propagation, accurate `MetadataResponse`
   (`leader_id`, `leader_epoch`, `replica_nodes`, `isr_nodes`, `offline_replicas`),
@@ -1215,23 +1328,26 @@ Each phase is scoped to land cleanly on `main` with full `blood check`,
   retention, and zero-copy `sendfile` `Fetch` inside `ClusterServer`.
 - Add `pkg/broker/src/multiraft_broker_spec_tests.blood` and expand
   `pkg/broker/src/cluster_tests.blood` with multi-leader, selective failover,
-  `min.insync.replicas`, and `DeleteRecords`/`InstallSnapshot` loopback tests.
+  `acks=all` durability across leader kill, `min.insync.replicas`,
+  `--controller-peers`, and `DeleteRecords`/`InstallSnapshot` loopback tests.
 
 ### Phase 4 — Thread-per-Core Composition (`--shards N` in Clustered Mode)
 - Lift `Config.validate()`'s `shards > 1` restriction in clustered mode.
-- Pin Group 0 to Shard 0 and partition Raft groups to
-  `owner_shard(topic_slot, partition_index, S)`, giving each shard its own
-  `ShardRaftWal`, `RaftOutConns`, and `LocalClusterRouteTable`.
+- Pin Group 0 to Shard 0 and partition Raft groups (and their linear unified
+  `Partition` handles) to `owner_shard(topic_slot, partition_index, S)`, giving
+  each shard its own `HardStateLog`, `dirty_partitions` `fdatasync` batching,
+  `RaftOutConns`, and `LocalClusterRouteTable`.
 - Wire cross-shard `PendingReq` pipelining and `ControlMsg` group
-  install/remove barriers, plus automatic startup WAL re-bucketing when
-  `--shards` changes across restarts.
+  install/remove barriers, plus automatic startup `hard_state.log` re-bucketing
+  when `--shards` changes across restarts.
 - Add multi-shard 3-node loopback integration tests.
 
-### Phase 5 — Rebalancing, Quiescence, Migration Tool, & Validation
+### Phase 5 — Rebalancing, Quiescence, Offline Migration Tool, & Validation
 - Implement Group 0's periodic preferred-leader balancer (`TimeoutNow`) and
-  4-stage replica reassignment state machine.
+  4-stage replica reassignment state machine (among static `--peers`).
 - Enable group quiescence with broker-level failure detector wakeup.
-- Implement `nomak migrate-multiraft` CLI and fail-closed v1 detection.
-- Run `compat/kafka-cli/run.py` and `compat/franz-go` against a live 3-broker
-  Multi-Raft cluster and add a multi-broker benchmark suite to `bench/` to test
-  the hypotheses in §13.
+- Implement `nomak migrate-multiraft` CLI and fail-closed v1 detection (reusing
+  existing partition `.log` segments in place).
+- Run full `blood check`, `blood lint`, `blood test`, `compat/kafka-cli/run.py`,
+  and `compat/franz-go` verification, plus multi-broker loopback tests for
+  leader rebalancing and migration.
