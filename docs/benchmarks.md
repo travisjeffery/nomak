@@ -645,6 +645,244 @@ first-start-to-last-finish span), median of 3, Nomak / Jocko / Kafka:
   Nomak is slightly behind Jocko (14,117,724 vs 14,879,319 at acks=1;
   13,625,322 vs 14,296,918 at acks=all).
 
+## Core-limited benchmark (2027-01-01, broker capped at 1, 2 and 4 cores)
+
+The multi-client runs above gave every broker a whole CCD (8 cores, 16
+threads), and the load generators were the busy side. This run instead caps
+the **broker** at 1, 2 or 4 physical cores and gives the load generators every
+other CPU, so the broker's core count is the variable and the clients have
+room to push it.
+
+### Method
+
+- **Broker caps (cpusets):** each cap is a set of physical cores on CCD 0
+  together with their SMT siblings, so a cap of N cores allows up to N x 200%
+  CPU (100% = one logical CPU):
+  - cap 1: CPUs `0,16`
+  - cap 2: CPUs `0-1,16-17`
+  - cap 4: CPUs `0-3,16-19`
+- **Load generators:** `--client-cpus rest` pins them to every online CPU
+  outside the broker cpuset: 30 logical CPUs at cap 1, 28 at cap 2, 24 at
+  cap 4.
+- **Runs:** 11 runs, all exited 0. At each cap: Nomak `--shards 1`, Jocko,
+  and Apache Kafka 4.0.2; plus Nomak `--shards 2` at cap 2 and
+  `--shards 4` at cap 4. There is no cap-1 sharded Nomak run, because one
+  core cannot show sharding.
+- **Workload:** same as the multi-client preset. N=8 stock Kafka 4.0.2 perf
+  clients, 16 partitions, RF=1, 6,000,000 records per producer at 100 B and
+  2,000,000 at 1024 B, 200,000 warmup records, `batch.size=16384`,
+  `compression.type=none`, linger left at the tool default. Produce and
+  consume, 100 B and 1024 B, acks=1 and acks=all, median of 3 repeats.
+- **CPU measurement:** broker and load-generator CPU come from cgroup
+  `cpu.stat`, sampled every 0.25 s. *avg* is usage over the whole run.
+  *peak* is the highest usage over any sliding window of at least 1 s, which
+  catches a broker that saturates during the steady part of a run even when
+  startup and shutdown pull the average down.
+- **Bound labels:**
+  - **broker-bound**: broker peak is near its ceiling. The ceiling is ~100%
+    for single-threaded Nomak `--shards 1`, and cap x 200% for everything
+    else (Jocko, Kafka, sharded Nomak).
+  - **client-bound**: broker peak is clearly under its ceiling. For Nomak and
+    Jocko the load generators are busy (avg ~1,600-2,100%).
+  - **latency-bound** (Kafka produce only): broker peak is under its ceiling,
+    but the load generators are not busy either (avg ~250-1,700%). Producers
+    sit in 180-1,100 ms average latency, the same pattern as the multi-client
+    section.
+- **Why this setup:** a first pass (v1) kept the load generators on the other
+  CCD only (16 logical CPUs). At cap 1 the broker reached only 36-60% CPU
+  while the load generators sat around 1,350%, so that pass measured the
+  clients, not the broker. v1 is not reported as scaling data. Giving the
+  load generators every remaining CPU is what let the cap-1 brokers reach
+  their ceilings on 1024 B produce.
+- **Host:** AMD Ryzen 9 7950X, 16 cores / 32 threads, 61 GiB RAM, tmpfs data
+  directories. Nomak built from `72cca10` plus the harness changes in this
+  PR (`results.json` records `72cca10...-dirty` for that reason). The
+  desktop was in normal use; 1-minute load average before cells was about
+  6-25, mostly the benchmark itself.
+- **Command shape:** `BENCH_CPUS=32 BENCH_MEM=40g python3 bench/run_multi.py --skip-build --broker-cpus <cpuset> --client-cpus rest --clients 8 --repeats 3 ...`
+
+### Results
+
+rec/s is the sum of per-client records/sec (same metric as the multi-client
+tables). Spread is (max - min) / median across the 3 repeats. CPU figures are
+medians of the 3 repeats.
+
+#### Core-limited Produce: 1024 B, acks=1
+
+| Cap | System | Median rec/s | Broker avg CPU% | Broker peak CPU% | Peak / ceiling | Load-gen CPU% (avg / peak) | Spread % | Bound |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | nomak-s1 | 1,744,087 | 77 | 96 | 96/100 | 1721 / 2790 | 2.8 | **broker-bound** |
+| 1 | jocko | 2,115,830 | 121 | 187 | 187/200 | 1796 / 2825 | 0.5 | **broker-bound** |
+| 1 | kafka | 422,919 | 75 | 129 | 129/200 | 414 / 2500 | 29.7 | latency-bound |
+| 2 | nomak-s1 | 1,778,160 | 74 | 96 | 96/100 | 1748 / 2743 | 0.3 | **broker-bound** |
+| 2 | nomak-s2 | 2,178,148 | 121 | 184 | 184/400 | 1756 / 2719 | 3.6 | client-bound |
+| 2 | jocko | 2,168,460 | 152 | 259 | 259/400 | 1763 / 2739 | 2.5 | client-bound |
+| 2 | kafka | 288,930 | 52 | 88 | 88/400 | 254 / 2414 | 171.3 | latency-bound |
+| 4 | nomak-s1 | 1,746,714 | 71 | 96 | 96/100 | 1679 / 2363 | 0.9 | **broker-bound** |
+| 4 | nomak-s4 | 2,148,765 | 186 | 322 | 322/800 | 1618 / 2354 | 1.9 | client-bound |
+| 4 | jocko | 2,107,463 | 153 | 285 | 285/800 | 1608 / 2347 | 0.7 | client-bound |
+| 4 | kafka | 396,336 | 79 | 158 | 158/800 | 364 / 2313 | 30.4 | latency-bound |
+
+#### Core-limited Produce: 1024 B, acks=all
+
+| Cap | System | Median rec/s | Broker avg CPU% | Broker peak CPU% | Peak / ceiling | Load-gen CPU% (avg / peak) | Spread % | Bound |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | nomak-s1 | 1,645,820 | 76 | 96 | 96/100 | 1753 / 2791 | 4.3 | **broker-bound** |
+| 1 | jocko | 2,005,026 | 119 | 187 | 187/200 | 1856 / 2860 | 1.7 | **broker-bound** |
+| 1 | kafka | 364,339 | 66 | 114 | 114/200 | 344 / 2463 | 19.3 | latency-bound |
+| 2 | nomak-s1 | 1,685,433 | 74 | 96 | 96/100 | 1745 / 2738 | 1.4 | **broker-bound** |
+| 2 | nomak-s2 | 2,079,654 | 120 | 184 | 184/400 | 1801 / 2762 | 0.9 | client-bound |
+| 2 | jocko | 2,088,912 | 141 | 252 | 252/400 | 1816 / 2732 | 4.6 | client-bound |
+| 2 | kafka | 314,018 | 63 | 96 | 96/400 | 321 / 2417 | 96.6 | latency-bound |
+| 4 | nomak-s1 | 1,676,027 | 71 | 96 | 96/100 | 1680 / 2369 | 1.1 | **broker-bound** |
+| 4 | nomak-s4 | 2,028,086 | 177 | 320 | 320/800 | 1673 / 2378 | 3.9 | client-bound |
+| 4 | jocko | 1,982,050 | 149 | 283 | 283/800 | 1681 / 2363 | 1.3 | client-bound |
+| 4 | kafka | 353,771 | 69 | 98 | 98/800 | 339 / 2095 | 36.3 | latency-bound |
+
+#### Core-limited Produce: 100 B, acks=1
+
+| Cap | System | Median rec/s | Broker avg CPU% | Broker peak CPU% | Peak / ceiling | Load-gen CPU% (avg / peak) | Spread % | Bound |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | nomak-s1 | 10,521,671 | 52 | 90 | 90/100 | 2041 / 2831 | 3.5 | client-bound (peak near ceiling) |
+| 1 | jocko | 9,988,343 | 74 | 160 | 160/200 | 2069 / 2753 | 2.6 | client-bound |
+| 1 | kafka | 4,126,735 | 113 | 160 | 160/200 | 1228 / 2650 | 20.4 | latency-bound |
+| 2 | nomak-s1 | 10,312,944 | 51 | 87 | 87/100 | 2015 / 2710 | 1.3 | client-bound (peak near ceiling) |
+| 2 | nomak-s2 | 10,303,416 | 80 | 156 | 156/400 | 2019 / 2733 | 0.8 | client-bound |
+| 2 | jocko | 10,143,979 | 76 | 160 | 160/400 | 2026 / 2687 | 5.4 | client-bound |
+| 2 | kafka | 4,935,499 | 128 | 228 | 228/400 | 1482 / 2512 | 26.0 | latency-bound |
+| 4 | nomak-s1 | 9,607,387 | 47 | 91 | 91/100 | 1817 / 2364 | 3.3 | client-bound (peak near ceiling) |
+| 4 | nomak-s4 | 9,838,448 | 98 | 226 | 226/800 | 1856 / 2343 | 1.1 | client-bound |
+| 4 | jocko | 9,895,653 | 72 | 159 | 159/800 | 1842 / 2357 | 3.0 | client-bound |
+| 4 | kafka | 6,102,238 | 165 | 277 | 277/800 | 1728 / 2295 | 35.7 | latency-bound |
+
+#### Core-limited Produce: 100 B, acks=all
+
+| Cap | System | Median rec/s | Broker avg CPU% | Broker peak CPU% | Peak / ceiling | Load-gen CPU% (avg / peak) | Spread % | Bound |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | nomak-s1 | 9,228,658 | 50 | 91 | 91/100 | 2138 / 2904 | 1.5 | client-bound (peak near ceiling) |
+| 1 | jocko | 9,075,194 | 72 | 168 | 168/200 | 2092 / 2828 | 5.7 | client-bound |
+| 1 | kafka | 2,425,854 | 58 | 87 | 87/200 | 819 / 2660 | 40.6 | latency-bound |
+| 2 | nomak-s1 | 9,049,396 | 50 | 91 | 91/100 | 2043 / 2758 | 1.1 | client-bound (peak near ceiling) |
+| 2 | nomak-s2 | 9,261,802 | 76 | 163 | 163/400 | 2029 / 2733 | 2.1 | client-bound |
+| 2 | jocko | 9,312,098 | 72 | 170 | 170/400 | 2061 / 2727 | 4.5 | client-bound |
+| 2 | kafka | 3,099,690 | 76 | 110 | 110/400 | 1055 / 2569 | 71.7 | latency-bound |
+| 4 | nomak-s1 | 8,596,477 | 45 | 92 | 92/100 | 1819 / 2371 | 0.4 | client-bound (peak near ceiling) |
+| 4 | nomak-s4 | 8,606,491 | 94 | 241 | 241/800 | 1855 / 2359 | 2.2 | client-bound |
+| 4 | jocko | 8,448,342 | 65 | 177 | 177/800 | 1852 / 2356 | 2.2 | client-bound |
+| 4 | kafka | 3,169,803 | 83 | 125 | 125/800 | 1044 / 2314 | 67.5 | latency-bound |
+
+#### Core-limited Consume: 1024 B, acks=1
+
+| Cap | System | Median rec/s | Broker avg CPU% | Broker peak CPU% | Peak / ceiling | Load-gen CPU% (avg / peak) | Spread % | Bound |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | nomak-s1 | 4,163,685 | 41 | 68 | 68/100 | 1368 / 2156 | 5.9 | client-bound |
+| 1 | jocko | 4,254,367 | 39 | 70 | 70/200 | 1256 / 2155 | 2.0 | client-bound |
+| 1 | kafka | 4,138,024 | 64 | 114 | 114/200 | 1398 / 2260 | 1.0 | client-bound |
+| 2 | nomak-s1 | 4,247,007 | 39 | 67 | 67/100 | 1357 / 2120 | 0.9 | client-bound |
+| 2 | nomak-s2 | 4,282,022 | 43 | 74 | 74/400 | 1345 / 2006 | 1.5 | client-bound |
+| 2 | jocko | 4,236,065 | 40 | 74 | 74/400 | 1267 / 2114 | 1.2 | client-bound |
+| 2 | kafka | 4,197,495 | 64 | 119 | 119/400 | 1508 / 2361 | 0.8 | client-bound |
+| 4 | nomak-s1 | 4,223,472 | 38 | 63 | 63/100 | 1309 / 1965 | 6.5 | client-bound |
+| 4 | nomak-s4 | 4,280,342 | 41 | 68 | 68/800 | 1357 / 1960 | 1.2 | client-bound |
+| 4 | jocko | 4,298,484 | 37 | 68 | 68/800 | 1230 / 1995 | 7.3 | client-bound |
+| 4 | kafka | 4,169,767 | 52 | 98 | 98/800 | 1464 / 2214 | 0.4 | client-bound |
+
+#### Core-limited Consume: 1024 B, acks=all
+
+| Cap | System | Median rec/s | Broker avg CPU% | Broker peak CPU% | Peak / ceiling | Load-gen CPU% (avg / peak) | Spread % | Bound |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | nomak-s1 | 3,836,011 | 40 | 66 | 66/100 | 1337 / 2241 | 2.8 | client-bound |
+| 1 | jocko | 4,246,755 | 41 | 73 | 73/200 | 1258 / 2081 | 0.9 | client-bound |
+| 1 | kafka | 4,180,400 | 66 | 126 | 126/200 | 1407 / 2291 | 2.4 | client-bound |
+| 2 | nomak-s1 | 4,229,800 | 39 | 67 | 67/100 | 1322 / 2362 | 0.6 | client-bound |
+| 2 | nomak-s2 | 4,179,751 | 43 | 72 | 72/400 | 1360 / 2193 | 3.4 | client-bound |
+| 2 | jocko | 4,207,644 | 42 | 76 | 76/400 | 1268 / 2209 | 0.1 | client-bound |
+| 2 | kafka | 4,152,127 | 67 | 123 | 123/400 | 1519 / 2366 | 2.8 | client-bound |
+| 4 | nomak-s1 | 4,317,045 | 34 | 61 | 61/100 | 1241 / 1968 | 3.4 | client-bound |
+| 4 | nomak-s4 | 4,188,409 | 41 | 69 | 69/800 | 1343 / 1975 | 3.7 | client-bound |
+| 4 | jocko | 4,147,886 | 38 | 68 | 68/800 | 1238 / 1969 | 3.6 | client-bound |
+| 4 | kafka | 4,228,524 | 55 | 106 | 106/800 | 1437 / 2143 | 1.5 | client-bound |
+
+#### Core-limited Consume: 100 B, acks=1
+
+| Cap | System | Median rec/s | Broker avg CPU% | Broker peak CPU% | Peak / ceiling | Load-gen CPU% (avg / peak) | Spread % | Bound |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | nomak-s1 | 18,619,110 | 16 | 30 | 30/100 | 1725 / 2443 | 5.5 | client-bound |
+| 1 | jocko | 19,025,449 | 16 | 35 | 35/200 | 1505 / 2379 | 1.1 | client-bound |
+| 1 | kafka | 18,177,565 | 54 | 113 | 113/200 | 1461 / 2487 | 38.5 | client-bound |
+| 2 | nomak-s1 | 18,439,257 | 15 | 29 | 29/100 | 1706 / 2368 | 3.7 | client-bound |
+| 2 | nomak-s2 | 18,617,350 | 16 | 30 | 30/400 | 1716 / 2461 | 3.7 | client-bound |
+| 2 | jocko | 18,890,300 | 15 | 32 | 32/400 | 1507 / 2452 | 3.0 | client-bound |
+| 2 | kafka | 18,479,617 | 47 | 89 | 89/400 | 1514 / 2482 | 36.8 | client-bound |
+| 4 | nomak-s1 | 18,109,680 | 14 | 27 | 27/100 | 1654 / 2239 | 6.1 | client-bound |
+| 4 | nomak-s4 | 17,904,929 | 15 | 28 | 28/800 | 1665 / 2249 | 2.5 | client-bound |
+| 4 | jocko | 18,624,863 | 14 | 30 | 30/800 | 1428 / 2233 | 1.1 | client-bound |
+| 4 | kafka | 17,742,239 | 39 | 80 | 80/800 | 1456 / 2323 | 32.9 | client-bound |
+
+#### Core-limited Consume: 100 B, acks=all
+
+| Cap | System | Median rec/s | Broker avg CPU% | Broker peak CPU% | Peak / ceiling | Load-gen CPU% (avg / peak) | Spread % | Bound |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | nomak-s1 | 18,673,284 | 16 | 31 | 31/100 | 1680 / 2434 | 2.3 | client-bound |
+| 1 | jocko | 18,790,074 | 16 | 33 | 33/200 | 1484 / 2406 | 0.6 | client-bound |
+| 1 | kafka | 18,402,204 | 27 | 59 | 59/200 | 1464 / 2405 | 3.5 | client-bound |
+| 2 | nomak-s1 | 18,464,836 | 15 | 30 | 30/100 | 1687 / 2403 | 2.8 | client-bound |
+| 2 | nomak-s2 | 19,280,824 | 16 | 32 | 32/400 | 1702 / 2416 | 4.7 | client-bound |
+| 2 | jocko | 19,229,278 | 15 | 32 | 32/400 | 1485 / 2408 | 0.7 | client-bound |
+| 2 | kafka | 19,470,310 | 26 | 54 | 54/400 | 1458 / 2455 | 2.7 | client-bound |
+| 4 | nomak-s1 | 18,405,571 | 14 | 27 | 27/100 | 1648 / 2246 | 2.8 | client-bound |
+| 4 | nomak-s4 | 18,378,068 | 15 | 28 | 28/800 | 1619 / 2219 | 6.2 | client-bound |
+| 4 | jocko | 18,237,277 | 13 | 27 | 27/800 | 1460 / 2269 | 1.9 | client-bound |
+| 4 | kafka | 18,243,689 | 22 | 47 | 47/800 | 1413 / 2315 | 2.0 | client-bound |
+
+### Read
+
+- **1024 B produce is the only workload where the broker cap binds, and only
+  at 1 core.** At cap 1, Nomak 1-shard peaks at 96% of its single thread and
+  Jocko at 187% of its 200% ceiling. Nomak 1-shard reaches 1,744,087 rec/s at
+  acks=1, 18% behind Jocko (2,115,830). At acks=all it is 1,645,820 vs
+  2,005,026 (18% behind). One Nomak thread does less 1024 B produce work per
+  core than Jocko spread over a core's two SMT threads.
+- **Sharding recovers that gap, then plateaus.** At cap 2, Nomak 2-shard does
+  2,178,148 rec/s at acks=1, **+22% over Nomak 1-shard** at the same cap
+  (1,778,160) and level with Jocko (2,168,460). At cap 4, Nomak 4-shard does
+  2,148,765, **+23% over 1-shard** (1,746,714) and 2% over Jocko (2,107,463).
+  acks=all shows the same shape: +23% over 1-shard at cap 2 and +21% at cap 4.
+- **The plateau is the Java clients, not the cores.** From cap 2 to cap 4,
+  Nomak 2/4-shard and Jocko stay at about 2.0-2.2M rec/s on 1024 B produce
+  while their broker peaks stay far under the ceiling (Nomak 4-shard 322% of
+  800%, Jocko 285% of 800%). Nomak 1-shard stays at ~1.75M at every cap with
+  its thread at 96%. So past 2 cores, more broker cores buy nothing on this
+  host with 8 stock Java producers; the producers top out around 2.1M rec/s.
+- **100 B produce does not scale with cores.** Nomak 1-shard, Nomak
+  2/4-shard and Jocko are all within about 10% of each other at every cap
+  (acks=1: 9.6-10.5M rec/s), and throughput drifts slightly down from cap 1 to
+  cap 4 as the load generators lose CPUs (30 -> 24). Nomak 1-shard's thread
+  peaks at 87-91%, close to its ceiling, but it matches the sharded runs and
+  producer latency stays at 3-7 ms (vs 75-100 ms on 1024 B), so the clients
+  set the rate. These rows are marked client-bound.
+- **Consume is client-bound everywhere.** Broker peaks are at most 74% for
+  Nomak and Jocko and 126% for Kafka, and no system changes with the cap.
+  All systems land within a few percent of each other, except one outlier:
+  Nomak 1-shard at cap 1, 1024 B, acks=all reads 3,836,011 rec/s, about 9%
+  under Jocko, while the same Nomak 1-shard at caps 2 and 4 is level with
+  Jocko. Treat that one cell as noise or a one-off, not a cap effect.
+- **Kafka produce is latency-bound at every cap** and its repeats vary by
+  19-171%, so its produce medians are rough. It does improve with cores on
+  100 B acks=1 (4.1M -> 4.9M -> 6.1M rec/s), still well behind Nomak and
+  Jocko.
+- **Which comparisons are valid:**
+  - Valid broker comparison: cap 1, 1024 B produce, where Nomak 1-shard and
+    Jocko are both at their CPU ceiling.
+  - Valid sharding comparison: Nomak 2/4-shard vs Nomak 1-shard at the same
+    cap on 1024 B produce. It shows sharding lifts the single-thread limit,
+    up to the client ceiling.
+  - Not a core-scaling measurement: cap 2 vs cap 4 for Nomak sharded, Jocko,
+    and every 100 B produce and consume row. Those are limited by the
+    clients, so they say nothing about how the brokers scale past 2 cores.
+    Measuring that needs faster or more efficient clients, or a second
+    machine on a faster link than 1 GbE.
+
 ## Interpretation
 
 - **Produce:** Nomak (Blood) leads both Jocko (Rust) and Apache Kafka 4.0.2

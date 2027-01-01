@@ -53,6 +53,50 @@ class RunMultiSpecAndArgsTest(unittest.TestCase):
         self.assertEqual(args_c.records, {100: 300_000, 1024: 100_000})
         self.assertEqual(args_c.repeats, 1)
 
+    def test_broker_cpus_restricts_broker_and_keeps_loadgen_separate(self):
+        ccds = rm.detect_ccds()
+        if len(ccds) < 2:
+            self.skipTest("needs two CCDs")
+        ap = rm.build_arg_parser()
+        one_core = f"{ccds[0][0]},{ccds[0][0] + 16}" if ccds[0][0] + 16 in ccds[0] else str(ccds[0][0])
+        b = rm.Bench(ap.parse_args(["--broker-cpus", one_core]))
+        self.assertEqual(b.broker_cpus, sorted(rm.parse_cpu_list(one_core)))
+        self.assertEqual(b.client_cpus, [c for g in ccds[1:] for c in g])
+        self.assertFalse(set(b.broker_cpus) & set(b.client_cpus))
+        # Default is unchanged: the whole first CCD.
+        self.assertEqual(rm.Bench(ap.parse_args([])).broker_cpus, ccds[0])
+        with self.assertRaises(SystemExit):
+            rm.Bench(ap.parse_args(["--broker-cpus", str(ccds[1][0])]))  # overlaps loadgen CCD
+        with self.assertRaises(SystemExit):
+            rm.Bench(ap.parse_args(["--broker-cpus", "9999"]))
+        with self.assertRaises(SystemExit):
+            rm.Bench(ap.parse_args(["--broker-cpus", one_core, "--no-pin"]))
+
+    def test_client_cpus_rest_and_explicit(self):
+        ccds = rm.detect_ccds()
+        if len(ccds) < 2:
+            self.skipTest("needs two CCDs")
+        online = sorted(c for g in ccds for c in g)
+        ap = rm.build_arg_parser()
+        one_core = f"{ccds[0][0]},{ccds[0][0] + 16}" if ccds[0][0] + 16 in ccds[0] else str(ccds[0][0])
+        b = rm.Bench(ap.parse_args(["--broker-cpus", one_core, "--client-cpus", "rest"]))
+        self.assertEqual(b.broker_cpus, sorted(rm.parse_cpu_list(one_core)))
+        self.assertEqual(b.client_cpus, sorted(set(online) - set(b.broker_cpus)))
+        self.assertFalse(set(b.broker_cpus) & set(b.client_cpus))
+        # Explicit disjoint client CPUs
+        b2 = rm.Bench(ap.parse_args(["--broker-cpus", str(ccds[0][0]), "--client-cpus", str(ccds[0][1])]))
+        self.assertEqual(b2.broker_cpus, [ccds[0][0]])
+        self.assertEqual(b2.client_cpus, [ccds[0][1]])
+        # Overlap rejected
+        with self.assertRaises(SystemExit):
+            rm.Bench(ap.parse_args(["--broker-cpus", one_core, "--client-cpus", one_core]))
+        # Invalid CPU rejected
+        with self.assertRaises(SystemExit):
+            rm.Bench(ap.parse_args(["--client-cpus", "9999"]))
+        # --no-pin rejected
+        with self.assertRaises(SystemExit):
+            rm.Bench(ap.parse_args(["--client-cpus", "rest", "--no-pin"]))
+
     def test_summarize_and_write_md_four_way_and_client_only(self):
         results = [
             {
@@ -93,6 +137,21 @@ class RunMultiSpecAndArgsTest(unittest.TestCase):
                 content = fh.read()
         self.assertIn("| produce | 1024 | 1 | 8 | nomak-multi | 1,800,000 | 1,550,000 | 110 | 1390 | - |", content)
         self.assertIn("| produce | 1024 | 1 | 8 | remote-nomak | 110,000 | 105,000 | - | 210 | - |", content)
+
+    def test_peak_cpu_pct_sliding_window(self):
+        # 1s idle startup, then 1s at 150% (1.5e6 usec over 1s), then 1s at 50%
+        samples = [
+            (0.0, 0, 0),
+            (0.5, 0, 500_000),
+            (1.0, 0, 1_000_000),
+            (1.5, 750_000, 1_500_000),
+            (2.0, 1_500_000, 2_000_000),
+            (2.5, 1_750_000, 2_250_000),
+            (3.0, 2_000_000, 2_500_000),
+        ]
+        self.assertAlmostEqual(rm.peak_cpu_pct(samples, 1, window_s=1.0), 150.0, places=3)
+        self.assertAlmostEqual(rm.peak_cpu_pct(samples, 2, window_s=1.0), 100.0, places=3)
+        self.assertIsNone(rm.peak_cpu_pct([(0.0, None, 0), (1.0, None, 100)], 1))
 
     def test_parse_cpu_list_and_client_outputs(self):
         self.assertEqual(rm.parse_cpu_list("0-3,8,10-11"), {0, 1, 2, 3, 8, 10, 11})
