@@ -55,9 +55,12 @@ pub struct Node {
 
 priv fn draw_election_timeout(mut rng: std.rand.Rng, cfg: Config, initial: bool) -> u64 {
     let span: u64 = cfg.election_timeout_max_ticks - cfg.election_timeout_min_ticks + 1
-    if initial && cfg.preferred_leader && span > 1 {
-        let half: u64 = span / 2
-        return cfg.election_timeout_min_ticks + rng.below(if half == 0 { 1 } else { half })
+    if initial && cfg.group_id != METADATA_GROUP_ID {
+        if cfg.preferred_leader {
+            let fast: u64 = cfg.election_timeout_min_ticks / 2
+            return if fast == 0 { 1 } else { fast }
+        }
+        return cfg.election_timeout_max_ticks + rng.below(span)
     }
     cfg.election_timeout_min_ticks + rng.below(span)
 }

@@ -27,7 +27,13 @@ pub const DEFAULT_RAFT_REQUEST_TIMEOUT_MS: u64 = 5_000
 /// Default delay in milliseconds before completing the initial rebalance of an empty consumer group.
 pub const DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: i32 = 0
 
-/// Default worker shard count (1 = single-reactor mode).
+/// Default replica lag timeout in milliseconds before removing a lagging follower from Kafka ISR.
+pub const DEFAULT_REPLICA_LAG_TIME_MAX_MS: u64 = 30_000
+
+/// Default periodic preferred-leader rebalance check interval in milliseconds.
+pub const DEFAULT_LEADER_REBALANCE_INTERVAL_MS: u64 = 30_000
+
+/// Default worker shard count (`1` = single-reactor mode).
 pub const DEFAULT_SHARDS: u64 = 1u64
 
 /// Maximum supported worker shard count.
@@ -48,10 +54,16 @@ pub struct Config {
     pub max_frame_size: u64 = nomak.protocol.DEFAULT_MAX_FRAME_SIZE
     pub storage: nomak.storage.Config = nomak.storage.Config.default()
     /// Optional TCP bind address for Raft peer-to-peer RPCs. Set together with `peers` to enable
-    /// multi-broker Raft cluster mode.
+    /// multi-broker Multi-Raft cluster mode.
     pub raft_listen_addr: Option<std.sys.SocketAddr> = .None
-    /// Cluster peer membership list (empty = single-broker mode; non-empty = Raft cluster mode).
+    /// Static cluster peer membership list (empty = single-broker mode; non-empty = Multi-Raft mode).
     pub peers: Vec<nomak.raft.PeerInfo> = []
+    /// Optional subset of broker IDs from `peers` that run Group 0 (metadata controller) as Raft
+    /// voters. When empty, all brokers in `peers` are Group 0 voters; any remaining peers follow
+    /// Group 0 as non-voting learners.
+    pub controller_peers: Vec<i32> = []
+    /// Optional rack tag for rack-aware replica placement and `MetadataBroker.rack`.
+    pub rack: Option<str> = .None
     pub raft_tick_interval_ms: u64 = nomak.raft.DEFAULT_TICK_INTERVAL_MS
     pub raft_election_min_ticks: u64 = nomak.raft.DEFAULT_ELECTION_TIMEOUT_MIN_TICKS
     pub raft_election_max_ticks: u64 = nomak.raft.DEFAULT_ELECTION_TIMEOUT_MAX_TICKS
@@ -59,7 +71,11 @@ pub struct Config {
     pub raft_request_timeout_ms: u64 = DEFAULT_RAFT_REQUEST_TIMEOUT_MS
     /// Initial rebalance delay in milliseconds for classic consumer groups transitioning out of `Empty`.
     pub group_initial_rebalance_delay_ms: i32 = DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS
-    /// Number of thread-per-core broker reactor shards (`1` = single-threaded reactor).
+    /// Idle ticks before a caught-up partition Raft group enters quiescence (`0` = disabled).
+    pub raft_quiesce_ticks: u64 = 0
+    pub replica_lag_time_max_ms: u64 = DEFAULT_REPLICA_LAG_TIME_MAX_MS
+    pub leader_rebalance_interval_ms: u64 = DEFAULT_LEADER_REBALANCE_INTERVAL_MS
+    /// Number of thread-per-core broker reactor shards (`1` = single-reactor mode).
     pub shards: u64 = DEFAULT_SHARDS
 }
 
@@ -115,6 +131,14 @@ pub fn Config.with_peers(c: Config, peers: Vec<nomak.raft.PeerInfo>) -> Config {
     Config { peers: peers.clone(), ..c.clone() }
 }
 
+pub fn Config.with_controller_peers(c: Config, controller_peers: Vec<i32>) -> Config {
+    Config { controller_peers: controller_peers.clone(), ..c.clone() }
+}
+
+pub fn Config.with_rack(c: Config, rack: Option<str>) -> Config {
+    Config { rack: rack.clone(), ..c.clone() }
+}
+
 pub fn Config.with_raft_tick_interval_ms(c: Config, raft_tick_interval_ms: u64) -> Config {
     Config { raft_tick_interval_ms, ..c.clone() }
 }
@@ -139,6 +163,18 @@ pub fn Config.with_group_initial_rebalance_delay_ms(c: Config, group_initial_reb
     Config { group_initial_rebalance_delay_ms, ..c.clone() }
 }
 
+pub fn Config.with_raft_quiesce_ticks(c: Config, raft_quiesce_ticks: u64) -> Config {
+    Config { raft_quiesce_ticks, ..c.clone() }
+}
+
+pub fn Config.with_replica_lag_time_max_ms(c: Config, replica_lag_time_max_ms: u64) -> Config {
+    Config { replica_lag_time_max_ms, ..c.clone() }
+}
+
+pub fn Config.with_leader_rebalance_interval_ms(c: Config, leader_rebalance_interval_ms: u64) -> Config {
+    Config { leader_rebalance_interval_ms, ..c.clone() }
+}
+
 pub fn Config.with_shards(c: Config, shards: u64) -> Config {
     Config { shards, ..c.clone() }
 }
@@ -148,14 +184,38 @@ pub fn Config.is_clustered(c: Config) -> bool {
     !c.peers.is_empty() || c.raft_listen_addr is .Some(_)
 }
 
-/// Builds the nested [[nomak.raft.Config]] for this broker.
+/// Splits `c.peers` into Group 0 voting peers and non-voting learner broker IDs based on
+/// `c.controller_peers` (when empty, all peers are Group 0 voters).
+pub fn Config.controller_group_membership(c: Config) -> (Vec<nomak.raft.PeerInfo>, Vec<i32>) {
+    if c.controller_peers.is_empty() {
+        return (c.peers.clone(), [])
+    }
+    let voters: Vec<nomak.raft.PeerInfo> = []
+    let learners: Vec<i32> = []
+    for i in 0..c.peers.len() {
+        let p: nomak.raft.PeerInfo = c.peers[i]
+        if c.controller_peers.contains(p.node_id) {
+            voters.push(p.clone())
+        } else {
+            learners.push(p.node_id)
+        }
+    }
+    learners.sort()
+    (voters, learners)
+}
+
+/// Builds the nested [[nomak.raft.Config]] for Group 0 (metadata controller).
 pub fn Config.raft_config(c: Config) -> nomak.raft.Config {
+    let (voters, learners) = c.controller_group_membership()
     nomak.raft.Config.default()
+        .with_group_id(nomak.raft.METADATA_GROUP_ID)
         .with_node_id(c.broker_id)
-        .with_peers(c.peers)
+        .with_peers(voters)
+        .with_learners(learners)
         .with_tick_interval_ms(c.raft_tick_interval_ms)
         .with_election_timeout_ticks(c.raft_election_min_ticks, c.raft_election_max_ticks)
         .with_heartbeat_interval_ticks(c.raft_heartbeat_ticks)
+        .with_pre_vote(true)
         .with_storage(c.storage)
 }
 
@@ -168,7 +228,7 @@ pub fn Config.effective_advertised_port(c: Config) -> i32 {
     }
 }
 
-/// Validates all broker configuration fields and nested storage configuration.
+/// Validates all broker configuration fields and nested storage/Raft configuration.
 pub fn Config.validate(c: Config) fails { Error } {
     if c.broker_id < 0 {
         fail Error.InvalidConfig { reason: "broker_id must be non-negative" }
@@ -202,24 +262,30 @@ pub fn Config.validate(c: Config) fails { Error } {
     } catch {
         e => fail wrap_storage(e)
     }
+    if !c.controller_peers.is_empty() && !c.is_clustered() {
+        fail Error.InvalidConfig { reason: "controller_peers requires clustered mode (--peers and --raft-listen)" }
+    }
     if c.is_clustered() {
-        if c.shards > 1 {
-            fail Error.InvalidConfig { reason: "shards > 1 is not supported in clustered Raft mode" }
-        }
         if c.raft_listen_addr is .None {
             fail Error.InvalidConfig { reason: "raft_listen_addr is required when peers are configured" }
         }
         if c.raft_request_timeout_ms == 0 {
             fail Error.InvalidConfig { reason: "raft_request_timeout_ms must be > 0" }
         }
-        let rcfg: nomak.raft.Config = c.raft_config()
-        try {
-            rcfg.validate()?
-        } catch {
-            e => fail wrap_raft(e)
-        }
+        let peer_id_set: Set<i32> = Set.new()
+        let has_self: bool = false
         for i in 0..c.peers.len() {
             let p: nomak.raft.PeerInfo = c.peers[i]
+            if p.node_id < 0 {
+                fail Error.InvalidConfig { reason: "peer node_id must be non-negative" }
+            }
+            if peer_id_set.contains(p.node_id) {
+                fail Error.InvalidConfig { reason: "duplicate peer node_id ${p.node_id}" }
+            }
+            let _ = peer_id_set.insert(p.node_id)
+            if p.node_id == c.broker_id {
+                has_self = true
+            }
             let parsed_res: Result<std.sys.SocketAddr, std.Malformed> = try {
                 .Ok(std.sys.SocketAddr.parse(p.raft_addr)?)
             } catch {
@@ -231,6 +297,28 @@ pub fn Config.validate(c: Config) fails { Error } {
             if p.client_host.is_empty() || p.client_port < 0 || p.client_port > 65535 {
                 fail Error.InvalidConfig { reason: "invalid peer client endpoint for node ${p.node_id}" }
             }
+        }
+        if !c.peers.is_empty() && !has_self {
+            fail Error.InvalidConfig { reason: "peers list must include self broker_id ${c.broker_id}" }
+        }
+        if !c.controller_peers.is_empty() {
+            let seen_ctrl: Set<i32> = Set.new()
+            for i in 0..c.controller_peers.len() {
+                let cid: i32 = c.controller_peers[i]
+                if seen_ctrl.contains(cid) {
+                    fail Error.InvalidConfig { reason: "duplicate controller_peer id $cid" }
+                }
+                if !peer_id_set.contains(cid) {
+                    fail Error.InvalidConfig { reason: "controller_peer id $cid is not in --peers" }
+                }
+                let _ = seen_ctrl.insert(cid)
+            }
+        }
+        let rcfg: nomak.raft.Config = c.raft_config()
+        try {
+            rcfg.validate()?
+        } catch {
+            e => fail wrap_raft(e)
         }
     }
 }

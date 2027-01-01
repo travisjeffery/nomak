@@ -1,0 +1,886 @@
+namespace nomak.broker
+
+/// Looks up a topic index inside `meta.topics` by name.
+pub fn meta_find_topic_by_name(meta: MetadataSnapshot, name: str) -> Option<u64> {
+    for i in 0..meta.topics.len() {
+        if meta.topics[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Looks up a topic index inside `meta.topics` by UUID.
+pub fn meta_find_topic_by_id(meta: MetadataSnapshot, tid: nomak.protocol.Uuid) -> Option<u64> {
+    let hex: str = uuid_to_hex(tid)
+    for i in 0..meta.topics.len() {
+        if meta.topics[i].topic_id_hex == hex {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Looks up a `PartitionSpec` for `(topic_name, partition_index)`.
+pub fn meta_find_partition_spec(meta: MetadataSnapshot, topic: str, partition: i32) -> Option<(u64, PartitionSpec)> {
+    let .Some(t_idx) = meta_find_topic_by_name(meta, topic) else {
+        return .None
+    }
+    if partition < 0 || partition.to_u64() >= meta.topics[t_idx].partitions.len() {
+        return .None
+    }
+    .Some((t_idx, meta.topics[t_idx].partitions[partition.to_u64()].clone()))
+}
+
+/// Computes current preferred-leader counts per broker across all topics in `meta`.
+pub fn meta_preferred_leader_counts(meta: MetadataSnapshot) -> Map<i32, u64> {
+    let counts: Map<i32, u64> = Map.new()
+    for ti in 0..meta.topics.len() {
+        for pi in 0..meta.topics[ti].partitions.len() {
+            let pref: i32 = meta.topics[ti].partitions[pi].preferred_leader
+            let cur: u64 = counts.lookup(pref) ?? 0
+            counts.insert(pref, cur + 1)
+        }
+    }
+    counts
+}
+
+/// Parses an integer topic config entry (`min.insync.replicas`, `retention.ms`, `retention.bytes`)
+/// from `TopicMeta.configs`, returning `default_val` if absent or malformed.
+pub fn topic_config_i64(t: TopicMeta, key: str, default_val: i64) -> i64 {
+    for i in 0..t.configs.len() {
+        if t.configs[i].name == key {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(t.configs[i].value)?)
+            } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if parsed is .Some(v) {
+                return v
+            }
+        }
+    }
+    default_val
+}
+
+pub fn topic_min_isr(meta: MetadataSnapshot, topic: str) -> i32 {
+    let .Some(ti) = meta_find_topic_by_name(meta, topic) else {
+        return 1
+    }
+    let v: i64 = topic_config_i64(meta.topics[ti], "min.insync.replicas", 1)
+    if v < 1 { 1 } else if v > 1000 { 1000 } else { v.to_i32() }
+}
+
+pub fn topic_retention_settings(meta: MetadataSnapshot, topic: str) -> (i64, i64) {
+    let .Some(ti) = meta_find_topic_by_name(meta, topic) else {
+        return (604_800_000, -1)
+    }
+    let ret_ms: i64 = topic_config_i64(meta.topics[ti], "retention.ms", 604_800_000)
+    let ret_bytes: i64 = topic_config_i64(meta.topics[ti], "retention.bytes", -1)
+    (ret_ms, ret_bytes)
+}
+
+/// Finds the index of a local `PartitionRaftGroup` by `group_id`.
+pub fn find_part_group_by_id(groups: Vec<PartitionRaftGroup>, group_id: u64) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].group_id == group_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds the index of a local `PartitionRaftGroup` by `(topic, partition_index)`.
+pub fn find_part_group_by_tp(groups: Vec<PartitionRaftGroup>, topic: str, partition: i32) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].partition_index == partition && groups[i].topic == topic {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds the index of a local `PartitionRaftGroup` by `(topic_id, partition_index)`.
+pub fn find_part_group_by_tid(groups: Vec<PartitionRaftGroup>, tid: nomak.protocol.Uuid, partition: i32) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].partition_index == partition && groups[i].topic_id == tid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Builds a `MetadataTopic` entry using Group 0's `TopicMeta` + live `LeaderStatusCache` + local
+/// `PartitionRaftGroup` state (preferring exact local leader/term/ISR when hosted locally).
+priv fn build_multiraft_metadata_topic(
+    t: TopicMeta,
+    meta: MetadataSnapshot,
+    groups: Vec<PartitionRaftGroup>,
+    leader_cache: LeaderStatusCache,
+    max_lag_ticks: u64,
+) -> nomak.protocol.MetadataTopic {
+    let tid_res: Result<nomak.protocol.Uuid, Error> = try {
+        .Ok(uuid_from_hex(t.topic_id_hex, "meta")?)
+    } catch {
+        Error.CorruptMetadata { .. } => .Err(Error.CorruptMetadata { path: "meta", reason: "invalid uuid" })
+        e => .Err(e)
+    }
+    let tid: nomak.protocol.Uuid = match tid_res {
+        .Ok(u) => u
+        .Err(_) => topic_uuid(t.name)
+    }
+    let parts: Vec<nomak.protocol.MetadataPartition> = Vec.with_capacity<nomak.protocol.MetadataPartition>(t.partitions.len())
+    for p in 0..t.partitions.len() {
+        let spec: PartitionSpec = t.partitions[p]
+        let lid: i32 = -1
+        let lepoch: i32 = 0
+        let isr: Vec<i32> = spec.replicas.clone()
+
+        // Prefer local group state if we are currently leader of this partition group,
+        // else fall back to soft-state `LeaderStatusCache`, else local follower's known leader.
+        let got_local_leader: bool = false
+        if find_part_group_by_id(groups, spec.group_id) is .Some(gidx) {
+            if groups[gidx].node.is_leader() {
+                lid = groups[gidx].node.id()
+                lepoch = groups[gidx].leader_epoch()
+                isr = groups[gidx].node.in_sync_voters(max_lag_ticks, 1_000_000)
+                got_local_leader = true
+            } else if groups[gidx].node.leader_id() is .Some(l) {
+                lid = l
+                lepoch = groups[gidx].leader_epoch()
+            }
+        }
+        if !got_local_leader {
+            if leader_cache.get(spec.group_id) is .Some(st) {
+                if st.leader_term.to_i32() >= lepoch && st.leader_id >= 0 {
+                    lid = st.leader_id
+                    lepoch = st.leader_term.to_i32()
+                    if !st.isr_nodes.is_empty() {
+                        isr = st.isr_nodes.clone()
+                    }
+                }
+            }
+        }
+
+        let offline: Vec<i32> = []
+        for r in 0..spec.replicas.len() {
+            if meta.fenced_brokers.contains(spec.replicas[r]) {
+                offline.push(spec.replicas[r])
+            }
+        }
+        let err_code: i16 = if lid >= 0 {
+            nomak.protocol.ErrorCode.None.code()
+        } else {
+            nomak.protocol.ErrorCode.LeaderNotAvailable.code()
+        }
+        parts.push(nomak.protocol.MetadataPartition {
+            error_code: err_code,
+            partition_index: spec.partition_index,
+            leader_id: lid,
+            leader_epoch: lepoch,
+            replica_nodes: spec.replicas.clone(),
+            isr_nodes: isr,
+            offline_replicas: offline,
+        })
+    }
+    nomak.protocol.MetadataTopic {
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        name: .Some(t.name.clone()),
+        topic_id: tid,
+        is_internal: false,
+        partitions: parts,
+    }
+}
+
+/// Handles `MetadataRequest` (v0–v12) on ANY broker in Multi-Raft mode using Group 0 metadata +
+/// soft-state `LeaderStatusCache` + local `PartitionRaftGroup` leadership/ISR.
+pub fn handle_multiraft_metadata(
+    config: Config,
+    meta: MetadataSnapshot,
+    groups: Vec<PartitionRaftGroup>,
+    leader_cache: LeaderStatusCache,
+    cluster_brokers: Vec<nomak.protocol.MetadataBroker>,
+    controller_id: Option<i32>,
+    req: nomak.protocol.MetadataRequest,
+    version: i16,
+    max_lag_ticks: u64,
+) -> nomak.protocol.MetadataResponse {
+    let topics_out: Vec<nomak.protocol.MetadataTopic> = []
+    let list_all: bool = match req.topics {
+        .None => true
+        .Some(ts) => version == 0 && ts.is_empty()
+    }
+    if list_all {
+        let names: Vec<str> = Vec.with_capacity<str>(meta.topics.len())
+        for i in 0..meta.topics.len() {
+            names.push(meta.topics[i].name.clone())
+        }
+        names.sort()
+        for i in 0..names.len() {
+            if meta_find_topic_by_name(meta, names[i]) is .Some(ti) {
+                topics_out.push(build_multiraft_metadata_topic(
+                    meta.topics[ti],
+                    meta,
+                    groups,
+                    leader_cache,
+                    max_lag_ticks,
+                ))
+            }
+        }
+    } else if req.topics is .Some(requested) {
+        for i in 0..requested.len() {
+            let sel: nomak.protocol.MetadataRequestTopic = requested[i]
+            match sel.name {
+                .Some(name) => {
+                    if !is_valid_topic_name(name) {
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.InvalidTopicException.code(),
+                            name: .Some(name.clone()),
+                            topic_id: nomak.protocol.Uuid.zero(),
+                        })
+                    } else if meta_find_topic_by_name(meta, name) is .Some(ti) {
+                        topics_out.push(build_multiraft_metadata_topic(
+                            meta.topics[ti],
+                            meta,
+                            groups,
+                            leader_cache,
+                            max_lag_ticks,
+                        ))
+                    } else {
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                            name: .Some(name.clone()),
+                            topic_id: nomak.protocol.Uuid.zero(),
+                        })
+                    }
+                }
+                .None => {
+                    if meta_find_topic_by_id(meta, sel.topic_id) is .Some(ti) {
+                        topics_out.push(build_multiraft_metadata_topic(
+                            meta.topics[ti],
+                            meta,
+                            groups,
+                            leader_cache,
+                            max_lag_ticks,
+                        ))
+                    } else {
+                        let missing_name: Option<str> = if version >= 12 { .None } else { .Some("") }
+                        topics_out.push(nomak.protocol.MetadataTopic {
+                            error_code: nomak.protocol.ErrorCode.UnknownTopicId.code(),
+                            name: missing_name,
+                            topic_id: sel.topic_id,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    nomak.protocol.MetadataResponse {
+        throttle_time_ms: 0,
+        brokers: cluster_brokers.clone(),
+        cluster_id: .Some(config.cluster_id.clone()),
+        controller_id: controller_id ?? -1,
+        topics: topics_out,
+    }
+}
+
+/// Validates a `CreatableTopic` request in Multi-Raft mode and produces concrete `PartitionSpec`s.
+pub fn plan_create_topic_multiraft(
+    config: Config,
+    meta: MetadataSnapshot,
+    peers: Vec<nomak.raft.PeerInfo>,
+    spec: nomak.protocol.CreatableTopic,
+    first_group_id: u64,
+    extra_leader_counts: Map<i32, u64>,
+) -> Result<(Vec<PartitionSpec>, i16), (nomak.protocol.ErrorCode, str)> {
+    if !is_valid_topic_name(spec.name) {
+        return .Err((nomak.protocol.ErrorCode.InvalidTopicException, "invalid topic name"))
+    }
+    if meta_find_topic_by_name(meta, spec.name) is .Some(_) {
+        return .Err((nomak.protocol.ErrorCode.TopicAlreadyExists, "topic already exists"))
+    }
+    let member_ids: Vec<i32> = Vec.with_capacity<i32>(peers.len())
+    for i in 0..peers.len() {
+        member_ids.push(peers[i].node_id)
+    }
+    let cluster_size: i16 = member_ids.len().to_i16()
+
+    if !spec.assignments.is_empty() {
+        let count: i32 = spec.assignments.len().to_i32()
+        if count > MAX_PARTITIONS_PER_TOPIC {
+            return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "too many partitions in assignment"))
+        }
+        let by_idx: Map<i32, Vec<i32>> = Map.new()
+        let first_rf: i16 = 0i16
+        for i in 0..spec.assignments.len() {
+            let a: nomak.protocol.CreatableReplicaAssignment = spec.assignments[i]
+            if a.partition_index < 0 || a.partition_index >= count || by_idx.contains(a.partition_index) {
+                return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "invalid partition index in replica assignment"))
+            }
+            if a.broker_ids.is_empty() {
+                return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "replica assignment must list at least one broker"))
+            }
+            let seen_b: Set<i32> = Set.new()
+            for j in 0..a.broker_ids.len() {
+                let bid: i32 = a.broker_ids[j]
+                if !member_ids.contains(bid) || seen_b.contains(bid) {
+                    return .Err((nomak.protocol.ErrorCode.InvalidReplicaAssignment, "invalid or duplicate broker id in replica assignment"))
+                }
+                let _ = seen_b.insert(bid)
+            }
+            if i == 0 {
+                first_rf = a.broker_ids.len().to_i16()
+            }
+            by_idx.insert(a.partition_index, a.broker_ids.clone())
+        }
+        let pspecs: Vec<PartitionSpec> = Vec.with_capacity<PartitionSpec>(count.to_u64())
+        for p in 0..count {
+            let reps: Vec<i32> = by_idx.lookup(p) ?? []
+            pspecs.push(PartitionSpec {
+                partition_index: p,
+                group_id: first_group_id + p.to_u64(),
+                replicas: reps.clone(),
+                preferred_leader: reps[0],
+                assignment_epoch: 1,
+            })
+        }
+        return .Ok((pspecs, first_rf))
+    }
+
+    let num_parts: i32 = if spec.num_partitions == -1 {
+        config.default_partitions
+    } else {
+        spec.num_partitions
+    }
+    if num_parts < 1 || num_parts > MAX_PARTITIONS_PER_TOPIC {
+        return .Err((nomak.protocol.ErrorCode.InvalidPartitions, "num_partitions must be between 1 and $MAX_PARTITIONS_PER_TOPIC"))
+    }
+    let rf: i16 = if spec.replication_factor == -1i16 { cluster_size } else { spec.replication_factor }
+    if rf < 1i16 || rf > cluster_size {
+        return .Err((nomak.protocol.ErrorCode.InvalidReplicationFactor, "replication_factor must be between 1 and $cluster_size"))
+    }
+    let pspecs: Vec<PartitionSpec> = assign_partition_specs(
+        peers,
+        meta.fenced_brokers,
+        extra_leader_counts,
+        topic_uuid(spec.name),
+        0,
+        num_parts,
+        rf,
+        first_group_id,
+    )
+    if pspecs.len() != num_parts.to_u64() {
+        return .Err((nomak.protocol.ErrorCode.InvalidReplicationFactor, "not enough live brokers for replication_factor $rf"))
+    }
+    .Ok((pspecs, rf))
+}
+
+/// Handles `FetchRequest` (v4–v13) per-partition in Multi-Raft mode:
+/// - Serves partitions led locally (with active leader lease) strictly up to `HW`.
+/// - Enforces `current_leader_epoch` fencing (`FencedLeaderEpoch` / `UnknownLeaderEpoch`).
+/// - Returns `NotLeaderOrFollower` (6) for partitions led by other brokers.
+pub fn handle_multiraft_fetch(
+    meta: MetadataSnapshot,
+    groups: Vec<PartitionRaftGroup>,
+    req: nomak.protocol.FetchRequest,
+    version: i16,
+    lease_ticks: u64,
+) -> nomak.protocol.FetchResponse needs { std.sys.Fs } {
+    let default_resp_cap: u64 = 52_428_800
+    let remaining_resp_bytes: u64 = if req.max_bytes > 0 { req.max_bytes.to_u64() } else { default_resp_cap }
+    let topic_resps: Vec<nomak.protocol.FetchTopicResponse> = Vec.with_capacity<nomak.protocol.FetchTopicResponse>(req.topics.len())
+
+    for i in 0..req.topics.len() {
+        let ft: nomak.protocol.FetchTopic = req.topics[i]
+        let resolved: Option<u64> = if version >= 13 {
+            meta_find_topic_by_id(meta, ft.topic_id)
+        } else {
+            meta_find_topic_by_name(meta, ft.topic)
+        }
+        let missing_err: nomak.protocol.ErrorCode = if version >= 13 {
+            nomak.protocol.ErrorCode.UnknownTopicId
+        } else {
+            nomak.protocol.ErrorCode.UnknownTopicOrPartition
+        }
+
+        let part_resps: Vec<nomak.protocol.FetchPartitionResponse> = Vec.with_capacity<nomak.protocol.FetchPartitionResponse>(ft.partitions.len())
+        for j in 0..ft.partitions.len() {
+            let fp: nomak.protocol.FetchPartition = ft.partitions[j]
+            let .Some(t_idx) = resolved else {
+                part_resps.push(nomak.protocol.FetchPartitionResponse {
+                    partition_index: fp.partition,
+                    error_code: missing_err.code(),
+                    high_watermark: -1,
+                    last_stable_offset: -1,
+                    log_start_offset: -1,
+                    aborted_transactions: .None,
+                    preferred_read_replica: -1,
+                    records: .None,
+                })
+                continue
+            }
+            if fp.partition < 0 || fp.partition.to_u64() >= meta.topics[t_idx].partitions.len() {
+                part_resps.push(nomak.protocol.FetchPartitionResponse {
+                    partition_index: fp.partition,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    high_watermark: -1,
+                    last_stable_offset: -1,
+                    log_start_offset: -1,
+                    aborted_transactions: .None,
+                    preferred_read_replica: -1,
+                    records: .None,
+                })
+                continue
+            }
+            let pspec: PartitionSpec = meta.topics[t_idx].partitions[fp.partition.to_u64()]
+            let .Some(gidx) = find_part_group_by_id(groups, pspec.group_id) else {
+                part_resps.push(nomak.protocol.FetchPartitionResponse {
+                    partition_index: fp.partition,
+                    error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                    high_watermark: -1,
+                    last_stable_offset: -1,
+                    log_start_offset: -1,
+                    aborted_transactions: .None,
+                    preferred_read_replica: -1,
+                    records: .None,
+                })
+                continue
+            }
+            let lease_ok: bool = groups[gidx].node.tick_count() <= lease_ticks
+                || groups[gidx].node.has_quorum_lease(lease_ticks)
+            if !groups[gidx].node.is_leader() || !lease_ok {
+                part_resps.push(nomak.protocol.FetchPartitionResponse {
+                    partition_index: fp.partition,
+                    error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                    high_watermark: -1,
+                    last_stable_offset: -1,
+                    log_start_offset: -1,
+                    aborted_transactions: .None,
+                    preferred_read_replica: -1,
+                    records: .None,
+                })
+                continue
+            }
+            let cur_epoch: i32 = groups[gidx].leader_epoch()
+            if fp.current_leader_epoch >= 0 {
+                if fp.current_leader_epoch < cur_epoch {
+                    part_resps.push(nomak.protocol.FetchPartitionResponse {
+                        partition_index: fp.partition,
+                        error_code: nomak.protocol.ErrorCode.FencedLeaderEpoch.code(),
+                        high_watermark: -1,
+                        last_stable_offset: -1,
+                        log_start_offset: -1,
+                        aborted_transactions: .None,
+                        preferred_read_replica: -1,
+                        records: .None,
+                    })
+                    continue
+                }
+                if fp.current_leader_epoch > cur_epoch {
+                    part_resps.push(nomak.protocol.FetchPartitionResponse {
+                        partition_index: fp.partition,
+                        error_code: nomak.protocol.ErrorCode.UnknownLeaderEpoch.code(),
+                        high_watermark: -1,
+                        last_stable_offset: -1,
+                        log_start_offset: -1,
+                        aborted_transactions: .None,
+                        preferred_read_replica: -1,
+                        records: .None,
+                    })
+                    continue
+                }
+            }
+
+            let part_cap: u64 = if fp.partition_max_bytes > 0 { fp.partition_max_bytes.to_u64() } else { 0 }
+            let eff_cap: u64 = if part_cap < remaining_resp_bytes { part_cap } else { remaining_resp_bytes }
+            let outcome: PartitionFetchOutcome = groups[gidx].partition.fetch_batches(fp.fetch_offset, eff_cap)
+            let sent_len: u64 = match outcome.records {
+                .Some(bs) => bs.len()
+                .None => 0
+            }
+            if sent_len >= remaining_resp_bytes {
+                remaining_resp_bytes = 0
+            } else {
+                remaining_resp_bytes -= sent_len
+            }
+            part_resps.push(nomak.protocol.FetchPartitionResponse {
+                partition_index: fp.partition,
+                error_code: outcome.error_code.code(),
+                high_watermark: outcome.high_watermark,
+                last_stable_offset: outcome.high_watermark,
+                log_start_offset: outcome.log_start_offset,
+                aborted_transactions: .Some([]),
+                preferred_read_replica: -1,
+                records: outcome.records,
+            })
+        }
+
+        topic_resps.push(nomak.protocol.FetchTopicResponse {
+            topic: ft.topic.clone(),
+            topic_id: ft.topic_id,
+            partitions: part_resps,
+        })
+    }
+
+    nomak.protocol.FetchResponse {
+        throttle_time_ms: 0,
+        error_code: nomak.protocol.ErrorCode.None.code(),
+        session_id: 0,
+        responses: topic_resps,
+    }
+}
+
+/// Handles `ListOffsetsRequest` (v1–v7) per-partition in Multi-Raft mode, returning real
+/// `leader_epoch` and capping `LATEST` at `HW`.
+pub fn handle_multiraft_list_offsets(
+    meta: MetadataSnapshot,
+    groups: Vec<PartitionRaftGroup>,
+    req: nomak.protocol.ListOffsetsRequest,
+    lease_ticks: u64,
+) -> nomak.protocol.ListOffsetsResponse {
+    let topic_resps: Vec<nomak.protocol.ListOffsetsTopicResponse> = Vec.with_capacity<nomak.protocol.ListOffsetsTopicResponse>(req.topics.len())
+    for i in 0..req.topics.len() {
+        let lt: nomak.protocol.ListOffsetsTopic = req.topics[i]
+        let resolved: Option<u64> = meta_find_topic_by_name(meta, lt.name)
+        let part_resps: Vec<nomak.protocol.ListOffsetsPartitionResponse> = Vec.with_capacity<nomak.protocol.ListOffsetsPartitionResponse>(lt.partitions.len())
+        for j in 0..lt.partitions.len() {
+            let lp: nomak.protocol.ListOffsetsPartition = lt.partitions[j]
+            let .Some(t_idx) = resolved else {
+                part_resps.push(nomak.protocol.ListOffsetsPartitionResponse {
+                    partition_index: lp.partition_index,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    timestamp: -1,
+                    offset: -1,
+                    leader_epoch: -1,
+                })
+                continue
+            }
+            if lp.partition_index < 0 || lp.partition_index.to_u64() >= meta.topics[t_idx].partitions.len() {
+                part_resps.push(nomak.protocol.ListOffsetsPartitionResponse {
+                    partition_index: lp.partition_index,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    timestamp: -1,
+                    offset: -1,
+                    leader_epoch: -1,
+                })
+                continue
+            }
+            let pspec: PartitionSpec = meta.topics[t_idx].partitions[lp.partition_index.to_u64()]
+            let .Some(gidx) = find_part_group_by_id(groups, pspec.group_id) else {
+                part_resps.push(nomak.protocol.ListOffsetsPartitionResponse {
+                    partition_index: lp.partition_index,
+                    error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                    timestamp: -1,
+                    offset: -1,
+                    leader_epoch: -1,
+                })
+                continue
+            }
+            let lease_ok: bool = groups[gidx].node.tick_count() <= lease_ticks
+                || groups[gidx].node.has_quorum_lease(lease_ticks)
+            if !groups[gidx].node.is_leader() || !lease_ok {
+                part_resps.push(nomak.protocol.ListOffsetsPartitionResponse {
+                    partition_index: lp.partition_index,
+                    error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower.code(),
+                    timestamp: -1,
+                    offset: -1,
+                    leader_epoch: -1,
+                })
+                continue
+            }
+            let cur_epoch: i32 = groups[gidx].leader_epoch()
+            let out: PartitionOffsetOutcome = groups[gidx].partition.list_offset_with_epoch(lp.timestamp, cur_epoch)
+            part_resps.push(nomak.protocol.ListOffsetsPartitionResponse {
+                partition_index: lp.partition_index,
+                error_code: nomak.protocol.ErrorCode.None.code(),
+                timestamp: out.timestamp,
+                offset: out.offset,
+                leader_epoch: out.leader_epoch,
+            })
+        }
+        topic_resps.push(nomak.protocol.ListOffsetsTopicResponse {
+            name: lt.name.clone(),
+            partitions: part_resps,
+        })
+    }
+    nomak.protocol.ListOffsetsResponse { throttle_time_ms: 0, topics: topic_resps }
+}
+
+/// Handles `DescribeConfigsRequest` (v0–v4) using Group 0's `MetadataSnapshot`.
+pub fn handle_multiraft_describe_configs(
+    config: Config,
+    meta: MetadataSnapshot,
+    req: nomak.protocol.DescribeConfigsRequest,
+) -> nomak.protocol.DescribeConfigsResponse {
+    let default_topic: Vec<(str, str)> = [
+        ("cleanup.policy", "delete"),
+        ("compression.type", "producer"),
+        ("max.message.bytes", "${config.storage.max_record_bytes}"),
+        ("min.insync.replicas", "1"),
+        ("retention.bytes", "-1"),
+        ("retention.ms", "604800000"),
+        ("segment.bytes", "${config.storage.segment_max_bytes}"),
+    ]
+    let default_broker: Vec<(str, str)> = [
+        ("auto.create.topics.enable", if config.auto_create_topics { "true" } else { "false" }),
+        ("broker.id", "${config.broker_id}"),
+        ("group.max.session.timeout.ms", "$DEFAULT_MAX_SESSION_TIMEOUT_MS"),
+        ("group.min.session.timeout.ms", "$DEFAULT_MIN_SESSION_TIMEOUT_MS"),
+        ("log.segment.bytes", "${config.storage.segment_max_bytes}"),
+        ("message.max.bytes", "${config.storage.max_record_bytes}"),
+        ("num.partitions", "${config.default_partitions}"),
+    ]
+    let b_map: Map<str, str> = Map.new()
+    for i in 0..meta.broker_configs.len() {
+        b_map.insert(meta.broker_configs[i].name.clone(), meta.broker_configs[i].value.clone())
+    }
+
+    let results: Vec<nomak.protocol.DescribeConfigsResult> = Vec.with_capacity<nomak.protocol.DescribeConfigsResult>(req.resources.len())
+    for i in 0..req.resources.len() {
+        let r: nomak.protocol.DescribeConfigsResource = req.resources[i]
+        if r.resource_type == nomak.protocol.CONFIG_RESOURCE_TOPIC {
+            match meta_find_topic_by_name(meta, r.resource_name) {
+                .None => results.push(nomak.protocol.DescribeConfigsResult {
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                    error_message: .Some("unknown topic"),
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                    configs: [],
+                })
+                .Some(ti) => {
+                    let t_map: Map<str, str> = Map.new()
+                    for ci in 0..meta.topics[ti].configs.len() {
+                        t_map.insert(meta.topics[ti].configs[ci].name.clone(), meta.topics[ti].configs[ci].value.clone())
+                    }
+                    let cfgs: Vec<nomak.protocol.DescribeConfigsResourceResult> = build_config_entries(
+                        default_topic,
+                        t_map,
+                        nomak.protocol.CONFIG_SOURCE_DYNAMIC_TOPIC,
+                        r.configuration_keys,
+                    )
+                    results.push(nomak.protocol.DescribeConfigsResult {
+                        error_code: nomak.protocol.ErrorCode.None.code(),
+                        error_message: .None,
+                        resource_type: r.resource_type,
+                        resource_name: r.resource_name.clone(),
+                        configs: cfgs,
+                    })
+                }
+            }
+        } else if r.resource_type == nomak.protocol.CONFIG_RESOURCE_BROKER {
+            let matches: bool = r.resource_name.is_empty() || r.resource_name == "${config.broker_id}"
+            if !matches {
+                results.push(nomak.protocol.DescribeConfigsResult {
+                    error_code: nomak.protocol.ErrorCode.BrokerNotAvailable.code(),
+                    error_message: .Some("unknown broker id"),
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                    configs: [],
+                })
+            } else {
+                let cfgs: Vec<nomak.protocol.DescribeConfigsResourceResult> = build_config_entries(
+                    default_broker,
+                    b_map,
+                    nomak.protocol.CONFIG_SOURCE_DYNAMIC_BROKER,
+                    r.configuration_keys,
+                )
+                results.push(nomak.protocol.DescribeConfigsResult {
+                    error_code: nomak.protocol.ErrorCode.None.code(),
+                    error_message: .None,
+                    resource_type: r.resource_type,
+                    resource_name: r.resource_name.clone(),
+                    configs: cfgs,
+                })
+            }
+        } else {
+            results.push(nomak.protocol.DescribeConfigsResult {
+                error_code: nomak.protocol.ErrorCode.InvalidRequest.code(),
+                error_message: .Some("unsupported config resource type"),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name.clone(),
+                configs: [],
+            })
+        }
+    }
+    nomak.protocol.DescribeConfigsResponse { throttle_time_ms: 0, results }
+}
+
+/// Applies one committed Group 0 [[MetadataCommand]] at `raft_index` idempotently to `meta`,
+/// `group_coordinator`, `part_groups`, and `leader_cache`.
+pub fn apply_group0_command(
+    config: Config,
+    mut meta: MetadataSnapshot,
+    mut group_coordinator: GroupCoordinator,
+    mut part_groups: Vec<PartitionRaftGroup>,
+    mut hs_log: HardStateLog,
+    mut leader_cache: LeaderStatusCache,
+    raft_index: u64,
+    cmd: MetadataCommand,
+) -> nomak.protocol.ErrorCode needs { std.sys.Fs } fails { Error } {
+    if raft_index <= meta.last_applied_index {
+        return nomak.protocol.ErrorCode.None
+    }
+    meta.last_applied_index = raft_index
+    match cmd {
+        .NoOp => nomak.protocol.ErrorCode.None
+        .CreateTopic { name, topic_id_hex, topic_slot, configs, partitions } => {
+            if meta_find_topic_by_name(meta, name) is .Some(_) {
+                return nomak.protocol.ErrorCode.TopicAlreadyExists
+            }
+            let tid: nomak.protocol.Uuid = uuid_from_hex(topic_id_hex, "meta")?
+            // Open PartitionRaftGroups for any partition replicated on this broker!
+            for i in 0..partitions.len() {
+                let pspec: PartitionSpec = partitions[i]
+                if pspec.group_id >= meta.next_group_id {
+                    meta.next_group_id = pspec.group_id + 1
+                }
+                if pspec.replicas.contains(config.broker_id) {
+                    let g: PartitionRaftGroup = PartitionRaftGroup.open(
+                        config,
+                        name,
+                        tid,
+                        topic_slot,
+                        pspec,
+                        hs_log.get(pspec.group_id),
+                    )?
+                    part_groups.push_linear(move g)
+                }
+            }
+            if topic_slot >= meta.next_topic_slot {
+                meta.next_topic_slot = topic_slot + 1
+            }
+            meta.topics.push(TopicMeta {
+                name: name.clone(),
+                topic_id_hex: topic_id_hex.clone(),
+                topic_slot,
+                configs: configs.clone(),
+                partitions: partitions.clone(),
+            })
+            nomak.protocol.ErrorCode.None
+        }
+        .DeleteTopic { name } => {
+            let .Some(ti) = meta_find_topic_by_name(meta, name) else {
+                return nomak.protocol.ErrorCode.UnknownTopicOrPartition
+            }
+            let doomed_gids: Vec<u64> = []
+            for pi in 0..meta.topics[ti].partitions.len() {
+                let gid: u64 = meta.topics[ti].partitions[pi].group_id
+                doomed_gids.push(gid)
+                leader_cache.remove(gid)
+                hs_log.remove_group(gid)
+            }
+            // Close and remove local PartitionRaftGroups for this topic.
+            let old_groups: Vec<PartitionRaftGroup> = std.mem.replace(mut part_groups, Vec.new_linear<PartitionRaftGroup>())
+            let kept_groups: Vec<PartitionRaftGroup> = Vec.new_linear<PartitionRaftGroup>()
+            for g in move old_groups {
+                if doomed_gids.contains(g.group_id) {
+                    PartitionRaftGroup.close_quiet(move g)
+                } else {
+                    kept_groups.push_linear(move g)
+                }
+            }
+            let empty_g: Vec<PartitionRaftGroup> = std.mem.replace(mut part_groups, move kept_groups)
+            for g in move empty_g {
+                PartitionRaftGroup.close_quiet(move g)
+            }
+            // Remove on-disk topic directory if present.
+            let tdir: str = topic_dir(config.data_dir, name)
+            let rm_res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(tdir)?; .Ok(()) } catch { e => .Err(e) }
+            let _ = rm_res
+            // Remove topic from meta.topics.
+            let kept_topics: Vec<TopicMeta> = Vec.with_capacity<TopicMeta>(meta.topics.len() - 1)
+            for i in 0..meta.topics.len() {
+                if i != ti {
+                    kept_topics.push(meta.topics[i].clone())
+                }
+            }
+            meta.topics = kept_topics
+            nomak.protocol.ErrorCode.None
+        }
+        .CreatePartitions { name, new_partitions } => {
+            let .Some(ti) = meta_find_topic_by_name(meta, name) else {
+                return nomak.protocol.ErrorCode.UnknownTopicOrPartition
+            }
+            let tid: nomak.protocol.Uuid = uuid_from_hex(meta.topics[ti].topic_id_hex, "meta")?
+            let tslot: u64 = meta.topics[ti].topic_slot
+            for i in 0..new_partitions.len() {
+                let pspec: PartitionSpec = new_partitions[i]
+                if pspec.group_id >= meta.next_group_id {
+                    meta.next_group_id = pspec.group_id + 1
+                }
+                if pspec.replicas.contains(config.broker_id) {
+                    let g: PartitionRaftGroup = PartitionRaftGroup.open(
+                        config,
+                        name,
+                        tid,
+                        tslot,
+                        pspec,
+                        hs_log.get(pspec.group_id),
+                    )?
+                    part_groups.push_linear(move g)
+                }
+                meta.topics[ti].partitions.push(pspec.clone())
+            }
+            nomak.protocol.ErrorCode.None
+        }
+        .AlterTopicConfigs { name, configs } => {
+            let .Some(ti) = meta_find_topic_by_name(meta, name) else {
+                return nomak.protocol.ErrorCode.UnknownTopicOrPartition
+            }
+            meta.topics[ti].configs = configs.clone()
+            nomak.protocol.ErrorCode.None
+        }
+        .AlterBrokerConfigs { configs } => {
+            meta.broker_configs = configs.clone()
+            nomak.protocol.ErrorCode.None
+        }
+        .AllocateProducerId { transactional_id, producer_id, producer_epoch, next_producer_id } => {
+            if next_producer_id > meta.next_producer_id {
+                meta.next_producer_id = next_producer_id
+            }
+            if transactional_id is .Some(tid_str) {
+                let replaced: bool = for i in 0..meta.transactional_producers.len() {
+                    if meta.transactional_producers[i].transactional_id == tid_str {
+                        meta.transactional_producers[i] = PersistedProducerEntry {
+                            transactional_id: tid_str.clone(),
+                            producer_id,
+                            producer_epoch,
+                        }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !replaced {
+                    meta.transactional_producers.push(PersistedProducerEntry {
+                        transactional_id: tid_str.clone(),
+                        producer_id,
+                        producer_epoch,
+                    })
+                }
+            }
+            nomak.protocol.ErrorCode.None
+        }
+        .SyncGroupCoordinator { groups, committed_offsets } => {
+            meta.groups = groups.clone()
+            meta.committed_offsets = committed_offsets.clone()
+            group_coordinator = GroupCoordinator.restore(groups, committed_offsets)
+            nomak.protocol.ErrorCode.None
+        }
+        .UpdatePartitionAssignment { topic, partition_index, group_id, replicas, preferred_leader, assignment_epoch } => {
+            if meta_find_topic_by_name(meta, topic) is .Some(ti) {
+                if partition_index >= 0 && partition_index.to_u64() < meta.topics[ti].partitions.len() {
+                    meta.topics[ti].partitions[partition_index.to_u64()] = PartitionSpec {
+                        partition_index,
+                        group_id,
+                        replicas: replicas.clone(),
+                        preferred_leader,
+                        assignment_epoch,
+                    }
+                }
+            }
+            nomak.protocol.ErrorCode.None
+        }
+    }
+}

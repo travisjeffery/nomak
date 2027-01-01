@@ -57,18 +57,6 @@ test "parse_serve_config parses defaults and explicit serve CLI flags" {
     }
     assert bad_shards_zero is .Err(_)
 
-    let bad_shards_clustered: Result<nomak.broker.Config, nomak.broker.Error> = try {
-        .Ok(parse_serve_config([
-            "--shards", "2",
-            "--broker-id", "1",
-            "--raft-listen", "127.0.0.1:19091",
-            "--peers", "1=127.0.0.1:19091@127.0.0.1:9091",
-        ])?)
-    } catch {
-        e => .Err(e)
-    }
-    assert bad_shards_clustered is .Err(_)
-
     let explicit_adv: nomak.broker.Config = parse_serve_config([
         "--listen", "127.0.0.1:0",
         "--advertised-host", "broker.local",
@@ -138,14 +126,26 @@ test "parse_serve_config parses multi-broker Raft cluster flags and validates pe
         "--data-dir", "/tmp/nomak-node-1",
         "--raft-listen", "127.0.0.1:19091",
         "--peers", "1=127.0.0.1:19091@127.0.0.1:9091,2=127.0.0.1:19092@127.0.0.1:9092,3=127.0.0.1:19093@127.0.0.1:9093",
+        "--controller-peers", "1,2,3",
+        "--rack", "us-east-1a",
+        "--shards", "2",
         "--raft-tick-ms", "25",
         "--raft-election-min-ticks", "8",
         "--raft-election-max-ticks", "16",
         "--raft-heartbeat-ticks", "2",
         "--raft-request-timeout-ms", "3000",
+        "--raft-quiesce-ticks", "50",
+        "--replica-lag-time-max-ms", "15000",
+        "--leader-rebalance-interval-ms", "60000",
     ])?
     assert cfg.is_clustered()
     assert cfg.peers.len() == 3
+    assert cfg.controller_peers.len() == 3
+    assert cfg.rack == .Some("us-east-1a")
+    assert cfg.shards == 2
+    assert cfg.raft_quiesce_ticks == 50
+    assert cfg.replica_lag_time_max_ms == 15000
+    assert cfg.leader_rebalance_interval_ms == 60000
     assert cfg.peers[0].node_id == 1
     assert cfg.peers[0].raft_addr == "127.0.0.1:19091"
     assert cfg.peers[0].client_port == 9091

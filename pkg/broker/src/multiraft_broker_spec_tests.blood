@@ -1,0 +1,335 @@
+namespace nomak.broker
+
+/// Abstract unified-log Multi-Raft broker state for `verify.spec` model checking.
+/// Models 3 replicas of a single partition group where Raft log == partition log:
+/// - `acks=all` (`-1`) requires Raft quorum AND `in_sync >= min_isr`
+/// - `acks=1` succeeds on the leader's local unified log write without waiting for followers
+/// - `Fetch` is strictly capped at `high_watermark` (committed Raft index), never reading uncommitted tail
+/// - `DeleteRecords` advances `log_start_offset` only through a committed Raft entry (never past `HW`)
+@derive(Eq, Hash)
+priv struct MrBrokerState {
+    leader_id: i32
+    term: u64
+    alive: Vec<bool>
+    /// Per-replica committed high watermark (`HW`, Kafka offset).
+    hw: Vec<i64>
+    /// Per-replica log end offset (`LEO`, including uncommitted tail).
+    leo: Vec<i64>
+    /// Per-replica log start offset (`LSO`, after `DeleteRecords`/retention).
+    lso: Vec<i64>
+    /// Highest Kafka offset acknowledged to a client under `acks=all`.
+    acked_all_offset: i64
+    /// Configured `min.insync.replicas` (1..=3).
+    min_isr: u64
+    /// Safety flags latched to `false` if any invariant violation is observed.
+    fetch_never_past_hw: bool
+    lso_monotonic_within_hw: bool
+    min_isr_respected: bool
+    steps: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv enum MrBrokerAction {
+    ProduceAcksAll
+    ProduceAcksOne
+    ReplicateTo { replica: u64 }
+    CommitAdvance
+    FetchOnLeader
+    DeleteRecordsOne
+    KillLeader
+    RestartReplica { replica: u64 }
+    SetMinIsr { min_isr: u64 }
+}
+
+@derive(Copy)
+priv struct MrBrokerModel {
+    max_steps: u64
+    allow_uncommitted_fetch: bool = false
+    allow_divergent_retention: bool = false
+    ignore_min_isr: bool = false
+}
+
+priv fn initial_mr_broker_state() -> MrBrokerState {
+    MrBrokerState {
+        leader_id: 0,
+        term: 1,
+        alive: [true, true, true],
+        hw: [0, 0, 0],
+        leo: [0, 0, 0],
+        lso: [0, 0, 0],
+        acked_all_offset: 0,
+        min_isr: 2,
+        fetch_never_past_hw: true,
+        lso_monotonic_within_hw: true,
+        min_isr_respected: true,
+        steps: 0,
+    }
+}
+
+priv fn mr_count_in_sync(s: MrBrokerState) -> u64 {
+    if s.leader_id < 0 { return 0 }
+    let li: u64 = s.leader_id.to_u64()
+    if !s.alive[li] { return 0 }
+    let target_hw: i64 = s.hw[li]
+    let c: u64 = 0
+    for i in 0..3u64 {
+        if s.alive[i] && s.leo[i] >= target_hw {
+            c += 1
+        }
+    }
+    c
+}
+
+priv fn mr_actions_for(s: MrBrokerState, max_steps: u64) -> Vec<MrBrokerAction> {
+    if s.steps >= max_steps { return [] }
+    let acts: Vec<MrBrokerAction> = []
+    if s.leader_id >= 0 {
+        let li: u64 = s.leader_id.to_u64()
+        if s.alive[li] {
+            if s.leo[li] < 3 {
+                acts.push(MrBrokerAction.ProduceAcksAll)
+                acts.push(MrBrokerAction.ProduceAcksOne)
+            }
+            for r in 0..3u64 {
+                if r != li && s.alive[r] && (s.leo[r] < s.leo[li] || s.hw[r] < s.hw[li] || s.lso[r] < s.lso[li]) {
+                    acts.push(MrBrokerAction.ReplicateTo { replica: r })
+                }
+            }
+            acts.push(MrBrokerAction.CommitAdvance)
+            acts.push(MrBrokerAction.FetchOnLeader)
+            if s.lso[li] < s.hw[li] || s.leo[li] > s.lso[li] {
+                acts.push(MrBrokerAction.DeleteRecordsOne)
+            }
+            // Only kill leader if at least 2 replicas remain alive for quorum election.
+            let alive_cnt: u64 = (if s.alive[0] { 1 } else { 0 }) + (if s.alive[1] { 1 } else { 0 }) + (if s.alive[2] { 1 } else { 0 })
+            if alive_cnt >= 3 {
+                acts.push(MrBrokerAction.KillLeader)
+            }
+        }
+    }
+    for r in 0..3u64 {
+        if !s.alive[r] {
+            acts.push(MrBrokerAction.RestartReplica { replica: r })
+        }
+    }
+    if s.min_isr != 3 {
+        acts.push(MrBrokerAction.SetMinIsr { min_isr: 3 })
+    }
+    acts
+}
+
+priv fn mr_step_common(
+    s: MrBrokerState,
+    a: MrBrokerAction,
+    allow_uncommitted_fetch: bool,
+    allow_divergent_retention: bool,
+    ignore_min_isr: bool,
+) -> MrBrokerState {
+    let next: MrBrokerState = s.clone()
+    next.steps += 1
+    match a {
+        .ProduceAcksAll => {
+            let li: u64 = next.leader_id.to_u64()
+            let in_sync: u64 = mr_count_in_sync(next)
+            if in_sync >= next.min_isr {
+                // Replicates to all currently alive replicas (at least quorum + min_isr) and commits.
+                let new_off: i64 = next.leo[li] + 1
+                next.leo[li] = new_off
+                for r in 0..3u64 {
+                    if r != li && next.alive[r] {
+                        next.leo[r] = new_off
+                        next.hw[r] = new_off
+                    }
+                }
+                next.hw[li] = new_off
+                if new_off > next.acked_all_offset {
+                    next.acked_all_offset = new_off
+                }
+            } else if ignore_min_isr {
+                // Broken mutant: acknowledges acks=all despite insufficient in-sync replicas!
+                next.min_isr_respected = false
+            }
+        }
+        .ProduceAcksOne => {
+            // Leader-local unified log write: advances LEO on leader without advancing HW yet.
+            let li: u64 = next.leader_id.to_u64()
+            next.leo[li] += 1
+        }
+        .ReplicateTo { replica } => {
+            let li: u64 = next.leader_id.to_u64()
+            if next.leo[replica] < next.leo[li] {
+                next.leo[replica] = next.leo[li]
+            }
+            if next.hw[replica] < next.hw[li] {
+                next.hw[replica] = next.hw[li]
+            }
+            if next.lso[replica] < next.lso[li] {
+                next.lso[replica] = next.lso[li]
+            }
+        }
+        .CommitAdvance => {
+            let li: u64 = next.leader_id.to_u64()
+            // Advance HW to highest offset replicated on a strict majority (>= 2 of 3).
+            let cand: i64 = next.leo[li]
+            let count: u64 = 0
+            for r in 0..3u64 {
+                if next.leo[r] >= cand { count += 1 }
+            }
+            if count >= 2 && cand > next.hw[li] {
+                next.hw[li] = cand
+            }
+        }
+        .FetchOnLeader => {
+            let li: u64 = next.leader_id.to_u64()
+            let readable_end: i64 = if allow_uncommitted_fetch { next.leo[li] } else { next.hw[li] }
+            if readable_end > next.hw[li] {
+                next.fetch_never_past_hw = false
+            }
+        }
+        .DeleteRecordsOne => {
+            let li: u64 = next.leader_id.to_u64()
+            if allow_divergent_retention {
+                // Broken mutant: advances LSO past HW locally without consensus.
+                next.lso[li] = next.leo[li]
+                if next.lso[li] > next.hw[li] {
+                    next.lso_monotonic_within_hw = false
+                }
+            } else if next.lso[li] < next.hw[li] {
+                let new_lso: i64 = next.lso[li] + 1
+                next.lso[li] = new_lso
+                for r in 0..3u64 {
+                    if next.alive[r] && next.hw[r] >= new_lso && next.lso[r] < new_lso {
+                        next.lso[r] = new_lso
+                    }
+                }
+            }
+        }
+        .KillLeader => {
+            let old_li: u64 = next.leader_id.to_u64()
+            next.alive[old_li] = false
+            // Elect the alive replica with highest committed HW (Raft log up-to-date rule).
+            let best: i32 = -1
+            let best_hw: i64 = -1
+            for r in 0..3u64 {
+                if next.alive[r] && next.hw[r] > best_hw {
+                    best_hw = next.hw[r]
+                    best = r.to_i32()
+                }
+            }
+            next.leader_id = best
+            next.term += 1
+            // Any uncommitted tail on the old leader beyond new leader's HW will be truncated on rejoin.
+            if best >= 0 {
+                let bi: u64 = best.to_u64()
+                next.leo[bi] = next.hw[bi]
+            }
+        }
+        .RestartReplica { replica } => {
+            next.alive[replica] = true
+            let li: u64 = next.leader_id.to_u64()
+            // Truncate divergent uncommitted tail on restart and catch up from leader.
+            if next.leo[replica] > next.hw[li] {
+                next.leo[replica] = next.hw[li]
+            }
+            next.hw[replica] = next.hw[li]
+            next.leo[replica] = next.leo[li]
+            next.lso[replica] = next.lso[li]
+        }
+        .SetMinIsr { min_isr } => {
+            next.min_isr = min_isr
+        }
+    }
+    next
+}
+
+impl verify.Named<MrBrokerAction> for MrBrokerModel {
+    fn action_name(_m: Self, a: MrBrokerAction) -> str {
+        match a {
+            .ProduceAcksAll => "produce_acks_all"
+            .ProduceAcksOne => "produce_acks_one"
+            .ReplicateTo { replica } => "replicate_$replica"
+            .CommitAdvance => "commit_advance"
+            .FetchOnLeader => "fetch_on_leader"
+            .DeleteRecordsOne => "delete_records_one"
+            .KillLeader => "kill_leader"
+            .RestartReplica { replica } => "restart_$replica"
+            .SetMinIsr { min_isr } => "set_min_isr_$min_isr"
+        }
+    }
+}
+
+impl verify.Model<MrBrokerState, MrBrokerAction> for MrBrokerModel {
+    fn init(_m: Self, mut out: Vec<MrBrokerState>) {
+        out.push(initial_mr_broker_state())
+    }
+    fn actions(m: Self, s: MrBrokerState, mut out: Vec<MrBrokerAction>) {
+        let acts: Vec<MrBrokerAction> = mr_actions_for(s, m.max_steps)
+        for i in 0..acts.len() {
+            out.push(acts[i])
+        }
+    }
+    fn step(m: Self, s: MrBrokerState, a: MrBrokerAction) -> Option<MrBrokerState> {
+        .Some(mr_step_common(s, a, m.allow_uncommitted_fetch, m.allow_divergent_retention, m.ignore_min_isr))
+    }
+    fn check(_m: Self, s: MrBrokerState, mut broken: Vec<verify.FailureId>) {
+        if !s.fetch_never_past_hw {
+            broken.push(verify.FailureId.invariant("multiraft_broker", verify.FailureKind.Custom("fetch-past-hw")))
+        }
+        if !s.lso_monotonic_within_hw {
+            broken.push(verify.FailureId.invariant("multiraft_broker", verify.FailureKind.Custom("divergent-retention")))
+        }
+        if !s.min_isr_respected {
+            broken.push(verify.FailureId.invariant("multiraft_broker", verify.FailureKind.Custom("min-isr-violated")))
+        }
+        if s.leader_id < 0 || !s.alive[s.leader_id.to_u64()] || s.hw[s.leader_id.to_u64()] < s.acked_all_offset {
+            broken.push(verify.FailureId.invariant("multiraft_broker", verify.FailureKind.Custom("acks-all-lost")))
+        }
+        for r in 0..3u64 {
+            if s.lso[r] < 0 || s.lso[r] > s.hw[r] || s.hw[r] > s.leo[r] {
+                broken.push(verify.FailureId.invariant("multiraft_broker", verify.FailureKind.Custom("offset-bounds")))
+            }
+        }
+    }
+}
+
+test "verify.spec proves Multi-Raft broker unified log safety and catches uncommitted-fetch, retention, and min-isr mutants" {
+    let sp = verify.spec<MrBrokerModel, MrBrokerState, MrBrokerAction>(
+        MrBrokerModel { max_steps: 4 },
+    )
+    let explored = sp.try_explore(.{ name: "multiraft_broker_safety", deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() > 20
+
+    let m_fetch = verify.spec<MrBrokerModel, MrBrokerState, MrBrokerAction>(
+        MrBrokerModel { max_steps: 3, allow_uncommitted_fetch: true },
+    ).try_explore(.{ name: "mr_fetch_past_hw_mutant", deadlock: false }).verdict
+
+    let m_ret = verify.spec<MrBrokerModel, MrBrokerState, MrBrokerAction>(
+        MrBrokerModel { max_steps: 3, allow_divergent_retention: true },
+    ).try_explore(.{ name: "mr_divergent_retention_mutant", deadlock: false }).verdict
+
+    let m_isr = verify.spec<MrBrokerModel, MrBrokerState, MrBrokerAction>(
+        MrBrokerModel { max_steps: 4, ignore_min_isr: true },
+    ).try_explore(.{ name: "mr_min_isr_mutant", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "uncommitted_fetch_breaks_safety",
+            m_fetch,
+            op: .Some("multiraft_broker"),
+            kind: .Some(.Custom("fetch-past-hw")),
+        ),
+        verify.breaks(
+            "divergent_retention_breaks_safety",
+            m_ret,
+            op: .Some("multiraft_broker"),
+            kind: .Some(.Custom("divergent-retention")),
+        ),
+        verify.breaks(
+            "ignored_min_isr_breaks_safety",
+            m_isr,
+            op: .Some("multiraft_broker"),
+            kind: .Some(.Custom("min-isr-violated")),
+        ),
+    ])
+}

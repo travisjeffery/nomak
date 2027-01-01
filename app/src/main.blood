@@ -12,6 +12,7 @@ priv fn usage_text() -> str {
       nomak                                    Run in-memory commit log demo
       nomak demo                               Run in-memory commit log demo
       nomak serve [options]                    Run Kafka-compatible broker (single-node or Raft cluster)
+      nomak migrate-multiraft [options]        Offline migrate v1 single-log data dir to Multi-Raft v2 format
       nomak info <dir>                         Open/recover log and print metadata
       nomak append <dir> <payload>             Append a record and print assigned offset
       nomak read <dir> <offset>                Read and verify a single record
@@ -34,13 +35,24 @@ priv fn usage_text() -> str {
       --shards <n>                    Number of thread-per-core reactor shards (default: 1)
 
     Cluster options (multi-broker Raft mode):
-      --raft-listen <host:port>       Raft peer RPC TCP listen address
-      --peers <list>                  Comma-separated peers: <id>=<raft_host:port>[@<kafka_host:port>],...
-      --raft-tick-ms <ms>             Raft logical clock tick interval in ms (default: 50)
-      --raft-election-min-ticks <n>   Minimum election timeout in ticks (default: 10)
-      --raft-election-max-ticks <n>   Maximum election timeout in ticks (default: 20)
-      --raft-heartbeat-ticks <n>      Leader heartbeat interval in ticks (default: 3)
-      --raft-request-timeout-ms <ms>  Timeout waiting for Raft quorum commit in ms (default: 5000)
+      --raft-listen <host:port>          Raft peer RPC TCP listen address
+      --peers <list>                     Comma-separated peers: <id>=<raft_host:port>[@<kafka_host:port>],...
+      --controller-peers <id,id,...>     Broker IDs that vote in Group 0 metadata Raft (default: all --peers)
+      --rack <name>                      Optional failure-domain rack ID for replica placement
+      --raft-tick-ms <ms>                Raft logical clock tick interval in ms (default: 50)
+      --raft-election-min-ticks <n>      Minimum election timeout in ticks (default: 10)
+      --raft-election-max-ticks <n>      Maximum election timeout in ticks (default: 20)
+      --raft-heartbeat-ticks <n>         Leader heartbeat interval in ticks (default: 3)
+      --raft-request-timeout-ms <ms>     Timeout waiting for Raft quorum commit in ms (default: 5000)
+      --raft-quiesce-ticks <n>           Idle leader ticks before quiescing heartbeats (0 = disabled)
+      --replica-lag-time-max-ms <ms>     Max follower lag before removal from Kafka ISR (default: 30000)
+      --leader-rebalance-interval-ms <ms> Preferred-leader rebalance interval in ms (0 = disabled)
+
+    Migrate options (`nomak migrate-multiraft`):
+      --data-dir <dir>                   Broker data directory to migrate offline (required)
+      --broker-id <id>                   Broker node ID (default: 0)
+      --peers <list>                     Static cluster peer list (required)
+      --shards <n>                       Target shard count for HardState logs (default: 1)
     """
 }
 
@@ -207,6 +219,23 @@ priv fn parse_peers_flag(raw: str) -> Vec<nomak.raft.PeerInfo> fails { nomak.bro
     peers
 }
 
+/// Parses `--controller-peers` comma-separated broker IDs (`0,1,2`).
+priv fn parse_controller_peers_flag(raw: str) -> Vec<i32> fails { nomak.broker.Error } {
+    if raw.trim().is_empty() {
+        fail nomak.broker.Error.InvalidConfig { reason: "--controller-peers must not be empty" }
+    }
+    let parts: Vec<str> = raw.split(",")
+    let ids: Vec<i32> = Vec.with_capacity<i32>(parts.len())
+    for i in 0..parts.len() {
+        let item: str = parts[i].trim()
+        if item.is_empty() {
+            fail nomak.broker.Error.InvalidConfig { reason: "empty broker id in --controller-peers: $raw" }
+        }
+        ids.push(parse_i32_flag("--controller-peers", item)?)
+    }
+    ids
+}
+
 /// Parses `nomak serve [options]` CLI arguments (excluding the leading `"serve"` token) into a
 /// validated [[nomak.broker.Config]].
 priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.broker.Error } {
@@ -237,11 +266,16 @@ priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.
             || flag == "--shards"
             || flag == "--raft-listen"
             || flag == "--peers"
+            || flag == "--controller-peers"
+            || flag == "--rack"
             || flag == "--raft-tick-ms"
             || flag == "--raft-election-min-ticks"
             || flag == "--raft-election-max-ticks"
             || flag == "--raft-heartbeat-ticks"
             || flag == "--raft-request-timeout-ms"
+            || flag == "--raft-quiesce-ticks"
+            || flag == "--replica-lag-time-max-ms"
+            || flag == "--leader-rebalance-interval-ms"
         {
             if i + 1 >= args.len() {
                 fail nomak.broker.Error.InvalidConfig { reason: "missing value for $flag" }
@@ -283,6 +317,10 @@ priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.
                 cfg = cfg.with_raft_listen_addr(raddr)
             } else if flag == "--peers" {
                 cfg = cfg.with_peers(parse_peers_flag(val)?)
+            } else if flag == "--controller-peers" {
+                cfg = cfg.with_controller_peers(parse_controller_peers_flag(val)?)
+            } else if flag == "--rack" {
+                cfg = cfg.with_rack(if val.is_empty() { .None } else { .Some(val.clone()) })
             } else if flag == "--raft-tick-ms" {
                 cfg = cfg.with_raft_tick_interval_ms(parse_u64_flag(flag, val)?)
             } else if flag == "--raft-election-min-ticks" {
@@ -295,6 +333,12 @@ priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.
                 cfg = cfg.with_raft_heartbeat_ticks(parse_u64_flag(flag, val)?)
             } else if flag == "--raft-request-timeout-ms" {
                 cfg = cfg.with_raft_request_timeout_ms(parse_u64_flag(flag, val)?)
+            } else if flag == "--raft-quiesce-ticks" {
+                cfg = cfg.with_raft_quiesce_ticks(parse_u64_flag(flag, val)?)
+            } else if flag == "--replica-lag-time-max-ms" {
+                cfg = cfg.with_replica_lag_time_max_ms(parse_u64_flag(flag, val)?)
+            } else if flag == "--leader-rebalance-interval-ms" {
+                cfg = cfg.with_leader_rebalance_interval_ms(parse_u64_flag(flag, val)?)
             }
             i += 2
         } else {
@@ -400,6 +444,47 @@ priv fn format_bases(bases: Vec<u64>) -> str {
     out
 }
 
+priv fn run_migrate_multiraft(mig_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, nomak.broker.Error } {
+    let data_dir: str = ""
+    let broker_id: i32 = 0
+    let peers: Vec<nomak.raft.PeerInfo> = []
+    let shards: u64 = 1
+    let i: u64 = 0
+    while i < mig_args.len() {
+        let flag: str = mig_args[i]
+        if flag == "--data-dir" || flag == "--broker-id" || flag == "--peers" || flag == "--shards" {
+            if i + 1 >= mig_args.len() {
+                fail nomak.broker.Error.InvalidConfig { reason: "missing value for $flag" }
+            }
+            let val: str = mig_args[i + 1]
+            if flag == "--data-dir" {
+                data_dir = val.clone()
+            } else if flag == "--broker-id" {
+                broker_id = parse_i32_flag(flag, val)?
+            } else if flag == "--peers" {
+                peers = parse_peers_flag(val)?
+            } else if flag == "--shards" {
+                shards = parse_u64_flag(flag, val)?
+            }
+            i += 2
+        } else {
+            fail nomak.broker.Error.InvalidConfig { reason: "unknown migrate-multiraft option: $flag" }
+        }
+    }
+    if data_dir.is_empty() {
+        fail nomak.broker.Error.InvalidConfig { reason: "--data-dir is required for migrate-multiraft" }
+    }
+    let report: nomak.broker.MigrationReport = nomak.broker.migrate_v1_to_multiraft(
+        data_dir,
+        broker_id,
+        peers,
+        shards,
+        nomak.storage.Config.default(),
+    )?
+    print_line("migrated ${report.data_dir} (broker_id=${report.broker_id}) to Multi-Raft v2: replayed=${report.replayed_v1_entries} topics=${report.migrated_topics} partitions=${report.migrated_partitions} shards=${report.shard_count}")?
+    0
+}
+
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, nomak.broker.NativeCrc } fails { std.sys.IoError, nomak.storage.Error, nomak.broker.Error } {
     if args.is_empty() || args[0] == "demo" {
         print_line(run_demo()?)?
@@ -416,6 +501,13 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
             rest.push(args[i].clone())
         }
         return run_serve(rest)?
+    }
+    if cmd == "migrate-multiraft" {
+        let rest: Vec<str> = Vec.with_capacity<str>(args.len() - 1)
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
+        }
+        return run_migrate_multiraft(rest)?
     }
     let cfg: nomak.storage.Config = nomak.storage.Config.default()
     if cmd == "info" && args.len() == 2 {
