@@ -1,0 +1,640 @@
+namespace nomak.broker
+
+/// Current on-disk Multi-Raft metadata format version (`metadata.json` v2).
+pub const MULTIRAFT_METADATA_VERSION: u32 = 2u32
+
+/// Cluster mode marker written into `metadata.json` v2.
+pub const CLUSTER_MODE_MULTIRAFT: str = "multiraft"
+
+/// Durable per-partition assignment replicated in Group 0 (Metadata Raft).
+@derive(Eq, std.Json)
+pub struct PartitionSpec {
+    pub partition_index: i32
+    pub group_id: u64
+    pub replicas: Vec<i32> = []
+    pub preferred_leader: i32 = 0
+    pub assignment_epoch: u64 = 1
+}
+
+/// Durable topic descriptor replicated in Group 0.
+@derive(Eq, std.Json)
+pub struct TopicMeta {
+    pub name: str
+    pub topic_id_hex: str
+    pub topic_slot: u64
+    pub configs: Vec<PersistedConfigEntry> = []
+    pub partitions: Vec<PartitionSpec> = []
+}
+
+/// Complete Group 0 metadata state snapshot (also persisted to `<data_dir>/meta/snapshots/`
+/// and transmitted via `InstallSnapshot` for Group 0).
+@derive(Eq, std.Json)
+pub struct MetadataSnapshot {
+    pub version: u32 = MULTIRAFT_METADATA_VERSION
+    pub cluster_mode: str = CLUSTER_MODE_MULTIRAFT
+    pub cluster_id: str = DEFAULT_CLUSTER_ID
+    pub last_applied_index: u64 = 0
+    pub next_group_id: u64 = 1
+    pub next_topic_slot: u64 = 0
+    pub next_producer_id: i64 = 1
+    pub transactional_producers: Vec<PersistedProducerEntry> = []
+    pub broker_configs: Vec<PersistedConfigEntry> = []
+    pub groups: Vec<PersistedGroupMeta> = []
+    pub committed_offsets: Vec<PersistedCommittedOffset> = []
+    pub topics: Vec<TopicMeta> = []
+    pub fenced_brokers: Vec<i32> = []
+}
+
+/// Broker-local v2 format header written to `<data_dir>/metadata.json` in Multi-Raft mode.
+@derive(Eq, std.Json)
+pub struct MultiRaftBrokerHeader {
+    pub version: u32 = MULTIRAFT_METADATA_VERSION
+    pub cluster_mode: str = CLUSTER_MODE_MULTIRAFT
+    pub broker_id: i32 = DEFAULT_BROKER_ID
+    pub cluster_id: str = DEFAULT_CLUSTER_ID
+    pub shard_count: u64 = 1
+}
+
+priv const META_CMD_NOOP: u8 = 0u8
+priv const META_CMD_CREATE_TOPIC: u8 = 1u8
+priv const META_CMD_DELETE_TOPIC: u8 = 2u8
+priv const META_CMD_CREATE_PARTITIONS: u8 = 3u8
+priv const META_CMD_ALTER_TOPIC_CONFIGS: u8 = 4u8
+priv const META_CMD_ALTER_BROKER_CONFIGS: u8 = 5u8
+priv const META_CMD_ALLOC_PRODUCER_ID: u8 = 6u8
+priv const META_CMD_SYNC_GROUPS: u8 = 7u8
+priv const META_CMD_UPDATE_ASSIGNMENT: u8 = 8u8
+
+@derive(Eq, std.Json)
+priv struct MetaCmdCreateTopicPayload {
+    name: str
+    topic_id_hex: str
+    topic_slot: u64
+    configs: Vec<PersistedConfigEntry>
+    partitions: Vec<PartitionSpec>
+}
+
+@derive(Eq, std.Json)
+priv struct MetaCmdDeleteTopicPayload {
+    name: str
+}
+
+@derive(Eq, std.Json)
+priv struct MetaCmdCreatePartitionsPayload {
+    name: str
+    new_partitions: Vec<PartitionSpec>
+}
+
+@derive(Eq, std.Json)
+priv struct MetaCmdAlterTopicConfigsPayload {
+    name: str
+    configs: Vec<PersistedConfigEntry>
+}
+
+@derive(Eq, std.Json)
+priv struct MetaCmdAlterBrokerConfigsPayload {
+    configs: Vec<PersistedConfigEntry>
+}
+
+@derive(Eq, std.Json)
+priv struct MetaCmdAllocProducerPayload {
+    transactional_id: Option<str>
+    producer_id: i64
+    producer_epoch: i16
+    next_producer_id: i64
+}
+
+@derive(Eq, std.Json)
+priv struct MetaCmdSyncGroupsPayload {
+    groups: Vec<PersistedGroupMeta>
+    committed_offsets: Vec<PersistedCommittedOffset>
+}
+
+@derive(Eq, std.Json)
+priv struct MetaCmdUpdateAssignmentPayload {
+    topic: str
+    partition_index: i32
+    group_id: u64
+    replicas: Vec<i32>
+    preferred_leader: i32
+    assignment_epoch: u64
+}
+
+/// Control-plane commands replicated through Group 0 (Metadata Raft).
+@derive(Eq)
+pub enum MetadataCommand {
+    NoOp
+    CreateTopic {
+        name: str
+        topic_id_hex: str
+        topic_slot: u64
+        configs: Vec<PersistedConfigEntry>
+        partitions: Vec<PartitionSpec>
+    }
+    DeleteTopic { name: str }
+    CreatePartitions {
+        name: str
+        new_partitions: Vec<PartitionSpec>
+    }
+    AlterTopicConfigs {
+        name: str
+        configs: Vec<PersistedConfigEntry>
+    }
+    AlterBrokerConfigs {
+        configs: Vec<PersistedConfigEntry>
+    }
+    AllocateProducerId {
+        transactional_id: Option<str>
+        producer_id: i64
+        producer_epoch: i16
+        next_producer_id: i64
+    }
+    SyncGroupCoordinator {
+        groups: Vec<PersistedGroupMeta>
+        committed_offsets: Vec<PersistedCommittedOffset>
+    }
+    UpdatePartitionAssignment {
+        topic: str
+        partition_index: i32
+        group_id: u64
+        replicas: Vec<i32>
+        preferred_leader: i32
+        assignment_epoch: u64
+    }
+}
+
+priv fn pack_tagged_json(tag: u8, json: str) -> Vec<u8> {
+    let raw: Vec<u8> = std.bytes.of_str(json)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + raw.len())
+    out.push_byte(tag)
+    out.push_bytes(raw.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_metadata_command(cmd: MetadataCommand) -> Vec<u8> {
+    match cmd {
+        .NoOp => [META_CMD_NOOP]
+        .CreateTopic { name, topic_id_hex, topic_slot, configs, partitions } => {
+            pack_tagged_json(
+                META_CMD_CREATE_TOPIC,
+                std.json.encode<MetaCmdCreateTopicPayload>(MetaCmdCreateTopicPayload {
+                    name: name.clone(),
+                    topic_id_hex: topic_id_hex.clone(),
+                    topic_slot,
+                    configs: configs.clone(),
+                    partitions: partitions.clone(),
+                }),
+            )
+        }
+        .DeleteTopic { name } => {
+            pack_tagged_json(
+                META_CMD_DELETE_TOPIC,
+                std.json.encode<MetaCmdDeleteTopicPayload>(MetaCmdDeleteTopicPayload { name: name.clone() }),
+            )
+        }
+        .CreatePartitions { name, new_partitions } => {
+            pack_tagged_json(
+                META_CMD_CREATE_PARTITIONS,
+                std.json.encode<MetaCmdCreatePartitionsPayload>(MetaCmdCreatePartitionsPayload {
+                    name: name.clone(),
+                    new_partitions: new_partitions.clone(),
+                }),
+            )
+        }
+        .AlterTopicConfigs { name, configs } => {
+            pack_tagged_json(
+                META_CMD_ALTER_TOPIC_CONFIGS,
+                std.json.encode<MetaCmdAlterTopicConfigsPayload>(MetaCmdAlterTopicConfigsPayload {
+                    name: name.clone(),
+                    configs: configs.clone(),
+                }),
+            )
+        }
+        .AlterBrokerConfigs { configs } => {
+            pack_tagged_json(
+                META_CMD_ALTER_BROKER_CONFIGS,
+                std.json.encode<MetaCmdAlterBrokerConfigsPayload>(MetaCmdAlterBrokerConfigsPayload { configs: configs.clone() }),
+            )
+        }
+        .AllocateProducerId { transactional_id, producer_id, producer_epoch, next_producer_id } => {
+            pack_tagged_json(
+                META_CMD_ALLOC_PRODUCER_ID,
+                std.json.encode<MetaCmdAllocProducerPayload>(MetaCmdAllocProducerPayload {
+                    transactional_id: transactional_id.clone(),
+                    producer_id,
+                    producer_epoch,
+                    next_producer_id,
+                }),
+            )
+        }
+        .SyncGroupCoordinator { groups, committed_offsets } => {
+            pack_tagged_json(
+                META_CMD_SYNC_GROUPS,
+                std.json.encode<MetaCmdSyncGroupsPayload>(MetaCmdSyncGroupsPayload {
+                    groups: groups.clone(),
+                    committed_offsets: committed_offsets.clone(),
+                }),
+            )
+        }
+        .UpdatePartitionAssignment { topic, partition_index, group_id, replicas, preferred_leader, assignment_epoch } => {
+            pack_tagged_json(
+                META_CMD_UPDATE_ASSIGNMENT,
+                std.json.encode<MetaCmdUpdateAssignmentPayload>(MetaCmdUpdateAssignmentPayload {
+                    topic: topic.clone(),
+                    partition_index,
+                    group_id,
+                    replicas: replicas.clone(),
+                    preferred_leader,
+                    assignment_epoch,
+                }),
+            )
+        }
+    }
+}
+
+priv fn slice_to_utf8(src: [u8]) -> str fails { Error } {
+    try {
+        std.text.from_utf8_slice(src)?
+    } catch {
+        std.Malformed { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "invalid UTF-8 in MetadataCommand" }
+    }
+}
+
+pub fn decode_metadata_command(src: [u8]) -> MetadataCommand fails { Error } {
+    if src.is_empty() {
+        return MetadataCommand.NoOp
+    }
+    let tag: u8 = src[0]
+    if tag == META_CMD_NOOP {
+        return MetadataCommand.NoOp
+    }
+    let text: str = slice_to_utf8(src[1..src.len()])?
+    if tag == META_CMD_CREATE_TOPIC {
+        let p: MetaCmdCreateTopicPayload = try {
+            std.json.decode<MetaCmdCreateTopicPayload>(text)?
+        } catch {
+            std.json.Bad { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "bad CreateTopic JSON" }
+        }
+        return MetadataCommand.CreateTopic {
+            name: p.name,
+            topic_id_hex: p.topic_id_hex,
+            topic_slot: p.topic_slot,
+            configs: p.configs,
+            partitions: p.partitions,
+        }
+    }
+    if tag == META_CMD_DELETE_TOPIC {
+        let p: MetaCmdDeleteTopicPayload = try {
+            std.json.decode<MetaCmdDeleteTopicPayload>(text)?
+        } catch {
+            std.json.Bad { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "bad DeleteTopic JSON" }
+        }
+        return MetadataCommand.DeleteTopic { name: p.name }
+    }
+    if tag == META_CMD_CREATE_PARTITIONS {
+        let p: MetaCmdCreatePartitionsPayload = try {
+            std.json.decode<MetaCmdCreatePartitionsPayload>(text)?
+        } catch {
+            std.json.Bad { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "bad CreatePartitions JSON" }
+        }
+        return MetadataCommand.CreatePartitions { name: p.name, new_partitions: p.new_partitions }
+    }
+    if tag == META_CMD_ALTER_TOPIC_CONFIGS {
+        let p: MetaCmdAlterTopicConfigsPayload = try {
+            std.json.decode<MetaCmdAlterTopicConfigsPayload>(text)?
+        } catch {
+            std.json.Bad { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "bad AlterTopicConfigs JSON" }
+        }
+        return MetadataCommand.AlterTopicConfigs { name: p.name, configs: p.configs }
+    }
+    if tag == META_CMD_ALTER_BROKER_CONFIGS {
+        let p: MetaCmdAlterBrokerConfigsPayload = try {
+            std.json.decode<MetaCmdAlterBrokerConfigsPayload>(text)?
+        } catch {
+            std.json.Bad { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "bad AlterBrokerConfigs JSON" }
+        }
+        return MetadataCommand.AlterBrokerConfigs { configs: p.configs }
+    }
+    if tag == META_CMD_ALLOC_PRODUCER_ID {
+        let p: MetaCmdAllocProducerPayload = try {
+            std.json.decode<MetaCmdAllocProducerPayload>(text)?
+        } catch {
+            std.json.Bad { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "bad AllocProducer JSON" }
+        }
+        return MetadataCommand.AllocateProducerId {
+            transactional_id: p.transactional_id,
+            producer_id: p.producer_id,
+            producer_epoch: p.producer_epoch,
+            next_producer_id: p.next_producer_id,
+        }
+    }
+    if tag == META_CMD_SYNC_GROUPS {
+        let p: MetaCmdSyncGroupsPayload = try {
+            std.json.decode<MetaCmdSyncGroupsPayload>(text)?
+        } catch {
+            std.json.Bad { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "bad SyncGroups JSON" }
+        }
+        return MetadataCommand.SyncGroupCoordinator {
+            groups: p.groups,
+            committed_offsets: p.committed_offsets,
+        }
+    }
+    if tag == META_CMD_UPDATE_ASSIGNMENT {
+        let p: MetaCmdUpdateAssignmentPayload = try {
+            std.json.decode<MetaCmdUpdateAssignmentPayload>(text)?
+        } catch {
+            std.json.Bad { .. } => fail Error.CorruptMetadata { path: "meta_raft", reason: "bad UpdateAssignment JSON" }
+        }
+        return MetadataCommand.UpdatePartitionAssignment {
+            topic: p.topic,
+            partition_index: p.partition_index,
+            group_id: p.group_id,
+            replicas: p.replicas,
+            preferred_leader: p.preferred_leader,
+            assignment_epoch: p.assignment_epoch,
+        }
+    }
+    fail Error.CorruptMetadata { path: "meta_raft", reason: "unknown MetadataCommand tag $tag" }
+}
+
+/// Computes rack-aware round-robin broker ordering (interleaving distinct racks when configured,
+/// otherwise ascending `node_id`), excluding fenced brokers.
+pub fn rack_aware_broker_ring(peers: Vec<nomak.raft.PeerInfo>, fenced: Vec<i32>) -> Vec<i32> {
+    let live: Vec<nomak.raft.PeerInfo> = []
+    for i in 0..peers.len() {
+        if !fenced.contains(peers[i].node_id) {
+            live.push(peers[i].clone())
+        }
+    }
+    if live.is_empty() {
+        return []
+    }
+    // Group brokers by rack name ("" for unracked), sorted by rack then broker_id.
+    let rack_names: Vec<str> = []
+    for i in 0..live.len() {
+        let r: str = (live[i].rack ?? "").clone()
+        if !rack_names.contains(r) {
+            rack_names.push(r)
+        }
+    }
+    rack_names.sort()
+    let buckets: Vec<Vec<i32>> = []
+    let max_bucket: u64 = 0
+    for ri in 0..rack_names.len() {
+        let ids: Vec<i32> = []
+        for pi in 0..live.len() {
+            let r: str = live[pi].rack ?? ""
+            if r == rack_names[ri] {
+                ids.push(live[pi].node_id)
+            }
+        }
+        ids.sort()
+        if ids.len() > max_bucket {
+            max_bucket = ids.len()
+        }
+        buckets.push(ids)
+    }
+    // Interleave across racks so consecutive ring slots belong to different racks.
+    let ring: Vec<i32> = Vec.with_capacity<i32>(live.len())
+    for pos in 0..max_bucket {
+        for b in 0..buckets.len() {
+            if pos < buckets[b].len() {
+                ring.push(buckets[b][pos])
+            }
+        }
+    }
+    ring
+}
+
+/// Deterministically assigns `count` partitions starting at `start_partition` across `peers`
+/// with replication factor `rf` and fresh monotonic `group_id`s starting at `first_group_id`.
+pub fn assign_partition_specs(
+    peers: Vec<nomak.raft.PeerInfo>,
+    fenced: Vec<i32>,
+    preferred_leader_counts: Map<i32, u64>,
+    topic_id: nomak.protocol.Uuid,
+    start_partition: i32,
+    count: i32,
+    rf: i16,
+    first_group_id: u64,
+) -> Vec<PartitionSpec> {
+    let ring: Vec<i32> = rack_aware_broker_ring(peers, fenced)
+    let n: u64 = ring.len()
+    let rf_u64: u64 = rf.to_u64()
+    if n == 0 || count <= 0 || rf_u64 == 0 || rf_u64 > n {
+        return []
+    }
+
+    // Pick starting ring offset on the broker with the fewest existing preferred leaders,
+    // tie-breaking deterministically via topic UUID.
+    let uuid_seed: u64 = (topic_id.bytes[0].to_u64() << 8) | topic_id.bytes[1].to_u64()
+    let start_idx: u64 = uuid_seed % n
+    let best_load: u64 = preferred_leader_counts.lookup(ring[start_idx]) ?? 0
+    for step in 1..n {
+        let cand: u64 = (start_idx + step) % n
+        let load: u64 = preferred_leader_counts.lookup(ring[cand]) ?? 0
+        if load < best_load {
+            best_load = load
+            start_idx = cand
+        }
+    }
+
+    let specs: Vec<PartitionSpec> = Vec.with_capacity<PartitionSpec>(count.to_u64())
+    for k in 0..count.to_u64() {
+        let p_idx: i32 = start_partition + k.to_i32()
+        let p_u64: u64 = p_idx.to_u64()
+        let replicas: Vec<i32> = Vec.with_capacity<i32>(rf_u64)
+        let first_slot: u64 = (start_idx + p_u64) % n
+        let pref: i32 = ring[first_slot]
+        replicas.push(pref)
+        let shift: u64 = if n > 1 { (p_u64 / n) % (n - 1) } else { 0 }
+        for r in 1..rf_u64 {
+            let slot: u64 = (first_slot + r + shift) % n
+            let bid: i32 = ring[slot]
+            if !replicas.contains(bid) {
+                replicas.push(bid)
+            } else {
+                // Fallback linear probe if shift collided with first_slot
+                for probe in 1..n {
+                    let fb: i32 = ring[(slot + probe) % n]
+                    if !replicas.contains(fb) {
+                        replicas.push(fb)
+                        break
+                    }
+                }
+            }
+        }
+        specs.push(PartitionSpec {
+            partition_index: p_idx,
+            group_id: first_group_id + k,
+            replicas,
+            preferred_leader: pref,
+            assignment_epoch: 1,
+        })
+    }
+    specs
+}
+
+/// Soft-state cache of dynamic per-partition leadership and ISR membership across the cluster.
+pub struct LeaderStatusCache {
+    priv entries: Map<u64, nomak.raft.LeaderStatusUpdate>
+}
+
+pub fn LeaderStatusCache.new() -> LeaderStatusCache {
+    LeaderStatusCache { entries: Map.new() }
+}
+
+/// Merges a soft-state update monotonically by `(leader_term, isr_version)`. Returns true if updated.
+pub fn LeaderStatusCache.merge(mut c: LeaderStatusCache, u: nomak.raft.LeaderStatusUpdate) -> bool {
+    match c.entries.lookup(u.group_id) {
+        .Some(cur) => {
+            if u.leader_term < cur.leader_term {
+                return false
+            }
+            if u.leader_term == cur.leader_term && u.isr_version < cur.isr_version {
+                return false
+            }
+            if u == cur {
+                return false
+            }
+            c.entries.insert(u.group_id, u.clone())
+            true
+        }
+        .None => {
+            c.entries.insert(u.group_id, u.clone())
+            true
+        }
+    }
+}
+
+pub fn LeaderStatusCache.get(c: LeaderStatusCache, group_id: u64) -> Option<nomak.raft.LeaderStatusUpdate> {
+    c.entries.lookup(group_id)
+}
+
+pub fn LeaderStatusCache.remove(mut c: LeaderStatusCache, group_id: u64) {
+    let _ = c.entries.remove(group_id)
+}
+
+pub fn LeaderStatusCache.all(c: LeaderStatusCache) -> Vec<nomak.raft.LeaderStatusUpdate> {
+    let keys: [u64] = c.entries.keys_view()
+    let out: Vec<nomak.raft.LeaderStatusUpdate> = Vec.with_capacity<nomak.raft.LeaderStatusUpdate>(keys.len())
+    for i in 0..keys.len() {
+        if c.entries.lookup(keys[i]) is .Some(u) {
+            out.push(u)
+        }
+    }
+    out
+}
+
+/// Computes `owner_shard(topic_slot, partition_index, num_shards)` matching `docs/design/multicore.md`.
+@inline
+pub fn multiraft_owner_shard(topic_slot: u64, partition_index: i32, num_shards: u64) -> u64 {
+    if num_shards <= 1 {
+        return 0
+    }
+    (topic_slot + partition_index.to_u64()) % num_shards
+}
+
+/// Saves a Group 0 `MetadataSnapshot` atomically to `<data_dir>/meta/snapshots/latest.json`.
+pub fn save_group0_snapshot(data_dir: str, snap: MetadataSnapshot) needs { std.sys.Fs } fails { Error } {
+    let dir: str = std.path.join(std.path.join(data_dir, "meta"), "snapshots")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let path: str = std.path.join(dir, "latest.json")
+    let raw: str = std.json.encode<MetadataSnapshot>(snap)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(raw))?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Loads the latest Group 0 `MetadataSnapshot` from `<data_dir>/meta/snapshots/latest.json`, if present.
+pub fn load_group0_snapshot(data_dir: str) -> Option<MetadataSnapshot> needs { std.sys.Fs } fails { Error } {
+    let path: str = std.path.join(std.path.join(std.path.join(data_dir, "meta"), "snapshots"), "latest.json")
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if !exists {
+        return .None
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io { kind, path: ep }
+        std.Malformed { .. } => fail Error.CorruptMetadata { path, reason: "group0 snapshot is not valid UTF-8" }
+    }
+    let snap: MetadataSnapshot = try {
+        std.json.decode<MetadataSnapshot>(text)?
+    } catch {
+        std.json.Bad { .. } => fail Error.CorruptMetadata { path, reason: "group0 snapshot is not valid JSON" }
+    }
+    .Some(snap)
+}
+
+/// Saves the broker-local v2 Multi-Raft header to `<data_dir>/metadata.json`.
+pub fn save_multiraft_header(data_dir: str, hdr: MultiRaftBrokerHeader) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let path: str = metadata_path(data_dir)
+    let raw: str = std.json.encode<MultiRaftBrokerHeader>(hdr)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(raw))?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Fails closed if `data_dir` contains a legacy v1 single-log Raft directory (`<data_dir>/raft/hard_state.json`)
+/// without a v2 Multi-Raft header, directing the operator to `nomak migrate-multiraft`.
+pub fn check_multiraft_data_dir(data_dir: str) -> Option<MultiRaftBrokerHeader> needs { std.sys.Fs } fails { Error } {
+    let mpath: str = metadata_path(data_dir)
+    let has_meta: bool = try {
+        std.sys.Fs.exists(mpath)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let legacy_hs: str = std.path.join(std.path.join(data_dir, "raft"), nomak.raft.HARD_STATE_FILE_NAME)
+    let has_legacy_raft: bool = try {
+        std.sys.Fs.exists(legacy_hs)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    if !has_meta {
+        if has_legacy_raft {
+            fail Error.InvalidConfig {
+                reason: "legacy v1 single-log Raft directory detected at $data_dir; run `nomak migrate-multiraft` before starting in Multi-Raft mode",
+            }
+        }
+        return .None
+    }
+
+    let text: str = try {
+        std.sys.Fs.read_text(mpath)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io { kind, path: ep }
+        std.Malformed { .. } => fail Error.CorruptMetadata { path: mpath, reason: "metadata.json is not valid UTF-8" }
+    }
+    // Try decoding as v2 MultiRaftBrokerHeader first.
+    let v2_res: Result<MultiRaftBrokerHeader, std.json.Bad> = try {
+        .Ok(std.json.decode<MultiRaftBrokerHeader>(text)?)
+    } catch {
+        e => .Err(e)
+    }
+    if v2_res is .Ok(hdr) && hdr.version == MULTIRAFT_METADATA_VERSION && hdr.cluster_mode == CLUSTER_MODE_MULTIRAFT {
+        return .Some(hdr)
+    }
+    // Legacy v1 metadata.json with Raft state or existing topics: fail closed!
+    fail Error.InvalidConfig {
+        reason: "legacy v1 metadata.json detected at $mpath; run `nomak migrate-multiraft --data-dir $data_dir ...` before starting in Multi-Raft mode",
+    }
+}

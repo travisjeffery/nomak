@@ -1,93 +1,149 @@
 namespace nomak.raft
 
-/// Pure, deterministic Raft consensus state machine (Ongaro & Ousterhout, Figure 2).
+/// Pure, deterministic Raft consensus state machine (Ongaro & Ousterhout, Figure 2 + Multi-Raft
+/// extensions: PreVote, prefix compaction & InstallSnapshot, TimeoutNow leadership transfer,
+/// non-voting learners / single-step ConfChange, coalesced heartbeats, quiescence, and leases).
 ///
-/// Requires zero I/O capabilities (`caps: []`): callers advance logical time via [[Node.tick]],
-/// feed incoming peer RPCs via [[Node.step]], submit leader proposals via [[Node.propose]],
-/// and drain durable storage updates, outbound RPCs, and committed entries via [[Node.take_ready]].
+/// Requires zero I/O capabilities (`caps: []`): callers advance logical time via [[Node.tick]] or
+/// [[Node.tick_coalesced]], feed incoming peer RPCs via [[Node.step]], submit leader proposals via
+/// [[Node.propose]], and drain durable storage updates, outbound RPCs, and committed entries via
+/// [[Node.take_ready]].
 pub struct Node {
     priv config: Config
+    priv group_id: u64
     priv id: i32
-    priv peer_ids: Vec<i32>
+    /// Voting members of this Raft group (sorted).
+    priv voter_ids: Vec<i32>
+    /// Non-voting learners replicated by this Raft group (sorted).
+    priv learner_ids: Vec<i32>
     priv role: Role
     priv current_term: u64
     priv voted_for: Option<i32>
     priv leader_id: Option<i32>
-    /// 1-based Raft log stored in 0-based vector (`log[i].index == i + 1`).
+    /// Compacted snapshot floor: `log[i].index == snapshot_index + 1 + i`.
+    priv snapshot_index: u64
+    priv snapshot_term: u64
+    /// Optional compact snapshot payload bytes served to lagging followers when `next_index <= snapshot_index`.
+    priv snapshot_data: Vec<u8>
+    /// Suffix of Raft log entries strictly above `snapshot_index`.
     priv log: Vec<LogEntry>
     priv commit_index: u64
     priv last_applied: u64
     priv votes_granted: Vec<i32>
+    priv pre_vote_active: bool
+    priv pre_votes_granted: Vec<i32>
     priv next_index: Map<i32, u64>
     priv match_index: Map<i32, u64>
+    priv peer_last_ack_tick: Map<i32, u64>
+    priv tick_count: u64
     priv election_elapsed: u64
     priv heartbeat_elapsed: u64
     priv election_timeout: u64
+    priv idle_ticks: u64
+    priv quiescent: bool
+    priv transfer_target: Option<i32>
+    priv transfer_elapsed: u64
     priv rng: std.rand.Rng
     /// Highest 1-based log index already persisted (or returned in a previous `Ready`).
     priv persisted_len: u64
     /// Lowest 1-based log index invalidated by conflict truncation since last `take_ready()`.
     priv dirty_truncate_from: Option<u64>
+    priv pending_snapshot: Option<InstallSnapshotRequest>
     priv hard_state_dirty: bool
     priv outbox: Vec<Message>
 }
 
-priv fn draw_election_timeout(mut rng: std.rand.Rng, cfg: Config) -> u64 {
+priv fn draw_election_timeout(mut rng: std.rand.Rng, cfg: Config, initial: bool) -> u64 {
     let span: u64 = cfg.election_timeout_max_ticks - cfg.election_timeout_min_ticks + 1
+    if initial && cfg.group_id != METADATA_GROUP_ID {
+        if cfg.preferred_leader {
+            let fast: u64 = cfg.election_timeout_min_ticks / 2
+            return if fast == 0 { 1 } else { fast }
+        }
+        return cfg.election_timeout_max_ticks + rng.below(span)
+    }
     cfg.election_timeout_min_ticks + rng.below(span)
 }
 
 /// Initializes a fresh [[Node]] with empty log and term 0.
 pub fn Node.new(config: Config) -> Node fails { Error } {
-    Node.restore(config, HardState {}, [])?
+    Node.restore_with_snapshot(config, HardState {}, SnapshotMeta {}, [])?
 }
 
-/// Restores a [[Node]] from persisted [[HardState]] and Raft log entries loaded from [[Store]].
+/// Restores a [[Node]] from persisted [[HardState]] and 1-based Raft log entries loaded from [[Store]].
 pub fn Node.restore(
     config: Config,
     hard_state: HardState,
     entries: Vec<LogEntry>,
 ) -> Node fails { Error } {
+    Node.restore_with_snapshot(config, hard_state, SnapshotMeta {}, entries)?
+}
+
+/// Restores a [[Node]] from persisted [[HardState]], compacted [[SnapshotMeta]], and the log
+/// suffix starting at `snapshot.index + 1`.
+pub fn Node.restore_with_snapshot(
+    config: Config,
+    hard_state: HardState,
+    snapshot: SnapshotMeta,
+    entries: Vec<LogEntry>,
+) -> Node fails { Error } {
     config.validate()?
     for i in 0..entries.len() {
-        let expected_index: u64 = i + 1
+        let expected_index: u64 = snapshot.index + i + 1
         if entries[i].index != expected_index {
             fail Error.InvalidConfig {
                 reason: "restored raft log entry index mismatch at slot $i: expected $expected_index, got ${entries[i].index}",
             }
         }
     }
-    let peer_ids: Vec<i32> = config.member_ids()
-    let seed: u64 = std.rand.splitmix_mix(config.election_seed ^ config.node_id.to_u64())
+    let voter_ids: Vec<i32> = config.member_ids()
+    let learner_ids: Vec<i32> = config.learner_ids()
+    let mixed_seed: u64 = config.election_seed ^ config.node_id.to_u64() ^ std.rand.splitmix_mix(config.group_id)
+    let seed: u64 = std.rand.splitmix_mix(mixed_seed)
     let rng: std.rand.Rng = std.rand.seeded(seed)
-    let timeout: u64 = draw_election_timeout(mut rng, config)
-    let persisted_len: u64 = entries.len()
+    let timeout: u64 = draw_election_timeout(mut rng, config, true)
+    let persisted_len: u64 = snapshot.index + entries.len()
 
     Node {
         config: config.clone(),
+        group_id: config.group_id,
         id: config.node_id,
-        peer_ids,
+        voter_ids,
+        learner_ids,
         role: Role.Follower,
         current_term: hard_state.current_term,
         voted_for: hard_state.voted_for,
         leader_id: .None,
+        snapshot_index: snapshot.index,
+        snapshot_term: snapshot.term,
+        snapshot_data: [],
         log: entries.clone(),
-        commit_index: 0,
-        last_applied: 0,
+        commit_index: snapshot.index,
+        last_applied: snapshot.index,
         votes_granted: [],
+        pre_vote_active: false,
+        pre_votes_granted: [],
         next_index: Map.new(),
         match_index: Map.new(),
+        peer_last_ack_tick: Map.new(),
+        tick_count: 0,
         election_elapsed: 0,
         heartbeat_elapsed: 0,
         election_timeout: timeout,
+        idle_ticks: 0,
+        quiescent: false,
+        transfer_target: .None,
+        transfer_elapsed: 0,
         rng,
         persisted_len,
         dirty_truncate_from: .None,
+        pending_snapshot: .None,
         hard_state_dirty: false,
         outbox: [],
     }
 }
 
+pub fn Node.group_id(n: Node) -> u64 { n.group_id }
 pub fn Node.id(n: Node) -> i32 { n.id }
 pub fn Node.role(n: Node) -> Role { n.role }
 pub fn Node.is_leader(n: Node) -> bool { n.role is .Leader }
@@ -96,9 +152,27 @@ pub fn Node.voted_for(n: Node) -> Option<i32> { n.voted_for }
 pub fn Node.leader_id(n: Node) -> Option<i32> { n.leader_id }
 pub fn Node.commit_index(n: Node) -> u64 { n.commit_index }
 pub fn Node.last_applied(n: Node) -> u64 { n.last_applied }
-pub fn Node.last_log_index(n: Node) -> u64 { n.log.len() }
-pub fn Node.member_ids(n: Node) -> Vec<i32> { n.peer_ids.clone() }
+pub fn Node.snapshot_index(n: Node) -> u64 { n.snapshot_index }
+pub fn Node.snapshot_term(n: Node) -> u64 { n.snapshot_term }
+pub fn Node.snapshot_meta(n: Node) -> SnapshotMeta {
+    SnapshotMeta { index: n.snapshot_index, term: n.snapshot_term }
+}
+pub fn Node.last_log_index(n: Node) -> u64 { n.snapshot_index + n.log.len() }
+pub fn Node.member_ids(n: Node) -> Vec<i32> { n.voter_ids.clone() }
+pub fn Node.learner_ids(n: Node) -> Vec<i32> { n.learner_ids.clone() }
 pub fn Node.election_timeout_ticks(n: Node) -> u64 { n.election_timeout }
+pub fn Node.is_quiescent(n: Node) -> bool { n.quiescent }
+pub fn Node.is_pre_voting(n: Node) -> bool { n.pre_vote_active }
+pub fn Node.transfer_target(n: Node) -> Option<i32> { n.transfer_target }
+pub fn Node.tick_count(n: Node) -> u64 { n.tick_count }
+
+pub fn Node.is_voter(n: Node) -> bool {
+    n.voter_ids.contains(n.id)
+}
+
+pub fn Node.is_learner(n: Node) -> bool {
+    n.learner_ids.contains(n.id)
+}
 
 pub fn Node.hard_state(n: Node) -> HardState {
     HardState { current_term: n.current_term, voted_for: n.voted_for }
@@ -106,28 +180,66 @@ pub fn Node.hard_state(n: Node) -> HardState {
 
 /// Returns the term of the entry at 1-based `index`, or `0` if `index == 0` or out of bounds.
 pub fn Node.term_at(n: Node, index: u64) -> u64 {
-    if index == 0 || index > n.log.len() {
+    if index == 0 {
         return 0
     }
-    n.log[index - 1].term
+    if index == n.snapshot_index {
+        return n.snapshot_term
+    }
+    if index < n.snapshot_index || index > n.last_log_index() {
+        return 0
+    }
+    n.log[index - n.snapshot_index - 1].term
 }
 
-/// Returns the term of the last log entry, or `0` when the log is empty.
+/// Returns the term of the last log entry (or `snapshot_term` when suffix is empty).
 pub fn Node.last_log_term(n: Node) -> u64 {
-    n.term_at(n.log.len())
+    n.term_at(n.last_log_index())
 }
 
-/// Returns a clone of the entry at 1-based `index`, or `.None` if absent.
+/// Returns a clone of the entry at 1-based `index`, or `.None` if absent or compacted.
 pub fn Node.entry_at(n: Node, index: u64) -> Option<LogEntry> {
-    if index == 0 || index > n.log.len() {
+    if index <= n.snapshot_index || index > n.last_log_index() {
         return .None
     }
-    .Some(n.log[index - 1].clone())
+    .Some(n.log[index - n.snapshot_index - 1].clone())
 }
 
-/// Returns a clone of the full Raft log.
+/// Returns a clone of the in-memory Raft log suffix above `snapshot_index`.
 pub fn Node.entries(n: Node) -> Vec<LogEntry> {
     n.log.clone()
+}
+
+/// Updates the compact snapshot payload served via `InstallSnapshot` to lagging followers.
+pub fn Node.set_snapshot_data(mut n: Node, data: Vec<u8>) {
+    n.snapshot_data = data.clone()
+}
+
+/// Compacts the in-memory Raft log prefix through `compact_index` (`<= commit_index`).
+pub fn Node.compact_to(mut n: Node, compact_index: u64) fails { Error } {
+    if compact_index <= n.snapshot_index {
+        return
+    }
+    if compact_index > n.commit_index || compact_index > n.last_log_index() {
+        fail Error.InvalidConfig {
+            reason: "cannot compact raft log to $compact_index beyond commit_index ${n.commit_index}",
+        }
+    }
+    let new_term: u64 = n.term_at(compact_index)
+    let drop_count: u64 = compact_index - n.snapshot_index
+    let kept: Vec<LogEntry> = Vec.with_capacity<LogEntry>(n.log.len() - drop_count)
+    for i in drop_count..n.log.len() {
+        kept.push(n.log[i].clone())
+    }
+    n.log = kept
+    n.snapshot_index = compact_index
+    n.snapshot_term = new_term
+    if n.persisted_len < compact_index {
+        n.persisted_len = compact_index
+    }
+    if n.last_applied < compact_index {
+        n.last_applied = compact_index
+    }
 }
 
 /// Returns the leader's tracked `match_index` for `peer_id` (`.None` if not leader or unknown peer).
@@ -146,18 +258,106 @@ pub fn Node.peer_next_index(n: Node, peer_id: i32) -> Option<u64> {
     n.next_index.lookup(peer_id)
 }
 
-priv fn Node.is_member(n: Node, node_id: i32) -> bool {
-    for i in 0..n.peer_ids.len() {
-        if n.peer_ids[i] == node_id {
-            return true
+/// Returns true iff this node is leader and a voter majority has acknowledged a heartbeat or
+/// `AppendEntries` within `max_staleness_ticks` (always true for single-voter leaders).
+pub fn Node.has_quorum_lease(n: Node, max_staleness_ticks: u64) -> bool {
+    if !(n.role is .Leader) {
+        return false
+    }
+    let q: u64 = quorum_size(n.voter_ids.len())
+    if q <= 1 {
+        return true
+    }
+    let fresh: u64 = 1 // self
+    for i in 0..n.voter_ids.len() {
+        let pid: i32 = n.voter_ids[i]
+        if pid == n.id {
+            continue
+        }
+        if n.peer_last_ack_tick.lookup(pid) is .Some(last_tick) {
+            if n.tick_count >= last_tick && (n.tick_count - last_tick) <= max_staleness_ticks {
+                fresh += 1
+            }
         }
     }
-    false
+    fresh >= q
+}
+
+/// Returns the sorted list of voting replicas currently considered in-sync (Kafka ISR).
+pub fn Node.in_sync_voters(n: Node, max_lag_ticks: u64, max_lag_entries: u64) -> Vec<i32> {
+    if !(n.role is .Leader) {
+        return []
+    }
+    let out: Vec<i32> = [n.id]
+    let last_idx: u64 = n.last_log_index()
+    for i in 0..n.voter_ids.len() {
+        let pid: i32 = n.voter_ids[i]
+        if pid == n.id {
+            continue
+        }
+        let fresh: bool = match n.peer_last_ack_tick.lookup(pid) {
+            .Some(lt) => n.tick_count >= lt && (n.tick_count - lt) <= max_lag_ticks
+            .None => false
+        }
+        if !fresh {
+            continue
+        }
+        let mi: u64 = n.match_index.lookup(pid) ?? 0
+        let lag: u64 = if last_idx > mi { last_idx - mi } else { 0 }
+        if lag <= max_lag_entries || mi >= n.commit_index {
+            out.push(pid)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Counts how many voting replicas (including self) have `match_index >= target_index`.
+pub fn Node.voters_matching_at_least(n: Node, target_index: u64) -> u64 {
+    if !(n.role is .Leader) {
+        return 0
+    }
+    let count: u64 = if n.last_log_index() >= target_index { 1 } else { 0 }
+    for i in 0..n.voter_ids.len() {
+        let pid: i32 = n.voter_ids[i]
+        if pid == n.id {
+            continue
+        }
+        if (n.match_index.lookup(pid) ?? 0) >= target_index {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Wakes a quiescent node (e.g. on local traffic or broker-level peer failure detection).
+pub fn Node.wake(mut n: Node) {
+    n.quiescent = false
+    n.idle_ticks = 0
+}
+
+priv fn Node.is_member(n: Node, node_id: i32) -> bool {
+    n.voter_ids.contains(node_id) || n.learner_ids.contains(node_id)
+}
+
+priv fn Node.all_remote_peer_ids(n: Node) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(n.voter_ids.len() + n.learner_ids.len())
+    for i in 0..n.voter_ids.len() {
+        if n.voter_ids[i] != n.id {
+            out.push(n.voter_ids[i])
+        }
+    }
+    for i in 0..n.learner_ids.len() {
+        if n.learner_ids[i] != n.id && !out.contains(n.learner_ids[i]) {
+            out.push(n.learner_ids[i])
+        }
+    }
+    out
 }
 
 priv fn Node.reset_election_timer(mut n: Node) {
     n.election_elapsed = 0
-    n.election_timeout = draw_election_timeout(mut n.rng, n.config)
+    n.election_timeout = draw_election_timeout(mut n.rng, n.config, false)
 }
 
 priv fn Node.set_hard_state(mut n: Node, term: u64, voted_for: Option<i32>) {
@@ -174,23 +374,36 @@ priv fn Node.become_follower(mut n: Node, term: u64, leader: Option<i32>) {
     n.role = Role.Follower
     n.leader_id = leader
     n.votes_granted.clear()
+    n.pre_vote_active = false
+    n.pre_votes_granted.clear()
     n.next_index = Map.new()
     n.match_index = Map.new()
+    n.peer_last_ack_tick = Map.new()
     n.heartbeat_elapsed = 0
+    n.idle_ticks = 0
+    n.quiescent = false
+    n.transfer_target = .None
+    n.transfer_elapsed = 0
     n.reset_election_timer()
 }
 
-priv fn Node.truncate_log_to_len(mut n: Node, new_len: u64) {
-    if new_len >= n.log.len() {
+priv fn Node.truncate_log_to_last_index(mut n: Node, new_last_index: u64) {
+    if new_last_index >= n.last_log_index() {
         return
     }
-    let kept: Vec<LogEntry> = Vec.with_capacity<LogEntry>(new_len)
-    for i in 0..new_len {
+    let new_suffix_len: u64 = if new_last_index > n.snapshot_index {
+        new_last_index - n.snapshot_index
+    } else {
+        0
+    }
+    let kept: Vec<LogEntry> = Vec.with_capacity<LogEntry>(new_suffix_len)
+    for i in 0..new_suffix_len {
         kept.push(n.log[i].clone())
     }
     n.log = kept
-    if new_len < n.persisted_len {
-        let from_idx: u64 = new_len + 1
+    let effective_last: u64 = n.snapshot_index + new_suffix_len
+    if effective_last < n.persisted_len {
+        let from_idx: u64 = effective_last + 1
         match n.dirty_truncate_from {
             .Some(prev) => {
                 if from_idx < prev {
@@ -201,12 +414,12 @@ priv fn Node.truncate_log_to_len(mut n: Node, new_len: u64) {
                 n.dirty_truncate_from = .Some(from_idx)
             }
         }
-        n.persisted_len = new_len
+        n.persisted_len = effective_last
     }
 }
 
 priv fn Node.append_local_entry(mut n: Node, data: Vec<u8>) -> u64 {
-    let idx: u64 = n.log.len() + 1
+    let idx: u64 = n.last_log_index() + 1
     n.log.push(LogEntry {
         index: idx,
         term: n.current_term,
@@ -219,29 +432,54 @@ priv fn Node.send_append_entries_to(mut n: Node, peer_id: i32) {
     if peer_id == n.id {
         return
     }
-    let next_idx: u64 = n.next_index.lookup(peer_id) ?? (n.log.len() + 1)
-    let clamped_next: u64 = if next_idx < 1 {
-        1
-    } else if next_idx > n.log.len() + 1 {
-        n.log.len() + 1
+    let last_idx: u64 = n.last_log_index()
+    let next_idx: u64 = n.next_index.lookup(peer_id) ?? (last_idx + 1)
+
+    // If follower lags behind our compacted snapshot floor, send InstallSnapshot instead!
+    if next_idx <= n.snapshot_index && n.snapshot_index > 0 {
+        n.outbox.push(Message {
+            group_id: n.group_id,
+            from: n.id,
+            to: peer_id,
+            payload: MessagePayload.InstallSnapshotReq {
+                req: InstallSnapshotRequest {
+                    term: n.current_term,
+                    leader_id: n.id,
+                    last_included_index: n.snapshot_index,
+                    last_included_term: n.snapshot_term,
+                    offset: 0,
+                    data: n.snapshot_data.clone(),
+                    done: true,
+                },
+            },
+        })
+        return
+    }
+
+    let clamped_next: u64 = if next_idx < n.snapshot_index + 1 {
+        n.snapshot_index + 1
+    } else if next_idx > last_idx + 1 {
+        last_idx + 1
     } else {
         next_idx
     }
     let prev_log_index: u64 = clamped_next - 1
     let prev_log_term: u64 = n.term_at(prev_log_index)
 
-    let available: u64 = if clamped_next <= n.log.len() { n.log.len() - clamped_next + 1 } else { 0 }
+    let available: u64 = if clamped_next <= last_idx { last_idx - clamped_next + 1 } else { 0 }
     let count: u64 = if available > n.config.max_entries_per_append {
         n.config.max_entries_per_append
     } else {
         available
     }
     let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(count)
+    let start_slot: u64 = clamped_next - n.snapshot_index - 1
     for offset in 0..count {
-        entries.push(n.log[clamped_next - 1 + offset].clone())
+        entries.push(n.log[start_slot + offset].clone())
     }
 
     n.outbox.push(Message {
+        group_id: n.group_id,
         from: n.id,
         to: peer_id,
         payload: MessagePayload.AppendEntriesReq {
@@ -258,11 +496,9 @@ priv fn Node.send_append_entries_to(mut n: Node, peer_id: i32) {
 }
 
 priv fn Node.broadcast_append_entries(mut n: Node) {
-    for i in 0..n.peer_ids.len() {
-        let pid: i32 = n.peer_ids[i]
-        if pid != n.id {
-            n.send_append_entries_to(pid)
-        }
+    let remotes: Vec<i32> = n.all_remote_peer_ids()
+    for i in 0..remotes.len() {
+        n.send_append_entries_to(remotes[i])
     }
 }
 
@@ -270,17 +506,20 @@ priv fn Node.advance_leader_commit_index(mut n: Node) {
     if !(n.role is .Leader) {
         return
     }
-    let matches: Vec<u64> = Vec.with_capacity<u64>(n.peer_ids.len())
-    for i in 0..n.peer_ids.len() {
-        let pid: i32 = n.peer_ids[i]
+    let matches: Vec<u64> = Vec.with_capacity<u64>(n.voter_ids.len())
+    for i in 0..n.voter_ids.len() {
+        let pid: i32 = n.voter_ids[i]
         if pid == n.id {
-            matches.push(n.log.len())
+            matches.push(n.last_log_index())
         } else {
             matches.push(n.match_index.lookup(pid) ?? 0)
         }
     }
+    if matches.is_empty() {
+        return
+    }
     matches.sort()
-    let q: u64 = quorum_size(n.peer_ids.len())
+    let q: u64 = quorum_size(n.voter_ids.len())
     let candidate_commit: u64 = matches[matches.len() - q]
     // Raft Figure 2 & Section 5.4.2: a leader may only directly commit entries from its own term.
     if candidate_commit > n.commit_index && n.term_at(candidate_commit) == n.current_term {
@@ -293,19 +532,35 @@ priv fn Node.become_leader(mut n: Node) {
     n.leader_id = .Some(n.id)
     n.heartbeat_elapsed = 0
     n.election_elapsed = 0
+    n.idle_ticks = 0
+    n.quiescent = false
+    n.pre_vote_active = false
+    n.pre_votes_granted.clear()
     n.votes_granted.clear()
+    n.transfer_target = .None
+    n.transfer_elapsed = 0
 
-    let next_idx: u64 = n.log.len() + 1
+    let last_idx: u64 = n.last_log_index()
+    let next_idx: u64 = last_idx + 1
     n.next_index = Map.new()
     n.match_index = Map.new()
-    for i in 0..n.peer_ids.len() {
-        let pid: i32 = n.peer_ids[i]
+    n.peer_last_ack_tick = Map.new()
+    for i in 0..n.voter_ids.len() {
+        let pid: i32 = n.voter_ids[i]
         if pid == n.id {
             n.next_index.insert(pid, next_idx)
-            n.match_index.insert(pid, n.log.len())
+            n.match_index.insert(pid, last_idx)
+            n.peer_last_ack_tick.insert(pid, n.tick_count)
         } else {
             n.next_index.insert(pid, next_idx)
             n.match_index.insert(pid, 0)
+        }
+    }
+    for i in 0..n.learner_ids.len() {
+        let lid: i32 = n.learner_ids[i]
+        if lid != n.id {
+            n.next_index.insert(lid, next_idx)
+            n.match_index.insert(lid, 0)
         }
     }
 
@@ -319,30 +574,80 @@ priv fn Node.become_leader(mut n: Node) {
     n.broadcast_append_entries()
 }
 
+/// Starts an Ongaro §9.6 PreVote round without bumping `current_term` or touching `voted_for`.
+pub fn Node.start_pre_election(mut n: Node) {
+    if !n.is_voter() {
+        return
+    }
+    n.wake()
+    n.pre_vote_active = true
+    n.pre_votes_granted = [n.id]
+    n.reset_election_timer()
+
+    if n.pre_votes_granted.len() >= quorum_size(n.voter_ids.len()) {
+        n.pre_vote_active = false
+        n.start_election()
+        return
+    }
+
+    let next_term: u64 = n.current_term + 1
+    let last_idx: u64 = n.last_log_index()
+    let last_term: u64 = n.term_at(last_idx)
+    for i in 0..n.voter_ids.len() {
+        let pid: i32 = n.voter_ids[i]
+        if pid != n.id {
+            n.outbox.push(Message {
+                group_id: n.group_id,
+                from: n.id,
+                to: pid,
+                payload: MessagePayload.RequestVoteReq {
+                    req: RequestVoteRequest {
+                        term: next_term,
+                        candidate_id: n.id,
+                        last_log_index: last_idx,
+                        last_log_term: last_term,
+                        pre_vote: true,
+                    },
+                },
+            })
+        }
+    }
+}
+
 /// Immediately starts a new election (incrementing `current_term`, voting for self, and emitting
-/// `RequestVote` RPCs to peers). Single-node clusters elect themselves immediately.
+/// `RequestVote` RPCs to voters). Single-voter groups elect themselves immediately.
 pub fn Node.start_election(mut n: Node) {
+    if !n.is_voter() {
+        return
+    }
+    n.wake()
     let new_term: u64 = n.current_term + 1
     n.set_hard_state(new_term, .Some(n.id))
     n.role = Role.Candidate
     n.leader_id = .None
+    n.pre_vote_active = false
+    n.pre_votes_granted.clear()
     n.votes_granted = [n.id]
     n.next_index = Map.new()
     n.match_index = Map.new()
+    n.peer_last_ack_tick = Map.new()
     n.heartbeat_elapsed = 0
+    n.transfer_target = .None
+    n.transfer_elapsed = 0
     n.reset_election_timer()
 
-    if n.votes_granted.len() >= quorum_size(n.peer_ids.len()) {
+    if n.votes_granted.len() >= quorum_size(n.voter_ids.len()) {
         n.become_leader()
         return
     }
 
-    let last_idx: u64 = n.log.len()
+    let last_idx: u64 = n.last_log_index()
     let last_term: u64 = n.term_at(last_idx)
-    for i in 0..n.peer_ids.len() {
-        let pid: i32 = n.peer_ids[i]
+    for i in 0..n.voter_ids.len() {
+        let pid: i32 = n.voter_ids[i]
         if pid != n.id {
             n.outbox.push(Message {
+                group_id: n.group_id,
                 from: n.id,
                 to: pid,
                 payload: MessagePayload.RequestVoteReq {
@@ -351,6 +656,7 @@ pub fn Node.start_election(mut n: Node) {
                         candidate_id: n.id,
                         last_log_index: last_idx,
                         last_log_term: last_term,
+                        pre_vote: false,
                     },
                 },
             })
@@ -358,13 +664,129 @@ pub fn Node.start_election(mut n: Node) {
     }
 }
 
-/// Advances the node's logical clock by one tick.
-///
-/// - Leaders broadcast periodic heartbeats / replication batches every `heartbeat_interval_ticks`.
-/// - Followers and Candidates start a new election once `election_elapsed >= election_timeout`.
+/// Initiates leadership transfer (Ongaro thesis §3.10) to voting member `target_id`.
+pub fn Node.transfer_leadership(mut n: Node, target_id: i32) fails { Error } {
+    if !(n.role is .Leader) {
+        fail Error.NotLeader { leader_id: n.leader_id }
+    }
+    if !n.voter_ids.contains(target_id) {
+        fail Error.InvalidConfig { reason: "transfer target $target_id is not a voting member" }
+    }
+    if target_id == n.id {
+        return
+    }
+    n.wake()
+    n.transfer_target = .Some(target_id)
+    n.transfer_elapsed = 0
+    let target_match: u64 = n.match_index.lookup(target_id) ?? 0
+    if target_match >= n.last_log_index() {
+        n.outbox.push(Message {
+            group_id: n.group_id,
+            from: n.id,
+            to: target_id,
+            payload: MessagePayload.TimeoutNow {
+                req: TimeoutNowRequest { term: n.current_term },
+            },
+        })
+    } else {
+        n.send_append_entries_to(target_id)
+    }
+}
+
+/// Applies a committed single-server membership change (`AddLearner`, `PromoteVoter`, `RemoveNode`).
+pub fn Node.apply_conf_change(mut n: Node, kind: ConfChangeKind, node_id: i32) {
+    n.wake()
+    match kind {
+        .AddLearner => {
+            if !n.voter_ids.contains(node_id) && !n.learner_ids.contains(node_id) {
+                n.learner_ids.push(node_id)
+                n.learner_ids.sort()
+                if n.role is .Leader {
+                    n.next_index.insert(node_id, n.last_log_index() + 1)
+                    n.match_index.insert(node_id, 0)
+                    n.send_append_entries_to(node_id)
+                }
+            }
+        }
+        .PromoteVoter => {
+            if n.learner_ids.contains(node_id) {
+                let kept_l: Vec<i32> = []
+                for i in 0..n.learner_ids.len() {
+                    if n.learner_ids[i] != node_id {
+                        kept_l.push(n.learner_ids[i])
+                    }
+                }
+                n.learner_ids = kept_l
+            }
+            if !n.voter_ids.contains(node_id) {
+                n.voter_ids.push(node_id)
+                n.voter_ids.sort()
+            }
+            if n.role is .Leader {
+                if n.next_index.lookup(node_id) is .None {
+                    n.next_index.insert(node_id, n.last_log_index() + 1)
+                    n.match_index.insert(node_id, 0)
+                }
+                n.advance_leader_commit_index()
+            }
+        }
+        .RemoveNode => {
+            let kept_v: Vec<i32> = []
+            for i in 0..n.voter_ids.len() {
+                if n.voter_ids[i] != node_id {
+                    kept_v.push(n.voter_ids[i])
+                }
+            }
+            n.voter_ids = kept_v
+            let kept_l: Vec<i32> = []
+            for i in 0..n.learner_ids.len() {
+                if n.learner_ids[i] != node_id {
+                    kept_l.push(n.learner_ids[i])
+                }
+            }
+            n.learner_ids = kept_l
+            let _ = n.next_index.remove(node_id)
+            let _ = n.match_index.remove(node_id)
+            let _ = n.peer_last_ack_tick.remove(node_id)
+            if node_id == n.id && n.role is .Leader {
+                n.become_follower(n.current_term, .None)
+            } else if n.role is .Leader {
+                n.advance_leader_commit_index()
+            }
+        }
+    }
+}
+
+priv fn Node.all_peers_caught_up(n: Node) -> bool {
+    let last_idx: u64 = n.last_log_index()
+    if n.commit_index < last_idx {
+        return false
+    }
+    let remotes: Vec<i32> = n.all_remote_peer_ids()
+    for i in 0..remotes.len() {
+        let mi: u64 = n.match_index.lookup(remotes[i]) ?? 0
+        if mi < last_idx {
+            return false
+        }
+    }
+    true
+}
+
+/// Advances the node's logical clock by one tick (standard full-`AppendEntries` heartbeats).
 pub fn Node.tick(mut n: Node) {
+    n.tick_count += 1
+    if n.quiescent {
+        return
+    }
     match n.role {
         .Leader => {
+            if n.transfer_target is .Some(_) {
+                n.transfer_elapsed += 1
+                if n.transfer_elapsed >= n.config.election_timeout_min_ticks {
+                    n.transfer_target = .None
+                    n.transfer_elapsed = 0
+                }
+            }
             n.heartbeat_elapsed += 1
             if n.heartbeat_elapsed >= n.config.heartbeat_interval_ticks {
                 n.heartbeat_elapsed = 0
@@ -372,22 +794,182 @@ pub fn Node.tick(mut n: Node) {
             }
         }
         .Follower | .Candidate => {
+            if !n.is_voter() {
+                return
+            }
             n.election_elapsed += 1
             if n.election_elapsed >= n.election_timeout {
-                n.start_election()
+                if n.config.pre_vote {
+                    n.start_pre_election()
+                } else {
+                    n.start_election()
+                }
             }
         }
+    }
+}
+
+/// Multi-Raft coalesced tick: emits compact `(peer_id, CoalescedHeartbeatItem)` entries for caught-up
+/// followers instead of full `AppendEntriesRequest`s, supports quiescence, and falls back to full
+/// `AppendEntries` for lagging peers.
+pub fn Node.tick_coalesced(mut n: Node, mut heartbeats: Vec<(i32, CoalescedHeartbeatItem)>) {
+    n.tick_count += 1
+    if n.quiescent {
+        return
+    }
+    match n.role {
+        .Leader => {
+            if n.transfer_target is .Some(_) {
+                n.transfer_elapsed += 1
+                if n.transfer_elapsed >= n.config.election_timeout_min_ticks {
+                    n.transfer_target = .None
+                    n.transfer_elapsed = 0
+                }
+            } else if n.config.quiesce_ticks > 0 && n.all_peers_caught_up() {
+                n.idle_ticks += 1
+            } else {
+                n.idle_ticks = 0
+            }
+
+            n.heartbeat_elapsed += 1
+            if n.heartbeat_elapsed >= n.config.heartbeat_interval_ticks {
+                n.heartbeat_elapsed = 0
+                let enter_quiesce: bool = n.config.quiesce_ticks > 0
+                    && n.transfer_target is .None
+                    && n.idle_ticks >= n.config.quiesce_ticks
+                    && n.all_peers_caught_up()
+                let flags: u8 = if enter_quiesce { HEARTBEAT_FLAG_QUIESCE } else { 0u8 }
+                let last_idx: u64 = n.last_log_index()
+                let remotes: Vec<i32> = n.all_remote_peer_ids()
+                for i in 0..remotes.len() {
+                    let pid: i32 = remotes[i]
+                    let mi: u64 = n.match_index.lookup(pid) ?? 0
+                    let ni: u64 = n.next_index.lookup(pid) ?? 1
+                    if mi == last_idx && ni == last_idx + 1 {
+                        heartbeats.push((
+                            pid,
+                            CoalescedHeartbeatItem {
+                                group_id: n.group_id,
+                                term: n.current_term,
+                                commit_index: n.commit_index,
+                                flags,
+                            },
+                        ))
+                    } else {
+                        n.send_append_entries_to(pid)
+                    }
+                }
+                if enter_quiesce {
+                    n.quiescent = true
+                }
+            }
+        }
+        .Follower | .Candidate => {
+            if !n.is_voter() {
+                return
+            }
+            n.election_elapsed += 1
+            if n.election_elapsed >= n.election_timeout {
+                if n.config.pre_vote {
+                    n.start_pre_election()
+                } else {
+                    n.start_election()
+                }
+            }
+        }
+    }
+}
+
+/// Processes a compact coalesced heartbeat from `from` and returns the compact reply item.
+pub fn Node.step_coalesced_heartbeat_req(
+    mut n: Node,
+    from: i32,
+    item: CoalescedHeartbeatItem,
+) -> CoalescedHeartbeatRespItem {
+    if item.group_id != n.group_id || !n.is_member(from) {
+        return CoalescedHeartbeatRespItem {
+            group_id: item.group_id,
+            term: n.current_term,
+            flags: 0u8,
+        }
+    }
+    if item.term < n.current_term {
+        return CoalescedHeartbeatRespItem {
+            group_id: n.group_id,
+            term: n.current_term,
+            flags: 0u8,
+        }
+    }
+    if item.term > n.current_term || !(n.role is .Follower) {
+        n.become_follower(item.term, .Some(from))
+    } else {
+        n.leader_id = .Some(from)
+        n.pre_vote_active = false
+        n.pre_votes_granted.clear()
+        n.reset_election_timer()
+    }
+
+    // Only advance commit_index without full prev_log check when our log already holds
+    // `item.commit_index` in the leader's current term (or at snapshot floor); otherwise request
+    // a full `AppendEntries` so normal consistency checking runs.
+    let need_entries: bool = false
+    if item.commit_index > n.commit_index {
+        if item.commit_index <= n.last_log_index()
+            && (item.commit_index == n.snapshot_index || n.term_at(item.commit_index) == item.term)
+        {
+            n.commit_index = item.commit_index
+        } else {
+            need_entries = true
+        }
+    }
+
+    let flags: u8 = if need_entries {
+        HEARTBEAT_RESP_ACCEPTED | HEARTBEAT_RESP_NEED_ENTRIES
+    } else {
+        HEARTBEAT_RESP_ACCEPTED
+    }
+    if (item.flags & HEARTBEAT_FLAG_QUIESCE) != 0u8 && !need_entries {
+        n.quiescent = true
+    } else {
+        n.quiescent = false
+    }
+    CoalescedHeartbeatRespItem {
+        group_id: n.group_id,
+        term: n.current_term,
+        flags,
+    }
+}
+
+/// Processes a compact coalesced heartbeat response from `from`.
+pub fn Node.step_coalesced_heartbeat_resp(mut n: Node, from: i32, resp: CoalescedHeartbeatRespItem) {
+    if resp.group_id != n.group_id || !n.is_member(from) {
+        return
+    }
+    if resp.term > n.current_term {
+        n.become_follower(resp.term, .None)
+        return
+    }
+    if !(n.role is .Leader) || resp.term != n.current_term {
+        return
+    }
+    if (resp.flags & HEARTBEAT_RESP_ACCEPTED) != 0u8 {
+        n.peer_last_ack_tick.insert(from, n.tick_count)
+    }
+    if (resp.flags & HEARTBEAT_RESP_NEED_ENTRIES) != 0u8 {
+        n.wake()
+        n.send_append_entries_to(from)
     }
 }
 
 /// Proposes one replicated command payload on the current leader, returning its assigned
 /// 1-based Raft log index and term `(index, term)`.
 ///
-/// Fails with `Error.NotLeader` when invoked on a Follower or Candidate.
+/// Fails with `Error.NotLeader` when invoked on a Follower, Candidate, or during leadership transfer.
 pub fn Node.propose(mut n: Node, data: Vec<u8>) -> (u64, u64) fails { Error } {
-    if !(n.role is .Leader) {
+    if !(n.role is .Leader) || n.transfer_target is .Some(_) {
         fail Error.NotLeader { leader_id: n.leader_id }
     }
+    n.wake()
     let idx: u64 = n.append_local_entry(data)
     n.match_index.insert(n.id, idx)
     n.next_index.insert(n.id, idx + 1)
@@ -408,6 +990,49 @@ priv fn is_log_up_to_date(
 }
 
 priv fn Node.handle_request_vote_req(mut n: Node, from: i32, req: RequestVoteRequest) {
+    if !n.is_voter() {
+        n.outbox.push(Message {
+            group_id: n.group_id,
+            from: n.id,
+            to: from,
+            payload: MessagePayload.RequestVoteResp {
+                resp: RequestVoteResponse {
+                    term: n.current_term,
+                    vote_granted: false,
+                    pre_vote: req.pre_vote,
+                },
+            },
+        })
+        return
+    }
+
+    if req.pre_vote {
+        // Ongaro §9.6 PreVote: never bump term, never step down, never modify voted_for.
+        let leader_alive: bool = (n.role is .Leader)
+            || (n.leader_id is .Some(_) && !n.quiescent && n.election_elapsed < n.config.election_timeout_min_ticks)
+        let log_ok: bool = is_log_up_to_date(
+            req.last_log_term,
+            req.last_log_index,
+            n.last_log_term(),
+            n.last_log_index(),
+        )
+        let grant: bool = !leader_alive && req.term > n.current_term && log_ok
+        n.outbox.push(Message {
+            group_id: n.group_id,
+            from: n.id,
+            to: from,
+            payload: MessagePayload.RequestVoteResp {
+                resp: RequestVoteResponse {
+                    term: n.current_term,
+                    vote_granted: grant,
+                    pre_vote: true,
+                },
+            },
+        })
+        return
+    }
+
+    n.wake()
     if req.term > n.current_term {
         n.become_follower(req.term, .None)
     }
@@ -432,29 +1057,49 @@ priv fn Node.handle_request_vote_req(mut n: Node, from: i32, req: RequestVoteReq
     }
 
     n.outbox.push(Message {
+        group_id: n.group_id,
         from: n.id,
         to: from,
         payload: MessagePayload.RequestVoteResp {
             resp: RequestVoteResponse {
                 term: n.current_term,
                 vote_granted: grant,
+                pre_vote: false,
             },
         },
     })
 }
 
 priv fn Node.handle_request_vote_resp(mut n: Node, from: i32, resp: RequestVoteResponse) {
+    if resp.pre_vote {
+        if resp.term > n.current_term {
+            n.become_follower(resp.term, .None)
+            return
+        }
+        if !n.pre_vote_active || !resp.vote_granted || !n.voter_ids.contains(from) {
+            return
+        }
+        if !n.pre_votes_granted.contains(from) {
+            n.pre_votes_granted.push(from)
+        }
+        if n.pre_votes_granted.len() >= quorum_size(n.voter_ids.len()) {
+            n.pre_vote_active = false
+            n.start_election()
+        }
+        return
+    }
+
     if resp.term > n.current_term {
         n.become_follower(resp.term, .None)
         return
     }
-    if !(n.role is .Candidate) || resp.term != n.current_term || !resp.vote_granted {
+    if !(n.role is .Candidate) || resp.term != n.current_term || !resp.vote_granted || !n.voter_ids.contains(from) {
         return
     }
     if !n.votes_granted.contains(from) {
         n.votes_granted.push(from)
     }
-    if n.votes_granted.len() >= quorum_size(n.peer_ids.len()) {
+    if n.votes_granted.len() >= quorum_size(n.voter_ids.len()) {
         n.become_leader()
     }
 }
@@ -462,6 +1107,7 @@ priv fn Node.handle_request_vote_resp(mut n: Node, from: i32, resp: RequestVoteR
 priv fn Node.handle_append_entries_req(mut n: Node, from: i32, req: AppendEntriesRequest) {
     if req.term < n.current_term {
         n.outbox.push(Message {
+            group_id: n.group_id,
             from: n.id,
             to: from,
             payload: MessagePayload.AppendEntriesResp {
@@ -477,17 +1123,39 @@ priv fn Node.handle_append_entries_req(mut n: Node, from: i32, req: AppendEntrie
         return
     }
 
+    n.wake()
     if req.term > n.current_term || !(n.role is .Follower) {
         n.become_follower(req.term, .Some(req.leader_id))
     } else {
         n.leader_id = .Some(req.leader_id)
+        n.pre_vote_active = false
+        n.pre_votes_granted.clear()
         n.reset_election_timer()
     }
 
     // Step 2: consistency check at prev_log_index / prev_log_term.
     if req.prev_log_index > 0 {
-        if req.prev_log_index > n.log.len() {
+        if req.prev_log_index < n.snapshot_index {
+            // Leader sent an outdated prefix below our committed snapshot floor; tell it where we are.
             n.outbox.push(Message {
+                group_id: n.group_id,
+                from: n.id,
+                to: from,
+                payload: MessagePayload.AppendEntriesResp {
+                    resp: AppendEntriesResponse {
+                        term: n.current_term,
+                        success: true,
+                        match_index: n.snapshot_index,
+                        conflict_index: 0,
+                        conflict_term: 0,
+                    },
+                },
+            })
+            return
+        }
+        if req.prev_log_index > n.last_log_index() {
+            n.outbox.push(Message {
+                group_id: n.group_id,
                 from: n.id,
                 to: from,
                 payload: MessagePayload.AppendEntriesResp {
@@ -495,7 +1163,7 @@ priv fn Node.handle_append_entries_req(mut n: Node, from: i32, req: AppendEntrie
                         term: n.current_term,
                         success: false,
                         match_index: 0,
-                        conflict_index: n.log.len() + 1,
+                        conflict_index: n.last_log_index() + 1,
                         conflict_term: 0,
                     },
                 },
@@ -504,12 +1172,14 @@ priv fn Node.handle_append_entries_req(mut n: Node, from: i32, req: AppendEntrie
         }
         let local_prev_term: u64 = n.term_at(req.prev_log_index)
         if local_prev_term != req.prev_log_term {
-            // Find the first index in this follower's log with `local_prev_term` for fast backtracking.
+            // Find the first index in this follower's suffix with `local_prev_term` for fast backtracking.
             let c_idx: u64 = req.prev_log_index
-            while c_idx > 1 && n.term_at(c_idx - 1) == local_prev_term {
+            let min_idx: u64 = n.snapshot_index + 1
+            while c_idx > min_idx && n.term_at(c_idx - 1) == local_prev_term {
                 c_idx -= 1
             }
             n.outbox.push(Message {
+                group_id: n.group_id,
                 from: n.id,
                 to: from,
                 payload: MessagePayload.AppendEntriesResp {
@@ -531,8 +1201,8 @@ priv fn Node.handle_append_entries_req(mut n: Node, from: i32, req: AppendEntrie
         let entry: LogEntry = req.entries[i]
         let expected_idx: u64 = req.prev_log_index + 1 + i
         if entry.index != expected_idx {
-            // Reject malformed non-contiguous peer payload defensively.
             n.outbox.push(Message {
+                group_id: n.group_id,
                 from: n.id,
                 to: from,
                 payload: MessagePayload.AppendEntriesResp {
@@ -540,16 +1210,19 @@ priv fn Node.handle_append_entries_req(mut n: Node, from: i32, req: AppendEntrie
                         term: n.current_term,
                         success: false,
                         match_index: 0,
-                        conflict_index: n.log.len() + 1,
+                        conflict_index: n.last_log_index() + 1,
                         conflict_term: 0,
                     },
                 },
             })
             return
         }
-        if entry.index <= n.log.len() {
+        if entry.index <= n.snapshot_index {
+            continue
+        }
+        if entry.index <= n.last_log_index() {
             if n.term_at(entry.index) != entry.term {
-                n.truncate_log_to_len(entry.index - 1)
+                n.truncate_log_to_last_index(entry.index - 1)
                 n.log.push(entry.clone())
             }
         } else {
@@ -571,6 +1244,7 @@ priv fn Node.handle_append_entries_req(mut n: Node, from: i32, req: AppendEntrie
     }
 
     n.outbox.push(Message {
+        group_id: n.group_id,
         from: n.id,
         to: from,
         payload: MessagePayload.AppendEntriesResp {
@@ -594,6 +1268,8 @@ priv fn Node.handle_append_entries_resp(mut n: Node, from: i32, resp: AppendEntr
         return
     }
 
+    n.peer_last_ack_tick.insert(from, n.tick_count)
+
     if resp.success {
         let prev_match: u64 = n.match_index.lookup(from) ?? 0
         let new_match: u64 = if resp.match_index > prev_match { resp.match_index } else { prev_match }
@@ -605,18 +1281,32 @@ priv fn Node.handle_append_entries_resp(mut n: Node, from: i32, resp: AppendEntr
 
         let old_commit: u64 = n.commit_index
         n.advance_leader_commit_index()
-        // If follower still lags behind leader's log or commit_index just advanced, replicate immediately.
+
+        // If leadership transfer target just caught up, fire TimeoutNow immediately!
+        if n.transfer_target is .Some(tid) && tid == from && new_match >= n.last_log_index() {
+            n.outbox.push(Message {
+                group_id: n.group_id,
+                from: n.id,
+                to: tid,
+                payload: MessagePayload.TimeoutNow {
+                    req: TimeoutNowRequest { term: n.current_term },
+                },
+            })
+            return
+        }
+
         if n.commit_index > old_commit {
             n.broadcast_append_entries()
-        } else if final_next <= n.log.len() {
+        } else if final_next <= n.last_log_index() {
             n.send_append_entries_to(from)
         }
     } else {
-        let cur_next: u64 = n.next_index.lookup(from) ?? (n.log.len() + 1)
+        let last_idx: u64 = n.last_log_index()
+        let cur_next: u64 = n.next_index.lookup(from) ?? (last_idx + 1)
         let target_next: u64 = if resp.conflict_term > 0 {
             let found: Option<u64> = .None
-            let scan: u64 = n.log.len()
-            while scan > 0 {
+            let scan: u64 = last_idx
+            while scan > n.snapshot_index {
                 if n.term_at(scan) == resp.conflict_term {
                     found = .Some(scan)
                     break
@@ -634,7 +1324,7 @@ priv fn Node.handle_append_entries_resp(mut n: Node, from: i32, resp: AppendEntr
         } else {
             1
         }
-        let max_next: u64 = n.log.len() + 1
+        let max_next: u64 = last_idx + 1
         let clamped: u64 = if target_next < 1 {
             1
         } else if target_next > max_next {
@@ -647,10 +1337,117 @@ priv fn Node.handle_append_entries_resp(mut n: Node, from: i32, resp: AppendEntr
     }
 }
 
-/// Processes one incoming peer RPC [[Message]]. Messages addressed to another node or from
-/// non-members are safely ignored.
+priv fn Node.handle_install_snapshot_req(mut n: Node, from: i32, req: InstallSnapshotRequest) {
+    if req.term < n.current_term {
+        n.outbox.push(Message {
+            group_id: n.group_id,
+            from: n.id,
+            to: from,
+            payload: MessagePayload.InstallSnapshotResp {
+                resp: InstallSnapshotResponse {
+                    term: n.current_term,
+                    success: false,
+                    match_index: 0,
+                },
+            },
+        })
+        return
+    }
+
+    n.wake()
+    if req.term > n.current_term || !(n.role is .Follower) {
+        n.become_follower(req.term, .Some(req.leader_id))
+    } else {
+        n.leader_id = .Some(req.leader_id)
+        n.pre_vote_active = false
+        n.pre_votes_granted.clear()
+        n.reset_election_timer()
+    }
+
+    // Never install a stale snapshot at or below our already-committed index.
+    if req.last_included_index <= n.commit_index {
+        n.outbox.push(Message {
+            group_id: n.group_id,
+            from: n.id,
+            to: from,
+            payload: MessagePayload.InstallSnapshotResp {
+                resp: InstallSnapshotResponse {
+                    term: n.current_term,
+                    success: true,
+                    match_index: n.commit_index,
+                },
+            },
+        })
+        return
+    }
+
+    // Drop any suffix covered by or conflicting with the snapshot.
+    let kept: Vec<LogEntry> = []
+    if req.last_included_index < n.last_log_index() && n.term_at(req.last_included_index) == req.last_included_term {
+        let start_slot: u64 = req.last_included_index - n.snapshot_index
+        for i in start_slot..n.log.len() {
+            kept.push(n.log[i].clone())
+        }
+    }
+    n.log = kept
+    n.snapshot_index = req.last_included_index
+    n.snapshot_term = req.last_included_term
+    n.snapshot_data = req.data.clone()
+    n.commit_index = req.last_included_index
+    n.last_applied = req.last_included_index
+    n.persisted_len = req.last_included_index
+    n.dirty_truncate_from = .None
+    n.pending_snapshot = .Some(req.clone())
+
+    n.outbox.push(Message {
+        group_id: n.group_id,
+        from: n.id,
+        to: from,
+        payload: MessagePayload.InstallSnapshotResp {
+            resp: InstallSnapshotResponse {
+                term: n.current_term,
+                success: true,
+                match_index: n.snapshot_index,
+            },
+        },
+    })
+}
+
+priv fn Node.handle_install_snapshot_resp(mut n: Node, from: i32, resp: InstallSnapshotResponse) {
+    if resp.term > n.current_term {
+        n.become_follower(resp.term, .None)
+        return
+    }
+    if !(n.role is .Leader) || resp.term != n.current_term || !resp.success {
+        return
+    }
+    n.peer_last_ack_tick.insert(from, n.tick_count)
+    let prev_match: u64 = n.match_index.lookup(from) ?? 0
+    let new_match: u64 = if resp.match_index > prev_match { resp.match_index } else { prev_match }
+    n.match_index.insert(from, new_match)
+    let new_next: u64 = new_match + 1
+    let prev_next: u64 = n.next_index.lookup(from) ?? 1
+    let final_next: u64 = if new_next > prev_next { new_next } else { prev_next }
+    n.next_index.insert(from, final_next)
+    if final_next <= n.last_log_index() {
+        n.send_append_entries_to(from)
+    }
+}
+
+priv fn Node.handle_timeout_now(mut n: Node, req: TimeoutNowRequest) {
+    if !n.is_voter() || req.term < n.current_term {
+        return
+    }
+    if n.role is .Leader {
+        return
+    }
+    n.start_election()
+}
+
+/// Processes one incoming peer RPC [[Message]]. Messages addressed to another node, another
+/// Raft group, or from non-members are safely ignored.
 pub fn Node.step(mut n: Node, msg: Message) {
-    if msg.to != n.id || !n.is_member(msg.from) {
+    if msg.group_id != n.group_id || msg.to != n.id || !n.is_member(msg.from) {
         return
     }
     match msg.payload {
@@ -658,11 +1455,14 @@ pub fn Node.step(mut n: Node, msg: Message) {
         .RequestVoteResp { resp } => n.handle_request_vote_resp(msg.from, resp)
         .AppendEntriesReq { req } => n.handle_append_entries_req(msg.from, req)
         .AppendEntriesResp { resp } => n.handle_append_entries_resp(msg.from, resp)
+        .InstallSnapshotReq { req } => n.handle_install_snapshot_req(msg.from, req)
+        .InstallSnapshotResp { resp } => n.handle_install_snapshot_resp(msg.from, resp)
+        .TimeoutNow { req } => n.handle_timeout_now(req)
     }
 }
 
-/// Drains all pending durable storage updates, outbound peer RPCs, and newly committed log entries
-/// since the last `take_ready()` call.
+/// Drains all pending durable storage updates, outbound peer RPCs, incoming snapshots, and newly
+/// committed log entries since the last `take_ready()` call.
 pub fn Node.take_ready(mut n: Node) -> Ready {
     let hard_state_changed: bool = n.hard_state_dirty
     n.hard_state_dirty = false
@@ -670,19 +1470,34 @@ pub fn Node.take_ready(mut n: Node) -> Ready {
     let truncate_from: Option<u64> = n.dirty_truncate_from
     n.dirty_truncate_from = .None
 
+    let snapshot: Option<InstallSnapshotRequest> = std.mem.replace(mut n.pending_snapshot, .None)
+
     let new_entries: Vec<LogEntry> = []
-    if n.persisted_len < n.log.len() {
-        for i in n.persisted_len..n.log.len() {
-            new_entries.push(n.log[i].clone())
+    let last_idx: u64 = n.last_log_index()
+    if n.persisted_len < last_idx {
+        let start_idx: u64 = if n.persisted_len >= n.snapshot_index {
+            n.persisted_len + 1
+        } else {
+            n.snapshot_index + 1
         }
-        n.persisted_len = n.log.len()
+        for idx in start_idx..=last_idx {
+            new_entries.push(n.log[idx - n.snapshot_index - 1].clone())
+        }
+        n.persisted_len = last_idx
     }
 
     let committed_entries: Vec<LogEntry> = []
     if n.last_applied < n.commit_index {
-        let limit: u64 = if n.commit_index <= n.log.len() { n.commit_index } else { n.log.len() }
-        for i in n.last_applied..limit {
-            committed_entries.push(n.log[i].clone())
+        let limit: u64 = if n.commit_index <= last_idx { n.commit_index } else { last_idx }
+        let start_apply: u64 = if n.last_applied >= n.snapshot_index {
+            n.last_applied + 1
+        } else {
+            n.snapshot_index + 1
+        }
+        if start_apply <= limit {
+            for idx in start_apply..=limit {
+                committed_entries.push(n.log[idx - n.snapshot_index - 1].clone())
+            }
         }
         n.last_applied = limit
     }
@@ -695,5 +1510,6 @@ pub fn Node.take_ready(mut n: Node) -> Ready {
         new_entries,
         messages,
         committed_entries,
+        snapshot,
     }
 }

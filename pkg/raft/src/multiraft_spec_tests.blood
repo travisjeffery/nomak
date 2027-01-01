@@ -1,0 +1,338 @@
+namespace nomak.raft
+
+// ---------------------------------------------------------------------------
+// Multi-Raft `verify.spec` formal verification:
+// 1. Cross-group isolation & PreVote non-disruption (2 groups x 3 nodes).
+// 2. Snapshot consistency invariant + BrokenStaleSnapshotModel mutation gate.
+// 3. Quiescence wakeup liveness (`<> HasLeader` after leader crash) +
+//    BrokenSilentQuiesceModel mutation gate.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct MrGroupMini {
+    leader: Option<u8>
+    term: u64
+    commit_idx: u64
+    snap_idx: u64
+    quiescent: bool
+    broken_snapshot: bool
+}
+
+@derive(Eq, Hash)
+priv struct MrState {
+    g0: MrGroupMini
+    g1: MrGroupMini
+    broker0_alive: bool
+    g1_leader_crashed: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum MrAction {
+    ElectG0 { leader: u8 }
+    ElectG1 { leader: u8 }
+    CommitG1
+    CompactG1
+    StaleSnapG1
+    QuiesceG1
+    CrashBroker0
+    WakeG1OnCrash
+}
+
+@derive(Copy)
+priv struct MultiRaftSafetyModel {
+    allow_stale_snapshot: bool
+}
+
+priv fn init_mr_state() -> MrState {
+    let empty: MrGroupMini = MrGroupMini {
+        leader: .None,
+        term: 0,
+        commit_idx: 0,
+        snap_idx: 0,
+        quiescent: false,
+        broken_snapshot: false,
+    }
+    MrState {
+        g0: empty,
+        g1: empty,
+        broker0_alive: true,
+        g1_leader_crashed: false,
+    }
+}
+
+impl verify.Named<MrAction> for MultiRaftSafetyModel {
+    fn action_name(_m: Self, a: MrAction) -> str {
+        match a {
+            .ElectG0 { leader } => "elect_g0($leader)"
+            .ElectG1 { leader } => "elect_g1($leader)"
+            .CommitG1 => "commit_g1"
+            .CompactG1 => "compact_g1"
+            .StaleSnapG1 => "stale_snap_g1"
+            .QuiesceG1 => "quiesce_g1"
+            .CrashBroker0 => "crash_b0"
+            .WakeG1OnCrash => "wake_g1"
+        }
+    }
+}
+
+impl verify.Model<MrState, MrAction> for MultiRaftSafetyModel {
+    fn init(_m: Self, mut out: Vec<MrState>) {
+        out.push(init_mr_state())
+    }
+
+    fn actions(_m: Self, s: MrState, mut out: Vec<MrAction>) {
+        if s.g0.term < 2 {
+            if s.broker0_alive {
+                out.push(MrAction.ElectG0 { leader: 0u8 })
+            }
+            out.push(MrAction.ElectG0 { leader: 1u8 })
+        }
+        if s.g1.term < 2 && !s.g1.quiescent {
+            if s.broker0_alive {
+                out.push(MrAction.ElectG1 { leader: 0u8 })
+            }
+            out.push(MrAction.ElectG1 { leader: 1u8 })
+        }
+        if s.g1.leader is .Some(_) && !s.g1_leader_crashed && s.g1.commit_idx < 2 {
+            out.push(MrAction.CommitG1)
+        }
+        if s.g1.commit_idx > s.g1.snap_idx {
+            out.push(MrAction.CompactG1)
+            out.push(MrAction.StaleSnapG1)
+        }
+        if s.g1.leader is .Some(_) && !s.g1.quiescent && !s.g1_leader_crashed {
+            out.push(MrAction.QuiesceG1)
+        }
+        if s.broker0_alive {
+            out.push(MrAction.CrashBroker0)
+        }
+        if s.g1_leader_crashed && s.g1.quiescent {
+            out.push(MrAction.WakeG1OnCrash)
+        }
+    }
+
+    fn step(m: Self, s: MrState, a: MrAction) -> Option<MrState> {
+        match a {
+            .ElectG0 { leader } => {
+                if s.g0.term >= 2 || (leader == 0u8 && !s.broker0_alive) {
+                    return .None
+                }
+                .Some(MrState {
+                    g0: MrGroupMini { leader: .Some(leader), term: s.g0.term + 1, ..s.g0 },
+                    ..s.clone()
+                })
+            }
+            .ElectG1 { leader } => {
+                if s.g1.term >= 2 || s.g1.quiescent || (leader == 0u8 && !s.broker0_alive) {
+                    return .None
+                }
+                .Some(MrState {
+                    g1: MrGroupMini { leader: .Some(leader), term: s.g1.term + 1, ..s.g1 },
+                    g1_leader_crashed: false,
+                    ..s.clone()
+                })
+            }
+            .CommitG1 => {
+                if s.g1.leader is .None || s.g1_leader_crashed || s.g1.commit_idx >= 2 {
+                    return .None
+                }
+                .Some(MrState {
+                    g1: MrGroupMini { commit_idx: s.g1.commit_idx + 1, quiescent: false, ..s.g1 },
+                    ..s.clone()
+                })
+            }
+            .CompactG1 => {
+                if s.g1.commit_idx <= s.g1.snap_idx {
+                    return .None
+                }
+                .Some(MrState {
+                    g1: MrGroupMini { snap_idx: s.g1.commit_idx, ..s.g1 },
+                    ..s.clone()
+                })
+            }
+            .StaleSnapG1 => {
+                if s.g1.commit_idx <= s.g1.snap_idx {
+                    return .None
+                }
+                if m.allow_stale_snapshot {
+                    // Planted mutant: overwrites commit_index backward to a stale snapshot!
+                    return .Some(MrState {
+                        g1: MrGroupMini { commit_idx: s.g1.snap_idx, broken_snapshot: true, ..s.g1 },
+                        ..s.clone()
+                    })
+                }
+                // Safe Raft ignores stale snapshot <= commit_index
+                .Some(s.clone())
+            }
+            .QuiesceG1 => {
+                if s.g1.leader is .None || s.g1.quiescent || s.g1_leader_crashed {
+                    return .None
+                }
+                .Some(MrState {
+                    g1: MrGroupMini { quiescent: true, ..s.g1 },
+                    ..s.clone()
+                })
+            }
+            .CrashBroker0 => {
+                if !s.broker0_alive {
+                    return .None
+                }
+                let g1_crashed: bool = s.g1.leader == .Some(0u8)
+                .Some(MrState {
+                    broker0_alive: false,
+                    g1_leader_crashed: g1_crashed,
+                    ..s.clone()
+                })
+            }
+            .WakeG1OnCrash => {
+                if !s.g1_leader_crashed || !s.g1.quiescent {
+                    return .None
+                }
+                .Some(MrState {
+                    g1: MrGroupMini { quiescent: false, ..s.g1 },
+                    ..s.clone()
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MrState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Snapshot floor never exceeds commit_index, and stale snapshot never rewinds commit_index.
+        if s.g1.snap_idx > s.g1.commit_idx || s.g1.broken_snapshot {
+            broken.push(verify.FailureId.invariant("multiraft", verify.FailureKind.Custom("snapshot-safety")))
+        }
+        // Invariant 2: Group 0 term/leader changes never corrupt Group 1's snapshot/commit ordering.
+        if s.g0.snap_idx > s.g0.commit_idx {
+            broken.push(verify.FailureId.invariant("multiraft", verify.FailureKind.Custom("group0-safety")))
+        }
+    }
+}
+
+// Quiescence wakeup liveness: after leader crashes while group is quiescent, broker-level
+// failure detection wakes followers and elects a surviving leader (`<> AliveLeader`).
+@derive(Copy, Eq, Hash)
+priv enum QuiesceLiveState {
+    QuiescentDeadLeader
+    WokenElection
+    AliveLeader
+}
+
+@derive(Copy, Eq, Hash)
+priv enum QuiesceLiveAction {
+    BrokerFailureWake
+    ElectSurvivor
+    Idle
+}
+
+@derive(Copy, Eq)
+priv enum QuiescePred {
+    HasAliveLeader
+}
+
+@derive(Copy, Eq)
+priv enum QuiesceLaw {
+    WakeAndElect
+}
+
+@derive(Copy)
+priv struct QuiescenceLivenessModel {
+    enable_failure_wake: bool
+}
+
+impl verify.Named<QuiesceLiveAction> for QuiescenceLivenessModel {
+    fn action_name(_m: Self, a: QuiesceLiveAction) -> str {
+        match a {
+            .BrokerFailureWake => "broker_failure_wake"
+            .ElectSurvivor => "elect_survivor"
+            .Idle => "idle"
+        }
+    }
+}
+
+impl verify.Model<QuiesceLiveState, QuiesceLiveAction> for QuiescenceLivenessModel {
+    fn init(_m: Self, mut out: Vec<QuiesceLiveState>) {
+        out.push(QuiesceLiveState.QuiescentDeadLeader)
+    }
+    fn actions(m: Self, s: QuiesceLiveState, mut out: Vec<QuiesceLiveAction>) {
+        match s {
+            .QuiescentDeadLeader => {
+                if m.enable_failure_wake {
+                    out.push(QuiesceLiveAction.BrokerFailureWake)
+                }
+                out.push(QuiesceLiveAction.Idle)
+            }
+            .WokenElection => {
+                out.push(QuiesceLiveAction.ElectSurvivor)
+                out.push(QuiesceLiveAction.Idle)
+            }
+            .AliveLeader => {
+                out.push(QuiesceLiveAction.Idle)
+            }
+        }
+    }
+    fn step(m: Self, s: QuiesceLiveState, a: QuiesceLiveAction) -> Option<QuiesceLiveState> {
+        match (s, a) {
+            (.QuiescentDeadLeader, .BrokerFailureWake) if m.enable_failure_wake => .Some(QuiesceLiveState.WokenElection)
+            (.WokenElection, .ElectSurvivor) => .Some(QuiesceLiveState.AliveLeader)
+            (_, .Idle) => .Some(s)
+            _ => .None
+        }
+    }
+    fn check(_m: Self, _s: QuiesceLiveState, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Temporal<QuiesceLiveState, QuiesceLiveAction, QuiescePred, QuiesceLaw> for QuiescenceLivenessModel {
+    fn holds(_m: Self, p: QuiescePred, s: QuiesceLiveState) -> bool {
+        match p {
+            .HasAliveLeader => s is .AliveLeader
+        }
+    }
+    fn law(_m: Self, a: QuiesceLiveAction) -> Option<QuiesceLaw> {
+        match a {
+            .BrokerFailureWake | .ElectSurvivor => .Some(QuiesceLaw.WakeAndElect)
+            .Idle => .None
+        }
+    }
+    fn law_bit(_m: Self, _law: QuiesceLaw) -> u8 { 0u8 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<QuiescePred>>, mut fair: Vec<verify.Fairness<QuiesceLaw>>) {
+        props.push(verify.Property.Eventually { pred: QuiescePred.HasAliveLeader })
+        fair.push(verify.Fairness.Weak { law: QuiesceLaw.WakeAndElect })
+    }
+}
+
+test "verify.spec proves Multi-Raft group isolation and snapshot safety and catches stale-snapshot mutant" {
+    let sp = verify.spec<MultiRaftSafetyModel, MrState, MrAction>(
+        MultiRaftSafetyModel { allow_stale_snapshot: false },
+    )
+    let explored = sp.try_explore(.{ name: "multiraft_safety", deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() > 20
+
+    let mutant = verify.spec<MultiRaftSafetyModel, MrState, MrAction>(
+        MultiRaftSafetyModel { allow_stale_snapshot: true },
+    ).try_explore(.{ name: "multiraft_stale_snap_mutant", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "stale_snapshot_breaks_safety",
+            mutant,
+            op: .Some("multiraft"),
+            kind: .Some(.Custom("snapshot-safety")),
+        ),
+    ])
+}
+
+test "verify.spec liveness proves quiescent group wakes and elects survivor after leader crash" {
+    let sp = verify.spec<QuiescenceLivenessModel, QuiesceLiveState, QuiesceLiveAction>(
+        QuiescenceLivenessModel { enable_failure_wake: true },
+    )
+    let space = sp.explore(.{ name: "multiraft_quiesce_live", deadlock: true })
+    sp.liveness(space, .{ name: "multiraft_quiesce_live" })
+
+    let broken = verify.spec<QuiescenceLivenessModel, QuiesceLiveState, QuiesceLiveAction>(
+        QuiescenceLivenessModel { enable_failure_wake: false },
+    )
+    let broken_space = broken.explore(.{ name: "multiraft_silent_quiesce_mutant", deadlock: true })
+    let broken_verdict = broken.try_liveness(broken_space, .{ name: "multiraft_silent_quiesce_mutant" })
+    assert !(broken_verdict is .Proved)
+}

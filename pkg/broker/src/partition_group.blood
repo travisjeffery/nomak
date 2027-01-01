@@ -1,0 +1,702 @@
+namespace nomak.broker
+
+/// Outcome of proposing a Kafka `Produce` payload to a local [[PartitionRaftGroup]] leader.
+@derive(Copy, Eq)
+pub enum GroupProduceProposal {
+    /// Immediate response (e.g. `acks=1` after leader local write, empty batch, or validation error).
+    Immediate {
+        error_code: nomak.protocol.ErrorCode
+        base_offset: i64
+        log_start_offset: i64
+    }
+    /// Deferred response waiting for Raft quorum commit (and `required_acks` voters for `min.insync.replicas`).
+    Waiting {
+        group_id: u64
+        raft_index: u64
+        raft_term: u64
+        base_offset: i64
+        log_start_offset: i64
+        required_acks: u64
+    }
+}
+
+/// One per-partition Raft consensus group backed directly by the partition's unified segment log
+/// (`<base>.log` + `<base>.index` + `raft.idx`), with zero double write of produced payloads.
+pub linear struct PartitionRaftGroup {
+    pub group_id: u64
+    pub topic: str
+    pub topic_id: nomak.protocol.Uuid
+    pub topic_slot: u64
+    pub partition_index: i32
+    pub preferred_leader: i32
+    pub replicas: Vec<i32>
+    pub node: nomak.raft.Node
+    pub partition: Partition
+    pub raft_idx: RaftIndexLog
+    pub last_applied_index: u64
+    pub isr_version: u64
+    pub cached_isr: Vec<i32>
+    pub last_broadcast_leader: Option<i32>
+    pub last_broadcast_term: u64
+    pub dirty_sync: bool
+}
+
+/// Encodes one partition Raft wire entry (`[kind: u8][payload...]`).
+pub fn encode_part_entry(kind: u8, payload: [u8]) -> Vec<u8> {
+    if kind == RAFT_ENTRY_NOOP && payload.is_empty() {
+        return []
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + payload.len())
+    out.push_byte(kind)
+    if !payload.is_empty() {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_lso_control_payload(new_lso: i64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_be(new_lso.to_u64())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_lso_control_payload(src: [u8]) -> Option<i64> {
+    if src.len() != 8 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_be(src, 0).to_i64())
+}
+
+pub fn encode_conf_change_payload(kind: nomak.raft.ConfChangeKind, node_id: i32, epoch: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    let tag: u8 = match kind {
+        .AddLearner => 0u8
+        .PromoteVoter => 1u8
+        .RemoveNode => 2u8
+    }
+    out.push_byte(tag)
+    out.push_u32_be(node_id.to_u32())
+    out.push_u64_be(epoch)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_conf_change_payload(src: [u8]) -> Option<(nomak.raft.ConfChangeKind, i32, u64)> {
+    if src.len() != 13 {
+        return .None
+    }
+    let kind: nomak.raft.ConfChangeKind = match src[0] {
+        0u8 => nomak.raft.ConfChangeKind.AddLearner
+        1u8 => nomak.raft.ConfChangeKind.PromoteVoter
+        2u8 => nomak.raft.ConfChangeKind.RemoveNode
+        _ => return .None
+    }
+    let nid: i32 = std.bytes.load_u32_be(src, 1).to_i32()
+    let epoch: u64 = std.bytes.load_u64_be(src, 5)
+    .Some((kind, nid, epoch))
+}
+
+priv fn build_replica_peers(all_peers: Vec<nomak.raft.PeerInfo>, replicas: Vec<i32>) -> Vec<nomak.raft.PeerInfo> {
+    let out: Vec<nomak.raft.PeerInfo> = Vec.with_capacity<nomak.raft.PeerInfo>(replicas.len())
+    for i in 0..replicas.len() {
+        let rid: i32 = replicas[i]
+        for j in 0..all_peers.len() {
+            if all_peers[j].node_id == rid {
+                out.push(all_peers[j].clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Opens or recovers a unified-log [[PartitionRaftGroup]] from `<data_dir>/topics/<topic>/<p>`
+/// and its persisted [[GroupDurableState]] (from the owning shard's `hard_state.log`).
+pub fn PartitionRaftGroup.open(
+    config: Config,
+    topic: str,
+    topic_id: nomak.protocol.Uuid,
+    topic_slot: u64,
+    spec: PartitionSpec,
+    durable_opt: Option<GroupDurableState>,
+) -> PartitionRaftGroup needs { std.sys.Fs } fails { Error } {
+    let durable: GroupDurableState = durable_opt ?? GroupDurableState { group_id: spec.group_id }
+    let part: Partition = Partition.open(config.data_dir, topic, spec.partition_index, config.storage)?
+    errdefer Partition.close_quiet(move part)
+
+    let pdir: str = partition_dir(config.data_dir, topic, spec.partition_index)
+    let ridx: RaftIndexLog = RaftIndexLog.open(pdir, durable.snapshot_index)?
+    errdefer RaftIndexLog.close_quiet(move ridx)
+
+    // Crash-atomic tail reconciliation between `.log` and `raft.idx`.
+    reconcile_unified_partition(mut part, mut ridx, durable.log_start_offset)?
+    if durable.log_start_offset > part.log_start_offset() {
+        let _ = part.advance_log_start_offset(durable.log_start_offset)?
+    }
+
+    // Reconstruct Raft log entries above `snapshot_index` directly from unified `.log` + `raft.idx`.
+    let idx_entries: Vec<RaftIndexEntry> = ridx.entries()
+    let raft_entries: Vec<nomak.raft.LogEntry> = Vec.with_capacity<nomak.raft.LogEntry>(idx_entries.len())
+    for i in 0..idx_entries.len() {
+        let ie: RaftIndexEntry = idx_entries[i]
+        let wire_data: Vec<u8> = if ie.kind == RAFT_ENTRY_NOOP {
+            []
+        } else if ie.kind == RAFT_ENTRY_DATA {
+            let raw: Vec<u8> = part.read_extent(ie.seg_base_offset, ie.file_pos, ie.byte_len.to_u64())?
+            encode_part_entry(RAFT_ENTRY_DATA, raw.view_of())
+        } else {
+            encode_part_entry(ie.kind, ie.inline_payload.view_of())
+        }
+        raft_entries.push(nomak.raft.LogEntry {
+            index: ie.raft_index,
+            term: ie.raft_term,
+            data: wire_data,
+        })
+    }
+
+    // Until leader commits / follower receives leader_commit, HW sits safely at log_start_offset
+    // (or `next_offset` when single-replica or migrated snapshot covers all existing records).
+    if durable.snapshot_index > 0 && idx_entries.is_empty() {
+        part.set_high_watermark(part.next_offset())
+    } else if spec.replicas.len() <= 1 {
+        part.set_high_watermark(part.next_offset())
+    } else {
+        part.set_high_watermark(durable.log_start_offset)
+    }
+
+    let rep_peers: Vec<nomak.raft.PeerInfo> = build_replica_peers(config.peers, spec.replicas)
+    let rcfg: nomak.raft.Config = nomak.raft.Config.default()
+        .with_group_id(spec.group_id)
+        .with_node_id(config.broker_id)
+        .with_peers(rep_peers)
+        .with_tick_interval_ms(config.raft_tick_interval_ms)
+        .with_election_timeout_ticks(config.raft_election_min_ticks, config.raft_election_max_ticks)
+        .with_heartbeat_interval_ticks(config.raft_heartbeat_ticks)
+        .with_pre_vote(true)
+        .with_preferred_leader(spec.preferred_leader == config.broker_id)
+        .with_quiesce_ticks(config.raft_quiesce_ticks)
+        .with_storage(config.storage)
+
+    let hs: nomak.raft.HardState = nomak.raft.HardState {
+        current_term: durable.current_term,
+        voted_for: durable.voted_for,
+    }
+    let snap: nomak.raft.SnapshotMeta = nomak.raft.SnapshotMeta {
+        index: durable.snapshot_index,
+        term: durable.snapshot_term,
+    }
+    let node: nomak.raft.Node = try {
+        nomak.raft.Node.restore_with_snapshot(rcfg, hs, snap, raft_entries)?
+    } catch {
+        e => fail wrap_raft(e)
+    }
+    if durable.snapshot_index > 0 {
+        let sm: PartitionSnapshotMeta = PartitionSnapshotMeta {
+            group_id: spec.group_id,
+            last_included_raft_index: durable.snapshot_index,
+            last_included_raft_term: durable.snapshot_term,
+            log_start_offset: part.log_start_offset(),
+            next_offset: part.next_offset(),
+            last_leader_epoch: durable.current_term.to_i32(),
+        }
+        node.set_snapshot_data(encode_partition_snapshot_meta(sm))
+    }
+
+    PartitionRaftGroup {
+        group_id: spec.group_id,
+        topic: topic.clone(),
+        topic_id,
+        topic_slot,
+        partition_index: spec.partition_index,
+        preferred_leader: spec.preferred_leader,
+        replicas: spec.replicas.clone(),
+        node,
+        partition: part,
+        raft_idx: ridx,
+        last_applied_index: durable.snapshot_index,
+        isr_version: 0,
+        cached_isr: spec.replicas.clone(),
+        last_broadcast_leader: .None,
+        last_broadcast_term: 0,
+        dirty_sync: false,
+    }
+}
+
+pub fn PartitionRaftGroup.durable_state(g: PartitionRaftGroup) -> GroupDurableState {
+    let hs: nomak.raft.HardState = g.node.hard_state()
+    GroupDurableState {
+        group_id: g.group_id,
+        current_term: hs.current_term,
+        voted_for: hs.voted_for,
+        snapshot_index: g.node.snapshot_index(),
+        snapshot_term: g.node.snapshot_term(),
+        log_start_offset: g.partition.log_start_offset(),
+    }
+}
+
+pub fn PartitionRaftGroup.leader_epoch(g: PartitionRaftGroup) -> i32 {
+    g.node.current_term().to_i32()
+}
+
+/// Validates and proposes a Kafka `Produce` payload directly into this partition's unified log
+/// (zero double write).
+///
+/// - `acks = -1`: enforces `min_isr` pre-check (`NotEnoughReplicas`), appends once to `.log` +
+///   `raft.idx`, proposes to Raft, and returns `Waiting` until `commit_index >= idx` AND
+///   `voters_matching_at_least(idx) >= max(Q, min_isr)`.
+/// - `acks = 1`: checks active leader lease, appends once to leader's `.log` + `raft.idx`,
+///   proposes to Raft for background replication, and returns `Immediate(None, base_offset)`!
+/// - `acks = 0`: same local append + async Raft propose, caller sends no reply.
+pub fn PartitionRaftGroup.propose_produce(
+    mut g: PartitionRaftGroup,
+    raw: [u8],
+    acks: i16,
+    min_isr: i32,
+    max_lag_ticks: u64,
+    lease_ticks: u64,
+) -> GroupProduceProposal needs { std.sys.Fs } {
+    if !g.node.is_leader() || g.node.transfer_target() is .Some(_) {
+        return GroupProduceProposal.Immediate {
+            error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower,
+            base_offset: -1,
+            log_start_offset: g.partition.log_start_offset(),
+        }
+    }
+    if raw.is_empty() {
+        return GroupProduceProposal.Immediate {
+            error_code: nomak.protocol.ErrorCode.None,
+            base_offset: g.partition.next_offset(),
+            log_start_offset: g.partition.log_start_offset(),
+        }
+    }
+
+    let q: u64 = nomak.raft.quorum_size(g.node.member_ids().len())
+    let eff_min_isr: u64 = if min_isr > 1 { min_isr.to_u64() } else { 1 }
+    if acks == -1i16 {
+        let isr: Vec<i32> = g.node.in_sync_voters(max_lag_ticks, 1_000_000)
+        // Before first heartbeat exchange completes on a freshly elected leader, allow proposal if
+        // quorum is small or if ISR satisfies min_isr; once lag window checks run, fail fast on
+        // clear under-replication (`min_isr > Q` or dead majority).
+        let required: u64 = if eff_min_isr > q { eff_min_isr } else { q }
+        if eff_min_isr > q && isr.len() < eff_min_isr {
+            return GroupProduceProposal.Immediate {
+                error_code: nomak.protocol.ErrorCode.NotEnoughReplicas,
+                base_offset: -1,
+                log_start_offset: g.partition.log_start_offset(),
+            }
+        }
+        if g.node.tick_count() > lease_ticks && isr.len() < q {
+            return GroupProduceProposal.Immediate {
+                error_code: nomak.protocol.ErrorCode.NotEnoughReplicas,
+                base_offset: -1,
+                log_start_offset: g.partition.log_start_offset(),
+            }
+        }
+        // Write ONCE directly into the unified partition `.log`!
+        let leader_epoch: i32 = g.leader_epoch()
+        match g.partition.append_uncommitted_batches(raw, leader_epoch, false) {
+            .Err { error_code } => {
+                return GroupProduceProposal.Immediate {
+                    error_code,
+                    base_offset: -1,
+                    log_start_offset: g.partition.log_start_offset(),
+                }
+            }
+            .Ok { base_offset, next_offset, log_start_offset, seg_base_offset, file_pos, byte_len } => {
+                // Read back the patched bytes (already in page cache) or pass patched slice into Raft entry.
+                let patched_res: Result<Vec<u8>, Error> = try {
+                    .Ok(g.partition.read_extent(seg_base_offset, file_pos, byte_len)?)
+                } catch {
+                    e => .Err(e)
+                }
+                let .Ok(patched_raw) = patched_res else {
+                    let tr: Result<(), Error> = try { g.partition.truncate_uncommitted_to(base_offset)?; .Ok(()) } catch { e => .Err(e) }
+                    let _ = tr
+                    return GroupProduceProposal.Immediate {
+                        error_code: nomak.protocol.ErrorCode.KafkaStorageError,
+                        base_offset: -1,
+                        log_start_offset,
+                    }
+                }
+                let wire: Vec<u8> = encode_part_entry(RAFT_ENTRY_DATA, patched_raw.view_of())
+                let prop_res: Result<(u64, u64), nomak.raft.Error> = try {
+                    .Ok(g.node.propose(wire)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match prop_res {
+                    .Err(_) => {
+                        let tr: Result<(), Error> = try { g.partition.truncate_uncommitted_to(base_offset)?; .Ok(()) } catch { e => .Err(e) }
+                        let _ = tr
+                        return GroupProduceProposal.Immediate {
+                            error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower,
+                            base_offset: -1,
+                            log_start_offset,
+                        }
+                    }
+                    .Ok((raft_index, raft_term)) => {
+                        // Append pointer into `raft.idx` (note: if election NoOp hasn't been flushed to
+                        // `raft.idx` yet, flush any gap entries before appending this index!).
+                        let idx_res: Result<(), Error> = try {
+                            g.catch_up_raft_idx_to(raft_index - 1)?
+                            g.raft_idx.append(
+                                RaftIndexEntry {
+                                    raft_index,
+                                    raft_term,
+                                    kind: RAFT_ENTRY_DATA,
+                                    kafka_base_offset: base_offset,
+                                    kafka_next_offset: next_offset,
+                                    seg_base_offset,
+                                    file_pos,
+                                    byte_len: byte_len.to_u32(),
+                                },
+                                false,
+                            )?
+                            .Ok(())
+                        } catch {
+                            e => .Err(e)
+                        }
+                        if idx_res is .Err(_) {
+                            return GroupProduceProposal.Immediate {
+                                error_code: nomak.protocol.ErrorCode.KafkaStorageError,
+                                base_offset: -1,
+                                log_start_offset,
+                            }
+                        }
+                        g.dirty_sync = true
+                        return GroupProduceProposal.Waiting {
+                            group_id: g.group_id,
+                            raft_index,
+                            raft_term,
+                            base_offset,
+                            log_start_offset,
+                            required_acks: required,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // acks == 1 or acks == 0: check lease (after startup grace), write ONCE locally, replicate async!
+    if g.node.tick_count() > lease_ticks && !g.node.has_quorum_lease(lease_ticks) {
+        return GroupProduceProposal.Immediate {
+            error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower,
+            base_offset: -1,
+            log_start_offset: g.partition.log_start_offset(),
+        }
+    }
+    let leader_epoch: i32 = g.leader_epoch()
+    match g.partition.append_uncommitted_batches(raw, leader_epoch, false) {
+        .Err { error_code } => GroupProduceProposal.Immediate {
+            error_code,
+            base_offset: -1,
+            log_start_offset: g.partition.log_start_offset(),
+        }
+        .Ok { base_offset, next_offset, log_start_offset, seg_base_offset, file_pos, byte_len } => {
+            let patched_res: Result<Vec<u8>, Error> = try {
+                .Ok(g.partition.read_extent(seg_base_offset, file_pos, byte_len)?)
+            } catch {
+                e => .Err(e)
+            }
+            let .Ok(patched_raw) = patched_res else {
+                let tr: Result<(), Error> = try { g.partition.truncate_uncommitted_to(base_offset)?; .Ok(()) } catch { e => .Err(e) }
+                let _ = tr
+                return GroupProduceProposal.Immediate {
+                    error_code: nomak.protocol.ErrorCode.KafkaStorageError,
+                    base_offset: -1,
+                    log_start_offset,
+                }
+            }
+            let wire: Vec<u8> = encode_part_entry(RAFT_ENTRY_DATA, patched_raw.view_of())
+            let prop_res: Result<(u64, u64), nomak.raft.Error> = try {
+                .Ok(g.node.propose(wire)?)
+            } catch {
+                e => .Err(e)
+            }
+            match prop_res {
+                .Err(_) => {
+                    let tr: Result<(), Error> = try { g.partition.truncate_uncommitted_to(base_offset)?; .Ok(()) } catch { e => .Err(e) }
+                    let _ = tr
+                    GroupProduceProposal.Immediate {
+                        error_code: nomak.protocol.ErrorCode.NotLeaderOrFollower,
+                        base_offset: -1,
+                        log_start_offset,
+                    }
+                }
+                .Ok((raft_index, raft_term)) => {
+                    let idx_res: Result<(), Error> = try {
+                        g.catch_up_raft_idx_to(raft_index - 1)?
+                        g.raft_idx.append(
+                            RaftIndexEntry {
+                                raft_index,
+                                raft_term,
+                                kind: RAFT_ENTRY_DATA,
+                                kafka_base_offset: base_offset,
+                                kafka_next_offset: next_offset,
+                                seg_base_offset,
+                                file_pos,
+                                byte_len: byte_len.to_u32(),
+                            },
+                            false,
+                        )?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    if idx_res is .Err(_) {
+                        return GroupProduceProposal.Immediate {
+                            error_code: nomak.protocol.ErrorCode.KafkaStorageError,
+                            base_offset: -1,
+                            log_start_offset,
+                        }
+                    }
+                    g.dirty_sync = true
+                    // If single-replica cluster, commit happened synchronously inside propose!
+                    if g.node.commit_index() >= raft_index {
+                        g.partition.set_high_watermark(next_offset)
+                    }
+                    // Kafka acks=1: reply immediately after leader's local write!
+                    GroupProduceProposal.Immediate {
+                        error_code: nomak.protocol.ErrorCode.None,
+                        base_offset,
+                        log_start_offset,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ensures any control/NoOp entries in `g.node` up through `up_to_index` are recorded in `g.raft_idx`.
+priv fn PartitionRaftGroup.catch_up_raft_idx_to(mut g: PartitionRaftGroup, up_to_index: u64) needs { std.sys.Fs } fails { Error } {
+    let cur: u64 = g.raft_idx.last_raft_index()
+    if cur >= up_to_index {
+        return
+    }
+    for idx in (cur + 1)..=up_to_index {
+        let .Some(entry) = g.node.entry_at(idx) else {
+            break
+        }
+        g.persist_single_entry(entry)?
+    }
+}
+
+/// Persists a single Raft `LogEntry` into the unified partition log (`.log` for Data, `raft.idx`
+/// for all entries) if it has not already been written by the leader's fast path.
+priv fn PartitionRaftGroup.persist_single_entry(mut g: PartitionRaftGroup, entry: nomak.raft.LogEntry) needs { std.sys.Fs } fails { Error } {
+    if entry.index <= g.raft_idx.last_raft_index() {
+        return
+    }
+    let leo: i64 = g.partition.next_offset()
+    if entry.data.is_empty() {
+        g.raft_idx.append(
+            RaftIndexEntry {
+                raft_index: entry.index,
+                raft_term: entry.term,
+                kind: RAFT_ENTRY_NOOP,
+                kafka_base_offset: leo,
+                kafka_next_offset: leo,
+            },
+            false,
+        )?
+        g.dirty_sync = true
+        return
+    }
+    let kind: u8 = entry.data[0]
+    let payload: [u8] = entry.data[1..entry.data.len()]
+    if kind == RAFT_ENTRY_DATA {
+        match g.partition.append_uncommitted_batches(payload, entry.term.to_i32(), false) {
+            .Ok { base_offset, next_offset, seg_base_offset, file_pos, byte_len, .. } => {
+                g.raft_idx.append(
+                    RaftIndexEntry {
+                        raft_index: entry.index,
+                        raft_term: entry.term,
+                        kind: RAFT_ENTRY_DATA,
+                        kafka_base_offset: base_offset,
+                        kafka_next_offset: next_offset,
+                        seg_base_offset,
+                        file_pos,
+                        byte_len: byte_len.to_u32(),
+                    },
+                    false,
+                )?
+                g.dirty_sync = true
+            }
+            .Err { error_code } => {
+                fail Error.CorruptMetadata {
+                    path: g.topic.clone(),
+                    reason: "failed to append replicated RecordBatch v2 into unified partition log (ec=${error_code.code()}, len=${payload.len()})",
+                }
+            }
+        }
+    } else {
+        let inline_copy: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+        inline_copy.push_bytes(payload)
+        g.raft_idx.append(
+            RaftIndexEntry {
+                raft_index: entry.index,
+                raft_term: entry.term,
+                kind,
+                kafka_base_offset: leo,
+                kafka_next_offset: leo,
+                inline_payload: inline_copy,
+            },
+            false,
+        )?
+        g.dirty_sync = true
+    }
+}
+
+/// Persists `Ready` mutations (snapshot install, conflict truncation, new entries) into the
+/// unified partition log WITHOUT fsyncing yet (so the owning shard can batch `fdatasync`s across
+/// all dirty partitions + `hard_state.log` once per poll turn!).
+///
+/// Returns `(hard_state_or_snap_changed, messages, committed_entries)`.
+pub fn PartitionRaftGroup.stage_ready(
+    mut g: PartitionRaftGroup,
+) -> (bool, Vec<nomak.raft.Message>, Vec<nomak.raft.LogEntry>) needs { std.sys.Fs } fails { Error } {
+    let ready: nomak.raft.Ready = g.node.take_ready()
+    let hs_dirty: bool = ready.hard_state_changed
+
+    if ready.snapshot is .Some(snap_req) {
+        let meta: PartitionSnapshotMeta = decode_partition_snapshot_meta(snap_req.data.view_of())?
+        g.partition.reset_to_snapshot(meta.log_start_offset)?
+        g.raft_idx.reset_to_snapshot(meta.last_included_raft_index)?
+        g.last_applied_index = meta.last_included_raft_index
+        g.dirty_sync = true
+        hs_dirty = true
+    }
+
+    if ready.truncate_from is .Some(from_idx) {
+        if g.raft_idx.truncate_from(from_idx)? is .Some(kafka_cut) {
+            g.partition.truncate_uncommitted_to(kafka_cut)?
+        }
+        g.dirty_sync = true
+    }
+
+    for i in 0..ready.new_entries.len() {
+        g.persist_single_entry(ready.new_entries[i])?
+    }
+
+    (hs_dirty, ready.messages, ready.committed_entries)
+}
+
+/// Flushes buffered `raft.idx` and issues one `fdatasync` (`SyncMode.Ordered`) on the partition's
+/// active `.log` and `raft.idx` if dirtied this turn.
+pub fn PartitionRaftGroup.sync_if_dirty(mut g: PartitionRaftGroup) needs { std.sys.Fs } fails { Error } {
+    if !g.dirty_sync {
+        return
+    }
+    g.raft_idx.flush_and_sync()?
+    g.partition.sync()?
+    g.dirty_sync = false
+}
+
+/// Applies newly committed Raft indices in order:
+/// - `RAFT_ENTRY_DATA`: zero-copy `set_high_watermark(entry.kafka_next_offset)`.
+/// - `RAFT_ENTRY_DELETE_RECORDS` / `RAFT_ENTRY_RETENTION_ADVANCE`: advances `log_start_offset`,
+///   deletes expired segments, and compacts Raft prefix + updates `PartitionSnapshotMeta`.
+/// - `RAFT_ENTRY_CONF_CHANGE`: applies single-step voter/learner change.
+///
+/// Returns `true` if `snapshot_index` / `log_start_offset` changed (requiring a `HardStateLog` update).
+pub fn PartitionRaftGroup.apply_committed_entries(
+    mut g: PartitionRaftGroup,
+    committed: Vec<nomak.raft.LogEntry>,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let snap_changed: bool = false
+    for i in 0..committed.len() {
+        let e: nomak.raft.LogEntry = committed[i]
+        if e.index <= g.last_applied_index {
+            continue
+        }
+        let ie_opt: Option<RaftIndexEntry> = g.raft_idx.entry_at(e.index)
+        if ie_opt is .Some(ie) {
+            if ie.kind == RAFT_ENTRY_DATA {
+                // Zero-copy commit: bytes are already in `<base>.log`, just advance HW!
+                g.partition.set_high_watermark(ie.kafka_next_offset)
+            } else if ie.kind == RAFT_ENTRY_DELETE_RECORDS || ie.kind == RAFT_ENTRY_RETENTION_ADVANCE {
+                if decode_lso_control_payload(ie.inline_payload.view_of()) is .Some(new_lso) {
+                    let prev_lso: i64 = g.partition.log_start_offset()
+                    let _ = g.partition.advance_log_start_offset(new_lso)?
+                    let actual_lso: i64 = g.partition.log_start_offset()
+                    if actual_lso > prev_lso {
+                        snap_changed = true
+                        let compact_idx: u64 = g.raft_idx.highest_index_below_offset(actual_lso)
+                        if compact_idx > g.node.snapshot_index() && compact_idx <= g.node.commit_index() {
+                            let c_res: Result<(), nomak.raft.Error> = try {
+                                g.node.compact_to(compact_idx)?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err)
+                            }
+                            if c_res is .Ok(()) {
+                                g.raft_idx.compact_to(compact_idx)?
+                                let sm: PartitionSnapshotMeta = PartitionSnapshotMeta {
+                                    group_id: g.group_id,
+                                    last_included_raft_index: g.node.snapshot_index(),
+                                    last_included_raft_term: g.node.snapshot_term(),
+                                    log_start_offset: actual_lso,
+                                    next_offset: g.partition.high_watermark(),
+                                    last_leader_epoch: g.leader_epoch(),
+                                }
+                                g.node.set_snapshot_data(encode_partition_snapshot_meta(sm))
+                            }
+                        }
+                    }
+                }
+            } else if ie.kind == RAFT_ENTRY_CONF_CHANGE {
+                if decode_conf_change_payload(ie.inline_payload.view_of()) is .Some((cc_kind, nid, _)) {
+                    g.node.apply_conf_change(cc_kind, nid)
+                    g.replicas = g.node.member_ids()
+                }
+            }
+        }
+        g.last_applied_index = e.index
+    }
+    snap_changed
+}
+
+/// Checks whether this partition group's leader or ISR changed and returns a soft-state
+/// [[nomak.raft.LeaderStatusUpdate]] to broadcast to peers.
+pub fn PartitionRaftGroup.poll_status_update(
+    mut g: PartitionRaftGroup,
+    max_lag_ticks: u64,
+) -> Option<nomak.raft.LeaderStatusUpdate> {
+    if !g.node.is_leader() {
+        g.last_broadcast_leader = g.node.leader_id()
+        g.last_broadcast_term = g.node.current_term()
+        return .None
+    }
+    let cur_term: u64 = g.node.current_term()
+    let cur_isr: Vec<i32> = g.node.in_sync_voters(max_lag_ticks, 1_000_000)
+    let leader_changed: bool = g.last_broadcast_leader != .Some(g.node.id()) || g.last_broadcast_term != cur_term
+    let isr_changed: bool = cur_isr != g.cached_isr
+    if !leader_changed && !isr_changed {
+        return .None
+    }
+    g.last_broadcast_leader = .Some(g.node.id())
+    g.last_broadcast_term = cur_term
+    g.cached_isr = cur_isr.clone()
+    g.isr_version += 1
+    .Some(nomak.raft.LeaderStatusUpdate {
+        group_id: g.group_id,
+        leader_id: g.node.id(),
+        leader_term: cur_term,
+        isr_version: g.isr_version,
+        isr_nodes: cur_isr,
+    })
+}
+
+pub fn PartitionRaftGroup.close(move g: PartitionRaftGroup) needs { std.sys.Fs } fails { Error } {
+    let PartitionRaftGroup { partition, raft_idx, .. } = move g
+    let r1: Result<(), Error> = try { RaftIndexLog.close(move raft_idx)?; .Ok(()) } catch { e => .Err(e) }
+    let r2: Result<(), Error> = try { Partition.close(move partition)?; .Ok(()) } catch { e => .Err(e) }
+    if r1 is .Err(e) { fail e }
+    if r2 is .Err(e) { fail e }
+}
+
+pub fn PartitionRaftGroup.close_quiet(move g: PartitionRaftGroup) needs { std.sys.Fs } {
+    let PartitionRaftGroup { partition, raft_idx, .. } = move g
+    RaftIndexLog.close_quiet(move raft_idx)
+    Partition.close_quiet(move partition)
+}

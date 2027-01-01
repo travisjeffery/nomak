@@ -1,0 +1,377 @@
+namespace nomak.broker
+
+/// Summary returned by [[migrate_v1_to_multiraft]] describing the converted broker data directory.
+@derive(Eq)
+pub struct MigrationReport {
+    pub data_dir: str
+    pub broker_id: i32
+    pub replayed_v1_entries: u64
+    pub migrated_topics: u64
+    pub migrated_partitions: u64
+    pub shard_count: u64
+}
+
+/// Offline migration from legacy v1 single-log clustered format (`<data_dir>/raft/` + v1
+/// `metadata.json`) to v2 Multi-Raft unified-log format (`<data_dir>/meta/` + `shards/<s_id>/` +
+/// in-place `topics/<topic>/<partition>/*.log` + `raft.idx`).
+///
+/// Precondition: all brokers in the legacy v1 cluster must be cleanly stopped before running.
+/// Preserves all topic UUIDs, configs, `GroupCoordinator` groups/offsets, and partition `.log`
+/// segments in place with zero byte copying, and archives `<data_dir>/raft/` to `raft.v1.bak/`.
+pub fn migrate_v1_to_multiraft(
+    data_dir: str,
+    broker_id: i32,
+    peers: Vec<nomak.raft.PeerInfo>,
+    shards: u64,
+    storage_cfg: nomak.storage.Config,
+) -> MigrationReport needs { std.sys.Fs } fails { Error } {
+    if data_dir.is_empty() {
+        fail Error.InvalidConfig { reason: "data_dir must not be empty" }
+    }
+    if peers.is_empty() {
+        fail Error.InvalidConfig { reason: "--peers is required for migrate-multiraft" }
+    }
+    if shards < 1 || shards > MAX_SHARDS {
+        fail Error.InvalidConfig { reason: "shards must be in 1..=$MAX_SHARDS" }
+    }
+
+    // Fail closed if already migrated to v2.
+    let mpath: str = metadata_path(data_dir)
+    let has_meta: bool = try { std.sys.Fs.exists(mpath)? } catch { e => fail wrap_io(e) }
+    if has_meta {
+        let text: str = try { std.sys.Fs.read_text(mpath)? } catch {
+            std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+            std.Malformed { .. } => fail Error.CorruptMetadata { path: mpath, reason: "invalid UTF-8" }
+        }
+        let v2_chk: Result<MultiRaftBrokerHeader, std.json.Bad> = try {
+            .Ok(std.json.decode<MultiRaftBrokerHeader>(text)?)
+        } catch {
+            e => .Err(e)
+        }
+        if v2_chk is .Ok(hdr) && hdr.version == MULTIRAFT_METADATA_VERSION && hdr.cluster_mode == CLUSTER_MODE_MULTIRAFT {
+            fail Error.InvalidConfig { reason: "$data_dir is already in Multi-Raft v2 format" }
+        }
+    }
+
+    // 1. Open legacy Broker and replay any committed entries from `<data_dir>/raft/log/` past `last_applied_raft_index`.
+    let legacy_raft_dir: str = std.path.join(data_dir, "raft")
+    let has_legacy_raft: bool = try { std.sys.Fs.exists(legacy_raft_dir)? } catch { e => fail wrap_io(e) }
+    let legacy_cfg: Config = Config.default()
+        .with_broker_id(broker_id)
+        .with_data_dir(data_dir)
+        .with_storage(storage_cfg)
+    let broker: Broker = Broker.open(legacy_cfg)?
+    let replayed: u64 = 0
+
+    let replay_res: Result<(), Error> = try {
+        if has_legacy_raft {
+            let store: nomak.raft.Store = try {
+                nomak.raft.Store.open(legacy_raft_dir, storage_cfg)?
+            } catch {
+                e => fail wrap_raft(e)
+            }
+            defer nomak.raft.Store.close_quiet(move store)
+            let entries: Vec<nomak.raft.LogEntry> = try {
+                store.load_entries()?
+            } catch {
+                e => fail wrap_raft(e)
+            }
+            let last_applied: u64 = broker.last_applied_raft_index()
+            for i in 0..entries.len() {
+                if entries[i].index > last_applied {
+                    let cmd: ClusterCommand = decode_cluster_command(entries[i].data.view_of())?
+                    let _ = broker.apply_cluster_command(entries[i].index, cmd)?
+                    replayed += 1
+                }
+            }
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if replay_res is .Err(e) {
+        Broker.close_quiet(move broker)
+        fail e
+    }
+
+    // Collect topic names and partition offsets before closing legacy broker handles.
+    let sorted_topics: Vec<str> = broker.topic_names()
+    let part_counts: Vec<i32> = []
+    let part_lso_leo: Map<str, (i64, i64)> = Map.new()
+    for ti in 0..sorted_topics.len() {
+        let tname: str = sorted_topics[ti]
+        let pc: i32 = broker.partition_count(tname) ?? 0
+        part_counts.push(pc)
+        for pi in 0..pc {
+            if broker.partition_offsets(tname, pi) is .Some((lso, leo)) {
+                part_lso_leo.insert("${tname}:${pi}", (lso, leo))
+            }
+        }
+    }
+    let close_res: Result<(), Error> = try {
+        Broker.close(move broker)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if close_res is .Err(e) {
+        fail e
+    }
+
+    // Read the persisted legacy v1 metadata.json to preserve all configs, producer IDs, and groups/offsets.
+    let old_meta: PersistedMetadata = load_metadata(data_dir)? ?? PersistedMetadata { broker_id }
+
+    // 2. Build deterministic Group 0 MetadataSnapshot at (index=1, term=1) assigning all legacy peers
+    //    as replicas (every v1 broker already holds a full copy of every partition's `.log` files!).
+    let sorted_peer_ids: Vec<i32> = Vec.with_capacity<i32>(peers.len())
+    for i in 0..peers.len() {
+        sorted_peer_ids.push(peers[i].node_id)
+    }
+    sorted_peer_ids.sort()
+    let n_peers: u64 = sorted_peer_ids.len()
+
+    let topics_meta: Vec<TopicMeta> = []
+    let next_group_id: u64 = 1
+    let next_topic_slot: u64 = 0
+    let total_parts: u64 = 0
+
+    // Per-shard initial hard_state.log batches.
+    let per_shard_hs: Vec<Vec<GroupDurableState>> = Vec.with_capacity<Vec<GroupDurableState>>(shards)
+    for _ in 0..shards {
+        per_shard_hs.push([])
+    }
+
+    for ti in 0..sorted_topics.len() {
+        let tname: str = sorted_topics[ti]
+        let tslot: u64 = next_topic_slot
+        next_topic_slot += 1
+        let tid_hex: str = uuid_to_hex(topic_uuid(tname))
+        let t_configs: Vec<PersistedConfigEntry> = []
+        for oi in 0..old_meta.topics.len() {
+            if old_meta.topics[oi].name == tname {
+                tid_hex = old_meta.topics[oi].topic_id_hex.clone()
+                t_configs = old_meta.topics[oi].configs.clone()
+                break
+            }
+        }
+        let pc: i32 = part_counts[ti]
+        let pspecs: Vec<PartitionSpec> = Vec.with_capacity<PartitionSpec>(pc.to_u64())
+        for pi in 0..pc {
+            let gid: u64 = next_group_id
+            next_group_id += 1
+            total_parts += 1
+            let pref_idx: u64 = (tslot + pi.to_u64()) % n_peers
+            let pref: i32 = sorted_peer_ids[pref_idx]
+            let reps: Vec<i32> = Vec.with_capacity<i32>(n_peers)
+            reps.push(pref)
+            for k in 1..n_peers {
+                reps.push(sorted_peer_ids[(pref_idx + k) % n_peers])
+            }
+            pspecs.push(PartitionSpec {
+                partition_index: pi,
+                group_id: gid,
+                replicas: reps,
+                preferred_leader: pref,
+                assignment_epoch: 1,
+            })
+
+            let (lso, _) = part_lso_leo.lookup("${tname}:${pi}") ?? (0, 0)
+            let owner: u64 = multiraft_owner_shard(tslot, pi, shards)
+            per_shard_hs[owner].push(GroupDurableState {
+                group_id: gid,
+                current_term: 1,
+                voted_for: .None,
+                snapshot_index: 1,
+                snapshot_term: 1,
+                log_start_offset: lso,
+            })
+            // Initialize empty raft.idx at snapshot_index=1 in place alongside existing `.log` files!
+            let pdir: str = partition_dir(data_dir, tname, pi)
+            let ridx: RaftIndexLog = RaftIndexLog.open(pdir, 1)?
+            let r_res: Result<(), Error> = try { ridx.reset_to_snapshot(1)?; .Ok(()) } catch { e => .Err(e) }
+            if r_res is .Err(e) {
+                RaftIndexLog.close_quiet(move ridx)
+                fail e
+            }
+            RaftIndexLog.close(move ridx)?
+        }
+        topics_meta.push(TopicMeta {
+            name: tname.clone(),
+            topic_id_hex: tid_hex,
+            topic_slot: tslot,
+            configs: t_configs,
+            partitions: pspecs,
+        })
+    }
+
+    // 3. Persist Group 0 snapshot + Group 0 Store compacted at (index=1, term=1).
+    let snap: MetadataSnapshot = MetadataSnapshot {
+        version: MULTIRAFT_METADATA_VERSION,
+        cluster_mode: CLUSTER_MODE_MULTIRAFT,
+        cluster_id: old_meta.cluster_id.clone(),
+        last_applied_index: 1,
+        next_group_id,
+        next_topic_slot,
+        next_producer_id: old_meta.next_producer_id,
+        transactional_producers: old_meta.transactional_producers.clone(),
+        broker_configs: old_meta.broker_configs.clone(),
+        groups: old_meta.groups.clone(),
+        committed_offsets: old_meta.committed_offsets.clone(),
+        topics: topics_meta,
+        fenced_brokers: [],
+    }
+    save_group0_snapshot(data_dir, snap)?
+
+    let meta_raft_dir: str = std.path.join(std.path.join(data_dir, "meta"), "raft")
+    let g0_store: nomak.raft.Store = try {
+        nomak.raft.Store.open(meta_raft_dir, storage_cfg)?
+    } catch {
+        e => fail wrap_raft(e)
+    }
+    let g0_res: Result<(), Error> = try {
+        try {
+            g0_store.save_hard_state(nomak.raft.HardState { current_term: 1, voted_for: .None })?
+            g0_store.compact_to(nomak.raft.SnapshotMeta { index: 1, term: 1 })?
+        } catch {
+            e => fail wrap_raft(e)
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if g0_res is .Err(e) {
+        nomak.raft.Store.close_quiet(move g0_store)
+        fail e
+    }
+    try {
+        nomak.raft.Store.close(move g0_store)?
+    } catch {
+        e => fail wrap_raft(e)
+    }
+
+    // 4. Write per-shard `hard_state.log` files.
+    for s in 0..shards {
+        let sdir: str = shard_dir(data_dir, s)
+        let hslog: HardStateLog = HardStateLog.open(sdir)?
+        let wres: Result<(), Error> = try {
+            hslog.append_batch(per_shard_hs[s], true)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if wres is .Err(e) {
+            HardStateLog.close_quiet(move hslog)
+            fail e
+        }
+        HardStateLog.close(move hslog)?
+    }
+
+    // 5. Archive legacy `<data_dir>/raft/` to `<data_dir>/raft.v1.bak/` (never destructively delete).
+    if has_legacy_raft {
+        let backup_dir: str = std.path.join(data_dir, "raft.v1.bak")
+        let has_bak: bool = try { std.sys.Fs.exists(backup_dir)? } catch { e => fail wrap_io(e) }
+        if !has_bak {
+            try {
+                std.sys.Fs.rename(legacy_raft_dir, backup_dir)?
+            } catch {
+                e => fail wrap_io(e)
+            }
+        }
+    }
+
+    // 6. Write v2 Multi-Raft broker header to `<data_dir>/metadata.json`.
+    save_multiraft_header(
+        data_dir,
+        MultiRaftBrokerHeader {
+            version: MULTIRAFT_METADATA_VERSION,
+            cluster_mode: CLUSTER_MODE_MULTIRAFT,
+            broker_id,
+            cluster_id: old_meta.cluster_id,
+            shard_count: shards,
+        },
+    )?
+
+    MigrationReport {
+        data_dir: data_dir.clone(),
+        broker_id,
+        replayed_v1_entries: replayed,
+        migrated_topics: sorted_topics.len(),
+        migrated_partitions: total_parts,
+        shard_count: shards,
+    }
+}
+
+/// Re-buckets per-shard `hard_state.log` records on startup whenever `--shards` changed between
+/// broker restarts (`old_shards -> new_shards`). Partition `.log`/`.index`/`raft.idx` files live
+/// under `topics/<topic>/<partition>/` and never move.
+pub fn reshard_hard_state_logs_if_needed(
+    data_dir: str,
+    old_shards: u64,
+    new_shards: u64,
+    snap: MetadataSnapshot,
+) needs { std.sys.Fs } fails { Error } {
+    if old_shards == new_shards || old_shards == 0 || new_shards == 0 {
+        return
+    }
+    // Collect all existing GroupDurableStates across `0..old_shards`.
+    let collected: Map<u64, GroupDurableState> = Map.new()
+    for s in 0..old_shards {
+        let sdir: str = shard_dir(data_dir, s)
+        let p: str = std.path.join(sdir, "hard_state.log")
+        let exists: bool = try { std.sys.Fs.exists(p)? } catch { e => fail wrap_io(e) }
+        if !exists {
+            continue
+        }
+        let hs: HardStateLog = HardStateLog.open(sdir)?
+        let all: Vec<GroupDurableState> = hs.all_states()
+        HardStateLog.close_quiet(move hs)
+        for i in 0..all.len() {
+            collected.insert(all[i].group_id, all[i])
+        }
+    }
+
+    // Map each known group_id to its new owner shard via `(topic_slot + partition_index) % new_shards`.
+    let group_to_shard: Map<u64, u64> = Map.new()
+    for ti in 0..snap.topics.len() {
+        let t: TopicMeta = snap.topics[ti]
+        for pi in 0..t.partitions.len() {
+            let pspec: PartitionSpec = t.partitions[pi]
+            let owner: u64 = multiraft_owner_shard(t.topic_slot, pspec.partition_index, new_shards)
+            group_to_shard.insert(pspec.group_id, owner)
+        }
+    }
+
+    let buckets: Vec<Vec<GroupDurableState>> = Vec.with_capacity<Vec<GroupDurableState>>(new_shards)
+    for _ in 0..new_shards {
+        buckets.push([])
+    }
+    let gids: [u64] = collected.keys_view()
+    for i in 0..gids.len() {
+        if collected.lookup(gids[i]) is .Some(st) {
+            let dst: u64 = group_to_shard.lookup(st.group_id) ?? 0
+            buckets[dst].push(st)
+        }
+    }
+
+    for s in 0..new_shards {
+        let sdir: str = shard_dir(data_dir, s)
+        let hs: HardStateLog = HardStateLog.open(sdir)?
+        let res: Result<(), Error> = try {
+            // Reset and write exact re-bucketed records cleanly.
+            let old_keys: Vec<GroupDurableState> = hs.all_states()
+            for k in 0..old_keys.len() {
+                hs.remove_group(old_keys[k].group_id)
+            }
+            hs.compact()?
+            hs.append_batch(buckets[s], true)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if res is .Err(e) {
+            HardStateLog.close_quiet(move hs)
+            fail e
+        }
+        HardStateLog.close(move hs)?
+    }
+}

@@ -1327,6 +1327,73 @@ pub fn Broker.delete_topic(
     .Ok(removed_tid)
 }
 
+/// Handles `DeleteRecordsRequest` (v0–v2) on a single broker, advancing `log_start_offset` up to
+/// `high_watermark` and deleting expired rolled segments.
+pub fn Broker.handle_delete_records(
+    mut b: Broker,
+    req: nomak.protocol.DeleteRecordsRequest,
+    _version: i16,
+) -> nomak.protocol.DeleteRecordsResponse needs { std.sys.Fs } {
+    let topics_out: Vec<nomak.protocol.DeleteRecordsTopicResult> = Vec.with_capacity<nomak.protocol.DeleteRecordsTopicResult>(req.topics.len())
+    for i in 0..req.topics.len() {
+        let dt: nomak.protocol.DeleteRecordsTopic = req.topics[i]
+        let resolved: Option<u64> = b.name_to_idx.lookup(dt.name)
+        let parts_out: Vec<nomak.protocol.DeleteRecordsPartitionResult> = Vec.with_capacity<nomak.protocol.DeleteRecordsPartitionResult>(dt.partitions.len())
+        for j in 0..dt.partitions.len() {
+            let dp: nomak.protocol.DeleteRecordsPartition = dt.partitions[j]
+            let .Some(t_idx) = resolved else {
+                parts_out.push(nomak.protocol.DeleteRecordsPartitionResult {
+                    partition_index: dp.partition_index,
+                    low_watermark: -1,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                })
+                continue
+            }
+            if dp.partition_index < 0 || dp.partition_index.to_u64() >= b.topics[t_idx].partitions.len() {
+                parts_out.push(nomak.protocol.DeleteRecordsPartitionResult {
+                    partition_index: dp.partition_index,
+                    low_watermark: -1,
+                    error_code: nomak.protocol.ErrorCode.UnknownTopicOrPartition.code(),
+                })
+                continue
+            }
+            let p_idx: u64 = dp.partition_index.to_u64()
+            let hw: i64 = b.topics[t_idx].partitions[p_idx].high_watermark()
+            let target: i64 = if dp.offset == -1 { hw } else { dp.offset }
+            if target < 0 || target > hw {
+                parts_out.push(nomak.protocol.DeleteRecordsPartitionResult {
+                    partition_index: dp.partition_index,
+                    low_watermark: -1,
+                    error_code: nomak.protocol.ErrorCode.OffsetOutOfRange.code(),
+                })
+                continue
+            }
+            let adv_res: Result<u64, Error> = try {
+                .Ok(b.topics[t_idx].partitions[p_idx].advance_log_start_offset(target)?)
+            } catch {
+                e => .Err(e)
+            }
+            match adv_res {
+                .Ok(_) => parts_out.push(nomak.protocol.DeleteRecordsPartitionResult {
+                    partition_index: dp.partition_index,
+                    low_watermark: b.topics[t_idx].partitions[p_idx].log_start_offset(),
+                    error_code: nomak.protocol.ErrorCode.None.code(),
+                })
+                .Err(_) => parts_out.push(nomak.protocol.DeleteRecordsPartitionResult {
+                    partition_index: dp.partition_index,
+                    low_watermark: -1,
+                    error_code: nomak.protocol.ErrorCode.KafkaStorageError.code(),
+                })
+            }
+        }
+        topics_out.push(nomak.protocol.DeleteRecordsTopicResult {
+            name: dt.name.clone(),
+            partitions: parts_out,
+        })
+    }
+    nomak.protocol.DeleteRecordsResponse { throttle_time_ms: 0, topics: topics_out }
+}
+
 /// Handles `DeleteTopicsRequest` (v1–v6), supporting both topic names (v1–v6) and topic UUIDs (v6).
 pub fn Broker.handle_delete_topics(
     mut b: Broker,
@@ -2389,6 +2456,11 @@ pub fn Broker.dispatch_request_at(
             correlation_id: cid,
             api_version: ver,
             body: nomak.protocol.ResponseBody.DeleteTopics(b.handle_delete_topics(r, ver)),
+        }
+        .DeleteRecords(r) => DispatchOutcome.Reply {
+            correlation_id: cid,
+            api_version: ver,
+            body: nomak.protocol.ResponseBody.DeleteRecords(b.handle_delete_records(r, ver)),
         }
         .CreatePartitions(r) => DispatchOutcome.Reply {
             correlation_id: cid,

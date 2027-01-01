@@ -57,18 +57,6 @@ test "parse_serve_config parses defaults and explicit serve CLI flags" {
     }
     assert bad_shards_zero is .Err(_)
 
-    let bad_shards_clustered: Result<nomak.broker.Config, nomak.broker.Error> = try {
-        .Ok(parse_serve_config([
-            "--shards", "2",
-            "--broker-id", "1",
-            "--raft-listen", "127.0.0.1:19091",
-            "--peers", "1=127.0.0.1:19091@127.0.0.1:9091",
-        ])?)
-    } catch {
-        e => .Err(e)
-    }
-    assert bad_shards_clustered is .Err(_)
-
     let explicit_adv: nomak.broker.Config = parse_serve_config([
         "--listen", "127.0.0.1:0",
         "--advertised-host", "broker.local",
@@ -138,14 +126,26 @@ test "parse_serve_config parses multi-broker Raft cluster flags and validates pe
         "--data-dir", "/tmp/nomak-node-1",
         "--raft-listen", "127.0.0.1:19091",
         "--peers", "1=127.0.0.1:19091@127.0.0.1:9091,2=127.0.0.1:19092@127.0.0.1:9092,3=127.0.0.1:19093@127.0.0.1:9093",
+        "--controller-peers", "1,2,3",
+        "--rack", "us-east-1a",
+        "--shards", "2",
         "--raft-tick-ms", "25",
         "--raft-election-min-ticks", "8",
         "--raft-election-max-ticks", "16",
         "--raft-heartbeat-ticks", "2",
         "--raft-request-timeout-ms", "3000",
+        "--raft-quiesce-ticks", "50",
+        "--replica-lag-time-max-ms", "15000",
+        "--leader-rebalance-interval-ms", "60000",
     ])?
     assert cfg.is_clustered()
     assert cfg.peers.len() == 3
+    assert cfg.controller_peers.len() == 3
+    assert cfg.rack == .Some("us-east-1a")
+    assert cfg.shards == 2
+    assert cfg.raft_quiesce_ticks == 50
+    assert cfg.replica_lag_time_max_ms == 15000
+    assert cfg.leader_rebalance_interval_ms == 60000
     assert cfg.peers[0].node_id == 1
     assert cfg.peers[0].raft_addr == "127.0.0.1:19091"
     assert cfg.peers[0].client_port == 9091
@@ -194,5 +194,34 @@ test "cli serve starts clustered broker on ephemeral ports and exits cleanly on 
             ])?
             assert rc == 0
         }
+    }
+}
+
+test "cli migrate-multiraft converts legacy v1 data dir via dispatch" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks, nomak.broker.NativeCrc } {
+        let dir: str = "/cli-mig-v1"
+        let bcfg: nomak.broker.Config = nomak.broker.Config.default()
+            .with_broker_id(0)
+            .with_data_dir(dir)
+        {
+            let b: nomak.broker.Broker = nomak.broker.Broker.open(bcfg)?
+            defer nomak.broker.Broker.close_quiet(move b)
+            let _ = b.apply_cluster_command(
+                1,
+                nomak.broker.ClusterCommand.CreateTopic { name: "mig-cli", num_partitions: 2, replication_factor: 1i16 },
+            )?
+        }
+
+        let rc: u8 = dispatch([
+            "migrate-multiraft",
+            "--data-dir", dir.clone(),
+            "--broker-id", "0",
+            "--peers", "0=127.0.0.1:19091@127.0.0.1:9091",
+            "--shards", "2",
+        ])?
+        assert rc == 0
+        assert std.sys.Fs.exists("$dir/meta/snapshots/latest.json")?
+        assert std.sys.Fs.exists("$dir/shards/0/hard_state.log")?
+        assert std.sys.Fs.exists("$dir/shards/1/hard_state.log")?
     }
 }

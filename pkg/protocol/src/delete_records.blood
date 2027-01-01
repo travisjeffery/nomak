@@ -1,0 +1,176 @@
+namespace nomak.protocol
+
+/// Supported `DeleteRecords` (key 21) version bounds.
+pub const DELETE_RECORDS_MIN_VERSION: i16 = 0
+pub const DELETE_RECORDS_MAX_VERSION: i16 = 2
+pub const DELETE_RECORDS_FLEXIBLE_VERSION: i16 = 2
+
+/// One partition entry inside `DeleteRecordsTopic`.
+@derive(Eq)
+pub struct DeleteRecordsPartition {
+    pub partition_index: i32
+    /// Target low-watermark offset (`-1` deletes up to high watermark).
+    pub offset: i64
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// One topic entry inside `DeleteRecordsRequest`.
+@derive(Eq)
+pub struct DeleteRecordsTopic {
+    pub name: str
+    pub partitions: Vec<DeleteRecordsPartition> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DeleteRecordsRequest` (API key 21, versions 0–2).
+@derive(Eq)
+pub struct DeleteRecordsRequest {
+    pub topics: Vec<DeleteRecordsTopic> = []
+    pub timeout_ms: i32 = 5_000
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-partition outcome inside `DeleteRecordsTopicResult`.
+@derive(Eq)
+pub struct DeleteRecordsPartitionResult {
+    pub partition_index: i32
+    pub low_watermark: i64 = -1
+    pub error_code: i16 = 0
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Per-topic outcome inside `DeleteRecordsResponse`.
+@derive(Eq)
+pub struct DeleteRecordsTopicResult {
+    pub name: str
+    pub partitions: Vec<DeleteRecordsPartitionResult> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+/// Kafka `DeleteRecordsResponse` (API key 21, versions 0–2).
+@derive(Eq)
+pub struct DeleteRecordsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<DeleteRecordsTopicResult> = []
+    pub tagged_fields: Vec<TaggedField> = []
+}
+
+priv fn check_delete_records_version(version: i16) fails { Error } {
+    if version < DELETE_RECORDS_MIN_VERSION || version > DELETE_RECORDS_MAX_VERSION {
+        fail Error.UnsupportedVersion {
+            api_key: ApiKey.DeleteRecords.code(),
+            version,
+            min: DELETE_RECORDS_MIN_VERSION,
+            max: DELETE_RECORDS_MAX_VERSION,
+        }
+    }
+}
+
+/// Encodes `DeleteRecordsRequest` for `version` (0–2).
+pub fn DeleteRecordsRequest.encode(req: DeleteRecordsRequest, version: i16, mut w: Writer) fails { Error } {
+    check_delete_records_version(version)?
+    let flex: bool = version >= DELETE_RECORDS_FLEXIBLE_VERSION
+    w.write_flex_array_len(req.topics.len(), flex)?
+    for i in 0..req.topics.len() {
+        let t: DeleteRecordsTopic = req.topics[i]
+        w.write_flex_string(t.name, flex)?
+        w.write_flex_array_len(t.partitions.len(), flex)?
+        for j in 0..t.partitions.len() {
+            let p: DeleteRecordsPartition = t.partitions[j]
+            w.write_i32(p.partition_index)
+            w.write_i64(p.offset)
+            if flex {
+                w.write_tagged_fields(p.tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(t.tagged_fields)?
+        }
+    }
+    w.write_i32(req.timeout_ms)
+    if flex {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Decodes `DeleteRecordsRequest` for `version` (0–2).
+pub fn DeleteRecordsRequest.decode(src: [u8], mut cur: Cursor, version: i16) -> DeleteRecordsRequest fails { Error } {
+    check_delete_records_version(version)?
+    let flex: bool = version >= DELETE_RECORDS_FLEXIBLE_VERSION
+    let tcount: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<DeleteRecordsTopic> = Vec.with_capacity<DeleteRecordsTopic>(safe_array_cap(tcount, 3, cur.remaining(src)))
+    for _ in 0..tcount {
+        let name: str = cur.read_flex_string(src, flex)?
+        let pcount: u64 = cur.read_flex_array_len(src, flex)?
+        let partitions: Vec<DeleteRecordsPartition> = Vec.with_capacity<DeleteRecordsPartition>(safe_array_cap(pcount, 12, cur.remaining(src)))
+        for _ in 0..pcount {
+            let partition_index: i32 = cur.read_i32(src)?
+            let offset: i64 = cur.read_i64(src)?
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partitions.push(DeleteRecordsPartition { partition_index, offset, tagged_fields: ptags })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(DeleteRecordsTopic { name, partitions, tagged_fields: ttags })
+    }
+    let timeout_ms: i32 = cur.read_i32(src)?
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DeleteRecordsRequest { topics, timeout_ms, tagged_fields }
+}
+
+/// Encodes `DeleteRecordsResponse` for `version` (0–2).
+pub fn DeleteRecordsResponse.encode(resp: DeleteRecordsResponse, version: i16, mut w: Writer) fails { Error } {
+    check_delete_records_version(version)?
+    let flex: bool = version >= DELETE_RECORDS_FLEXIBLE_VERSION
+    w.write_i32(resp.throttle_time_ms)
+    w.write_flex_array_len(resp.topics.len(), flex)?
+    for i in 0..resp.topics.len() {
+        let t: DeleteRecordsTopicResult = resp.topics[i]
+        w.write_flex_string(t.name, flex)?
+        w.write_flex_array_len(t.partitions.len(), flex)?
+        for j in 0..t.partitions.len() {
+            let p: DeleteRecordsPartitionResult = t.partitions[j]
+            w.write_i32(p.partition_index)
+            w.write_i64(p.low_watermark)
+            w.write_i16(p.error_code)
+            if flex {
+                w.write_tagged_fields(p.tagged_fields)?
+            }
+        }
+        if flex {
+            w.write_tagged_fields(t.tagged_fields)?
+        }
+    }
+    if flex {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+/// Decodes `DeleteRecordsResponse` for `version` (0–2).
+pub fn DeleteRecordsResponse.decode(src: [u8], mut cur: Cursor, version: i16) -> DeleteRecordsResponse fails { Error } {
+    check_delete_records_version(version)?
+    let flex: bool = version >= DELETE_RECORDS_FLEXIBLE_VERSION
+    let throttle_time_ms: i32 = cur.read_i32(src)?
+    let tcount: u64 = cur.read_flex_array_len(src, flex)?
+    let topics: Vec<DeleteRecordsTopicResult> = Vec.with_capacity<DeleteRecordsTopicResult>(safe_array_cap(tcount, 3, cur.remaining(src)))
+    for _ in 0..tcount {
+        let name: str = cur.read_flex_string(src, flex)?
+        let pcount: u64 = cur.read_flex_array_len(src, flex)?
+        let partitions: Vec<DeleteRecordsPartitionResult> = Vec.with_capacity<DeleteRecordsPartitionResult>(safe_array_cap(pcount, 14, cur.remaining(src)))
+        for _ in 0..pcount {
+            let partition_index: i32 = cur.read_i32(src)?
+            let low_watermark: i64 = cur.read_i64(src)?
+            let error_code: i16 = cur.read_i16(src)?
+            let ptags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+            partitions.push(DeleteRecordsPartitionResult {
+                partition_index,
+                low_watermark,
+                error_code,
+                tagged_fields: ptags,
+            })
+        }
+        let ttags: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+        topics.push(DeleteRecordsTopicResult { name, partitions, tagged_fields: ttags })
+    }
+    let tagged_fields: Vec<TaggedField> = if flex { cur.read_tagged_fields(src)? } else { [] }
+    DeleteRecordsResponse { throttle_time_ms, topics, tagged_fields }
+}

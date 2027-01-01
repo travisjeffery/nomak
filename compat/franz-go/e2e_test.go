@@ -1499,3 +1499,283 @@ func TestJoinGroupPipelinedLeaveGroupFIFO(t *testing.T) {
 		t.Fatalf("out-of-order response correlation IDs: got (%d, %d), want (10, 11)", got1, got2)
 	}
 }
+
+func startClusterBroker(
+	t *testing.T,
+	bin, dataDir string,
+	brokerID int,
+	kafkaPort, raftPort int,
+	peersFlag string,
+	shards int,
+) *brokerProc {
+	t.Helper()
+	addr := fmt.Sprintf("127.0.0.1:%d", kafkaPort)
+	bp := &brokerProc{
+		bin:     bin,
+		dataDir: dataDir,
+		addr:    addr,
+		port:    kafkaPort,
+	}
+	bp.cmd = exec.Command(
+		bin,
+		"serve",
+		"--broker-id", strconv.Itoa(brokerID),
+		"--listen", addr,
+		"--advertised-host", "127.0.0.1",
+		"--advertised-port", strconv.Itoa(kafkaPort),
+		"--raft-listen", fmt.Sprintf("127.0.0.1:%d", raftPort),
+		"--peers", peersFlag,
+		"--shards", strconv.Itoa(shards),
+		"--raft-tick-ms", "25",
+		"--raft-election-min-ticks", "8",
+		"--raft-election-max-ticks", "16",
+		"--raft-heartbeat-ticks", "2",
+		"--leader-rebalance-interval-ms", "500",
+		"--data-dir", dataDir,
+		"--no-auto-create-topics",
+	)
+	bp.cmd.Stdout = &bp.logs
+	bp.cmd.Stderr = &bp.logs
+	if err := bp.cmd.Start(); err != nil {
+		t.Fatalf("start cluster broker %d: %v", brokerID, err)
+	}
+	t.Cleanup(func() { bp.stop(t) })
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return bp
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("cluster broker %d did not open %s in time; logs:\n%s", brokerID, addr, bp.logs.String())
+	return bp
+}
+
+func TestMultiRaftClusterLeaderSpreadFailoverAndDeleteRecords(t *testing.T) {
+	bin := resolveNomakBin(t)
+	baseDir := t.TempDir()
+
+	var kafkaPorts [3]int
+	var raftPorts [3]int
+	var peerSpecs []string
+	for i := 0; i < 3; i++ {
+		kafkaPorts[i] = freePort(t)
+		raftPorts[i] = freePort(t)
+		peerSpecs = append(peerSpecs, fmt.Sprintf("%d=127.0.0.1:%d@127.0.0.1:%d", i, raftPorts[i], kafkaPorts[i]))
+	}
+	peersFlag := strings.Join(peerSpecs, ",")
+
+	var brokers [3]*brokerProc
+	for i := 0; i < 3; i++ {
+		brokers[i] = startClusterBroker(
+			t,
+			bin,
+			filepath.Join(baseDir, fmt.Sprintf("node-%d", i)),
+			i,
+			kafkaPorts[i],
+			raftPorts[i],
+			peersFlag,
+			2, // exercise thread-per-core sharded Multi-Raft (--shards 2)!
+		)
+	}
+
+	seeds := []string{brokers[0].addr, brokers[1].addr, brokers[2].addr}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// Wait until Group 0 elects a controller across all 3 brokers.
+	admClient, err := kgo.NewClient(kgo.SeedBrokers(seeds...))
+	if err != nil {
+		t.Fatalf("admin client: %v", err)
+	}
+	defer admClient.Close()
+	adm := kadm.NewClient(admClient)
+
+	ctrlReady := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		md, err := adm.Metadata(ctx)
+		if err == nil && len(md.Brokers) == 3 && md.Controller >= 0 {
+			ctrlReady = true
+			break
+		}
+	}
+	if !ctrlReady {
+		t.Fatalf("Group 0 controller never elected; logs0:\n%s\nlogs1:\n%s\nlogs2:\n%s",
+			brokers[0].logs.String(), brokers[1].logs.String(), brokers[2].logs.String())
+	}
+
+	const topic = "mr-orders"
+	createRes, err := adm.CreateTopics(ctx, 6, 3, nil, topic)
+	if err != nil {
+		t.Fatalf("CreateTopics(%s): %v", topic, err)
+	}
+	if r, ok := createRes[topic]; !ok || r.Err != nil {
+		t.Fatalf("CreateTopics(%s) response: %+v", topic, createRes)
+	}
+
+	// Wait for all 6 partition Raft groups to elect leaders spread across ALL 3 brokers!
+	spreadOK := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		md, err := adm.Metadata(ctx, topic)
+		if err != nil {
+			continue
+		}
+		td, ok := md.Topics[topic]
+		if !ok || td.Err != nil || len(td.Partitions) != 6 {
+			continue
+		}
+		uniqueLeaders := make(map[int32]bool)
+		allReady := true
+		for _, p := range td.Partitions {
+			if p.Err != nil || p.Leader < 0 || len(p.ISR) < 2 {
+				allReady = false
+				break
+			}
+			uniqueLeaders[p.Leader] = true
+		}
+		if allReady && len(uniqueLeaders) == 3 {
+			spreadOK = true
+			break
+		}
+	}
+	if !spreadOK {
+		t.Fatalf("expected 6 partitions of %s to spread leaders across all 3 brokers", topic)
+	}
+
+	// Produce 60 acks=all records spread across all 6 partitions (routed by franz-go to each partition leader).
+	prod, err := kgo.NewClient(
+		kgo.SeedBrokers(seeds...),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.DisableIdempotentWrite(),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+	)
+	if err != nil {
+		t.Fatalf("producer client: %v", err)
+	}
+	defer prod.Close()
+
+	want := make(map[string]bool, 90)
+	var batch1 []*kgo.Record
+	for i := 0; i < 60; i++ {
+		v := fmt.Sprintf("pre-kill-%03d", i)
+		want[v] = true
+		batch1 = append(batch1, &kgo.Record{
+			Topic:     topic,
+			Partition: int32(i % 6),
+			Value:     []byte(v),
+		})
+	}
+	if err := prod.ProduceSync(ctx, batch1...).FirstErr(); err != nil {
+		t.Fatalf("ProduceSync pre-kill (acks=all): %v", err)
+	}
+
+	// Kill broker 0 to trigger partition failover on broker 0's led partitions while brokers 1 & 2 stay up!
+	brokers[0].stop(t)
+
+	// Wait for all 6 partitions to have healthy leaders on brokers 1 or 2.
+	failoverOK := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(75 * time.Millisecond) {
+		md, err := adm.Metadata(ctx, topic)
+		if err != nil {
+			continue
+		}
+		td, ok := md.Topics[topic]
+		if !ok || td.Err != nil || len(td.Partitions) != 6 {
+			continue
+		}
+		okAll := true
+		for _, p := range td.Partitions {
+			if p.Err != nil || p.Leader <= 0 || len(p.ISR) < 2 {
+				okAll = false
+				break
+			}
+		}
+		if okAll {
+			failoverOK = true
+			break
+		}
+	}
+	if !failoverOK {
+		t.Fatalf("partitions did not fail over away from killed broker 0 in time")
+	}
+
+	// Produce 30 more acks=all records after failover using surviving brokers!
+	prod2, err := kgo.NewClient(
+		kgo.SeedBrokers(brokers[1].addr, brokers[2].addr),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.DisableIdempotentWrite(),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+	)
+	if err != nil {
+		t.Fatalf("post-failover producer: %v", err)
+	}
+	defer prod2.Close()
+
+	var batch2 []*kgo.Record
+	for i := 0; i < 30; i++ {
+		v := fmt.Sprintf("post-kill-%03d", i)
+		want[v] = true
+		batch2 = append(batch2, &kgo.Record{
+			Topic:     topic,
+			Partition: int32(i % 6),
+			Value:     []byte(v),
+		})
+	}
+	if err := prod2.ProduceSync(ctx, batch2...).FirstErr(); err != nil {
+		t.Fatalf("ProduceSync post-kill (acks=all): %v", err)
+	}
+
+	// Consume all 90 records from offset 0 across all 6 partitions and verify zero data loss!
+	cons, err := kgo.NewClient(
+		kgo.SeedBrokers(brokers[1].addr, brokers[2].addr),
+		kgo.ConsumeTopics(topic),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+	)
+	if err != nil {
+		t.Fatalf("consumer: %v", err)
+	}
+	defer cons.Close()
+
+	got := consumeExact(t, ctx, cons, 90)
+	for _, r := range got {
+		v := string(r.Value)
+		if !want[v] {
+			t.Fatalf("unexpected record %q on p%d@%d", v, r.Partition, r.Offset)
+		}
+		delete(want, v)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing %d acknowledged records after leader kill!", len(want))
+	}
+
+	// Exercise Kafka DeleteRecords (API 21) via kadm on partition 1 (hosted on Worker Shard 1!).
+	delOffsets := make(kadm.Offsets)
+	delOffsets.Add(kadm.Offset{Topic: topic, Partition: 1, At: 5})
+	adm2Client, err := kgo.NewClient(kgo.SeedBrokers(brokers[1].addr, brokers[2].addr))
+	if err != nil {
+		t.Fatalf("adm2 client: %v", err)
+	}
+	defer adm2Client.Close()
+	adm2 := kadm.NewClient(adm2Client)
+
+	delResp, err := adm2.DeleteRecords(ctx, delOffsets)
+	if err != nil {
+		t.Fatalf("DeleteRecords: %v", err)
+	}
+	dr, ok := delResp.Lookup(topic, 1)
+	if !ok || dr.Err != nil || dr.LowWatermark != 5 {
+		t.Fatalf("expected DeleteRecords(p1, 5) low_watermark=5, got %+v (ok=%v)", dr, ok)
+	}
+
+	startOffs, err := adm2.ListStartOffsets(ctx, topic)
+	if err != nil {
+		t.Fatalf("ListStartOffsets: %v", err)
+	}
+	so, ok := startOffs.Lookup(topic, 1)
+	if !ok || so.Err != nil || so.Offset != 5 {
+		t.Fatalf("expected start offset 5 after DeleteRecords, got %+v (ok=%v)", so, ok)
+	}
+}

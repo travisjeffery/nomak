@@ -18,20 +18,26 @@ pub const DEFAULT_MAX_ENTRIES_PER_APPEND: u64 = 64
 /// Default maximum binary Raft RPC frame size in bytes (16 MiB).
 pub const DEFAULT_MAX_RPC_FRAME_BYTES: u64 = 16_777_216
 
-/// Cluster peer descriptor identifying a broker's Raft peer endpoint and advertised Kafka endpoint.
+/// Cluster peer descriptor identifying a broker's Raft peer endpoint, advertised Kafka endpoint,
+/// and optional rack identifier for rack-aware replica placement.
 @derive(Eq, std.Json)
 pub struct PeerInfo {
     pub node_id: i32
     pub raft_addr: str
     pub client_host: str = "127.0.0.1"
     pub client_port: i32 = 9092
+    pub rack: Option<str> = .None
 }
 
 /// Configuration for a [[Node]] instance.
 @derive(Eq)
 pub struct Config {
+    pub group_id: u64 = METADATA_GROUP_ID
     pub node_id: i32 = 0
+    /// Voting members of this Raft group.
     pub peers: Vec<PeerInfo> = []
+    /// Non-voting learner node IDs replicated by this group (excluded from quorum math).
+    pub learners: Vec<i32> = []
     pub election_timeout_min_ticks: u64 = DEFAULT_ELECTION_TIMEOUT_MIN_TICKS
     pub election_timeout_max_ticks: u64 = DEFAULT_ELECTION_TIMEOUT_MAX_TICKS
     pub heartbeat_interval_ticks: u64 = DEFAULT_HEARTBEAT_INTERVAL_TICKS
@@ -41,7 +47,13 @@ pub struct Config {
     /// When true, a newly elected leader appends an empty NoOp entry in its term to immediately
     /// commit entries from previous terms (Raft paper Section 8).
     pub append_noop_on_election: bool = true
-    /// Seed mixed with `node_id` for deterministic randomized election timeouts.
+    /// When true, followers run an Ongaro §9.6 PreVote phase before incrementing `current_term`.
+    pub pre_vote: bool = false
+    /// When true, biases initial election timeout into the lower half of `[min, max]`.
+    pub preferred_leader: bool = false
+    /// Number of idle ticks after which a fully caught-up leader may quiesce (`0` = disabled).
+    pub quiesce_ticks: u64 = 0
+    /// Seed mixed with `group_id` and `node_id` for deterministic randomized election timeouts.
     pub election_seed: u64 = 0x52414654_4e4f4d41u64
     pub storage: nomak.storage.Config = nomak.storage.Config.default()
 }
@@ -50,12 +62,20 @@ pub fn Config.default() -> Config {
     Config {}
 }
 
+pub fn Config.with_group_id(c: Config, group_id: u64) -> Config {
+    Config { group_id, ..c.clone() }
+}
+
 pub fn Config.with_node_id(c: Config, node_id: i32) -> Config {
     Config { node_id, ..c.clone() }
 }
 
 pub fn Config.with_peers(c: Config, peers: Vec<PeerInfo>) -> Config {
     Config { peers: peers.clone(), ..c.clone() }
+}
+
+pub fn Config.with_learners(c: Config, learners: Vec<i32>) -> Config {
+    Config { learners: learners.clone(), ..c.clone() }
 }
 
 pub fn Config.with_election_timeout_ticks(c: Config, min_ticks: u64, max_ticks: u64) -> Config {
@@ -80,6 +100,18 @@ pub fn Config.with_max_entries_per_append(c: Config, max_entries_per_append: u64
 
 pub fn Config.with_append_noop_on_election(c: Config, append_noop_on_election: bool) -> Config {
     Config { append_noop_on_election, ..c.clone() }
+}
+
+pub fn Config.with_pre_vote(c: Config, pre_vote: bool) -> Config {
+    Config { pre_vote, ..c.clone() }
+}
+
+pub fn Config.with_preferred_leader(c: Config, preferred_leader: bool) -> Config {
+    Config { preferred_leader, ..c.clone() }
+}
+
+pub fn Config.with_quiesce_ticks(c: Config, quiesce_ticks: u64) -> Config {
+    Config { quiesce_ticks, ..c.clone() }
 }
 
 pub fn Config.with_election_seed(c: Config, election_seed: u64) -> Config {
@@ -113,25 +145,45 @@ pub fn Config.validate(c: Config) fails { Error } {
     if c.max_rpc_frame_bytes < 64 {
         fail Error.InvalidConfig { reason: "max_rpc_frame_bytes must be >= 64" }
     }
+    let seen_voters: Set<i32> = Set.new()
+    let has_self: bool = false
     if !c.peers.is_empty() {
-        let seen: Set<i32> = Set.new()
-        let has_self: bool = false
         for i in 0..c.peers.len() {
             let p: PeerInfo = c.peers[i]
             if p.node_id < 0 {
                 fail Error.InvalidConfig { reason: "peer node_id must be non-negative" }
             }
-            if seen.contains(p.node_id) {
+            if seen_voters.contains(p.node_id) {
                 fail Error.InvalidConfig { reason: "duplicate peer node_id ${p.node_id}" }
             }
-            let _ = seen.insert(p.node_id)
+            let _ = seen_voters.insert(p.node_id)
             if p.node_id == c.node_id {
                 has_self = true
             }
         }
-        if !has_self {
-            fail Error.InvalidConfig { reason: "peers list must include self node_id ${c.node_id}" }
+    } else {
+        let _ = seen_voters.insert(c.node_id)
+        has_self = true
+    }
+    let seen_learners: Set<i32> = Set.new()
+    for i in 0..c.learners.len() {
+        let lid: i32 = c.learners[i]
+        if lid < 0 {
+            fail Error.InvalidConfig { reason: "learner node_id must be non-negative" }
         }
+        if seen_voters.contains(lid) {
+            fail Error.InvalidConfig { reason: "node_id $lid cannot be both voter and learner" }
+        }
+        if seen_learners.contains(lid) {
+            fail Error.InvalidConfig { reason: "duplicate learner node_id $lid" }
+        }
+        let _ = seen_learners.insert(lid)
+        if lid == c.node_id {
+            has_self = true
+        }
+    }
+    if !has_self {
+        fail Error.InvalidConfig { reason: "peers/learners list must include self node_id ${c.node_id}" }
     }
     try {
         c.storage.validate()?
@@ -140,7 +192,7 @@ pub fn Config.validate(c: Config) fails { Error } {
     }
 }
 
-/// Returns the sorted list of all cluster member IDs (always containing `c.node_id`).
+/// Returns the sorted list of all voting member IDs (containing `c.node_id` when peers is empty).
 pub fn Config.member_ids(c: Config) -> Vec<i32> {
     if c.peers.is_empty() {
         return [c.node_id]
@@ -149,6 +201,13 @@ pub fn Config.member_ids(c: Config) -> Vec<i32> {
     for i in 0..c.peers.len() {
         ids.push(c.peers[i].node_id)
     }
+    ids.sort()
+    ids
+}
+
+/// Returns the sorted list of non-voting learner IDs.
+pub fn Config.learner_ids(c: Config) -> Vec<i32> {
+    let ids: Vec<i32> = c.learners.clone()
     ids.sort()
     ids
 }

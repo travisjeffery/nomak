@@ -1,5 +1,20 @@
 namespace nomak.raft
 
+/// Reserved Raft group ID for the cluster-wide metadata / controller group (Group 0).
+pub const METADATA_GROUP_ID: u64 = 0u64
+
+/// Coalesced heartbeat flag bit: leader hints that the group is entering quiescence.
+pub const HEARTBEAT_FLAG_QUIESCE: u8 = 0x01u8
+
+/// Coalesced heartbeat response flag bit: follower accepted the heartbeat term.
+pub const HEARTBEAT_RESP_ACCEPTED: u8 = 0x01u8
+
+/// Coalesced heartbeat response flag bit: follower lags and requests full `AppendEntries`.
+pub const HEARTBEAT_RESP_NEED_ENTRIES: u8 = 0x02u8
+
+/// Shard hint sentinel indicating the receiver should demux by `group_id`.
+pub const SHARD_HINT_ANY: u16 = 0xffffu16
+
 /// Raft server role in the consensus state machine.
 @derive(Copy, Eq, Hash)
 pub enum Role {
@@ -25,6 +40,22 @@ pub struct HardState {
     pub voted_for: Option<i32> = .None
 }
 
+/// Compaction / snapshot floor for a Raft log: all indices `<= index` are subsumed by a snapshot
+/// whose last entry had term `term`.
+@derive(Copy, Eq, Hash, std.Json)
+pub struct SnapshotMeta {
+    pub index: u64 = 0
+    pub term: u64 = 0
+}
+
+/// Single-server Raft membership change action (Ongaro thesis §4.1).
+@derive(Copy, Eq, Hash)
+pub enum ConfChangeKind {
+    AddLearner
+    PromoteVoter
+    RemoveNode
+}
+
 /// One replicated Raft log entry (1-based `index`). An empty `data` vector denotes a Raft NoOp entry.
 @derive(Eq, Hash)
 pub struct LogEntry {
@@ -33,20 +64,22 @@ pub struct LogEntry {
     pub data: Vec<u8> = []
 }
 
-/// Raft `RequestVote` RPC arguments (Figure 2).
+/// Raft `RequestVote` RPC arguments (Figure 2 + optional Ongaro §9.6 `pre_vote`).
 @derive(Copy, Eq, Hash)
 pub struct RequestVoteRequest {
     pub term: u64
     pub candidate_id: i32
     pub last_log_index: u64
     pub last_log_term: u64
+    pub pre_vote: bool = false
 }
 
-/// Raft `RequestVote` RPC reply (Figure 2).
+/// Raft `RequestVote` RPC reply (Figure 2 + optional `pre_vote`).
 @derive(Copy, Eq, Hash)
 pub struct RequestVoteResponse {
     pub term: u64
     pub vote_granted: bool
+    pub pre_vote: bool = false
 }
 
 /// Raft `AppendEntries` RPC arguments (Figure 2).
@@ -73,6 +106,32 @@ pub struct AppendEntriesResponse {
     pub conflict_term: u64 = 0
 }
 
+/// Raft `InstallSnapshot` RPC arguments (Figure 13) used when a follower lags behind `snapshot_index`.
+@derive(Eq, Hash)
+pub struct InstallSnapshotRequest {
+    pub term: u64
+    pub leader_id: i32
+    pub last_included_index: u64
+    pub last_included_term: u64
+    pub offset: u64 = 0
+    pub data: Vec<u8> = []
+    pub done: bool = true
+}
+
+/// Raft `InstallSnapshot` RPC reply.
+@derive(Copy, Eq, Hash)
+pub struct InstallSnapshotResponse {
+    pub term: u64
+    pub success: bool
+    pub match_index: u64
+}
+
+/// Raft `TimeoutNow` RPC arguments (Ongaro thesis §3.10) for immediate preferred-leader transfer.
+@derive(Copy, Eq, Hash)
+pub struct TimeoutNowRequest {
+    pub term: u64
+}
+
 /// Typed Raft peer-to-peer RPC payload.
 @derive(Eq, Hash)
 pub enum MessagePayload {
@@ -80,19 +139,70 @@ pub enum MessagePayload {
     RequestVoteResp { resp: RequestVoteResponse }
     AppendEntriesReq { req: AppendEntriesRequest }
     AppendEntriesResp { resp: AppendEntriesResponse }
+    InstallSnapshotReq { req: InstallSnapshotRequest }
+    InstallSnapshotResp { resp: InstallSnapshotResponse }
+    TimeoutNow { req: TimeoutNowRequest }
 }
 
-/// Directed Raft RPC message between two cluster members.
+/// Directed Raft RPC message between two cluster members for a specific Raft group.
 @derive(Eq, Hash)
 pub struct Message {
+    pub group_id: u64 = METADATA_GROUP_ID
     pub from: i32
     pub to: i32
     pub payload: MessagePayload
 }
 
+/// Compact per-group heartbeat entry packed inside a `CoalescedHeartbeatReq` frame.
+@derive(Copy, Eq, Hash)
+pub struct CoalescedHeartbeatItem {
+    pub group_id: u64
+    pub term: u64
+    pub commit_index: u64
+    pub flags: u8 = 0u8
+}
+
+/// Compact per-group heartbeat reply packed inside a `CoalescedHeartbeatResp` frame.
+@derive(Copy, Eq, Hash)
+pub struct CoalescedHeartbeatRespItem {
+    pub group_id: u64
+    pub term: u64
+    pub flags: u8 = 0u8
+}
+
+/// Soft-state partition leader / ISR update broadcast across peers for `MetadataResponse`.
+@derive(Eq, Hash)
+pub struct LeaderStatusUpdate {
+    pub group_id: u64
+    pub leader_id: i32
+    pub leader_term: u64
+    pub isr_version: u64
+    pub isr_nodes: Vec<i32> = []
+}
+
+/// Multiplexed v2 peer-to-peer transport frame body.
+@derive(Eq)
+pub enum PeerBatchBody {
+    PeerHello { shard_count: u16, rack: str }
+    CoalescedHeartbeatReq { items: Vec<CoalescedHeartbeatItem> }
+    CoalescedHeartbeatResp { items: Vec<CoalescedHeartbeatRespItem> }
+    RaftMessageBatch { messages: Vec<Message> }
+    LeaderStatusBatch { updates: Vec<LeaderStatusUpdate> }
+    TransferLeaderDirective { group_id: u64, target_leader: i32 }
+}
+
+/// Multiplexed v2 peer-to-peer transport frame carrying coalesced heartbeats or batched Raft RPCs.
+@derive(Eq)
+pub struct PeerBatchFrame {
+    pub from_broker: i32
+    pub to_broker: i32
+    pub dst_shard_hint: u16 = SHARD_HINT_ANY
+    pub body: PeerBatchBody
+}
+
 /// Batch of side effects produced by a [[Node]] since the last `take_ready()` call.
 ///
-/// Hosts must persist `hard_state` and `truncate_from` + `new_entries` to [[Store]]
+/// Hosts must persist `hard_state`, `snapshot`, and `truncate_from` + `new_entries`
 /// BEFORE transmitting `messages`, then apply `committed_entries` in order to the state machine.
 @derive(Eq)
 pub struct Ready {
@@ -103,6 +213,8 @@ pub struct Ready {
     pub new_entries: Vec<LogEntry>
     pub messages: Vec<Message>
     pub committed_entries: Vec<LogEntry>
+    /// If `.Some(snap)`, a leader snapshot was installed and must be persisted/applied before entries.
+    pub snapshot: Option<InstallSnapshotRequest> = .None
 }
 
 pub fn Ready.is_empty(r: Ready) -> bool {
@@ -111,4 +223,5 @@ pub fn Ready.is_empty(r: Ready) -> bool {
         && r.new_entries.is_empty()
         && r.messages.is_empty()
         && r.committed_entries.is_empty()
+        && r.snapshot is .None
 }

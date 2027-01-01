@@ -1,0 +1,431 @@
+namespace nomak.broker
+
+/// Filename of the per-partition unified Raft index sidecar inside `<data_dir>/topics/<topic>/<p>`.
+pub const RAFT_INDEX_FILE_NAME: str = "raft.idx"
+
+/// Entry kinds stored in `raft.idx` alongside `<base>.log`.
+pub const RAFT_ENTRY_NOOP: u8 = 0u8
+pub const RAFT_ENTRY_DATA: u8 = 1u8
+pub const RAFT_ENTRY_DELETE_RECORDS: u8 = 2u8
+pub const RAFT_ENTRY_RETENTION_ADVANCE: u8 = 3u8
+pub const RAFT_ENTRY_CONF_CHANGE: u8 = 4u8
+
+/// Fixed header size of one `raft.idx` record:
+/// `[raft_index:8][raft_term:8][kind:1][flags:1][inline_len:2][kafka_base:8][kafka_next:8][seg_base:8][file_pos:8][byte_len:4][crc32c:4]` = 60 bytes.
+priv const RAFT_IDX_HDR_BYTES: u64 = 60
+priv const RAFT_IDX_MAX_INLINE_BYTES: u64 = 1_024
+
+/// One record in a partition's `raft.idx` mapping a 1-based Raft log index to either a contiguous
+/// Kafka `RecordBatch v2` extent inside `<base>.log` (zero double write) or a small inline control
+/// entry (`NoOp`, `DeleteRecords`, `RetentionAdvance`, `ConfChange`).
+@derive(Eq)
+pub struct RaftIndexEntry {
+    pub raft_index: u64
+    pub raft_term: u64
+    pub kind: u8
+    pub flags: u8 = 0u8
+    pub kafka_base_offset: i64 = 0
+    pub kafka_next_offset: i64 = 0
+    pub seg_base_offset: u64 = 0
+    pub file_pos: u64 = 0
+    pub byte_len: u32 = 0
+    pub inline_payload: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+priv struct RaftIdxPos {
+    raft_index: u64
+    file_offset: u64
+}
+
+/// Linear per-partition Raft index sidecar (`<partition_dir>/raft.idx`) providing bidirectional
+/// mapping between Raft log indices and Kafka partition segment extents without duplicating
+/// `RecordBatch v2` payloads.
+pub linear struct RaftIndexLog {
+    priv path: str
+    priv fd: std.os.Fd
+    priv file_len: u64
+    priv snapshot_index: u64
+    priv entries: Vec<RaftIndexEntry>
+    priv offsets: Vec<RaftIdxPos>
+    priv pending: std.bytes.Bytes
+}
+
+priv fn encode_raft_idx_entry(e: RaftIndexEntry, mut out: std.bytes.Bytes) fails { Error } {
+    if e.inline_payload.len() > RAFT_IDX_MAX_INLINE_BYTES {
+        fail Error.InvalidConfig { reason: "raft.idx inline payload exceeds max size" }
+    }
+    let start: u64 = out.len()
+    out.push_u64_be(e.raft_index)
+    out.push_u64_be(e.raft_term)
+    out.push_byte(e.kind)
+    out.push_byte(e.flags)
+    out.push_u16_be(e.inline_payload.len().to_u16())
+    out.push_u64_be(e.kafka_base_offset.to_u64())
+    out.push_u64_be(e.kafka_next_offset.to_u64())
+    out.push_u64_be(e.seg_base_offset)
+    out.push_u64_be(e.file_pos)
+    out.push_u32_be(e.byte_len)
+    // Placeholder for CRC-32C at offset +56; compute over header[0..56] + inline_payload.
+    let head_crc: u32 = std.hash.crc32c(out.view_range(start, start + 56))
+    let full_crc: u32 = std.hash.crc32c_from(head_crc, e.inline_payload.view_of())
+    out.push_u32_be(full_crc)
+    if !e.inline_payload.is_empty() {
+        out.push_bytes(e.inline_payload.view_of())
+    }
+}
+
+priv fn decode_raft_idx_entry_at(data: [u8], pos: u64) -> Option<(RaftIndexEntry, u64)> {
+    if pos + RAFT_IDX_HDR_BYTES > data.len() {
+        return .None
+    }
+    let raft_index: u64 = std.bytes.load_u64_be(data, pos)
+    let raft_term: u64 = std.bytes.load_u64_be(data, pos + 8)
+    let kind: u8 = data[pos + 16]
+    let flags: u8 = data[pos + 17]
+    let inline_len: u64 = std.bytes.load_u16_be(data, pos + 18).to_u64()
+    if inline_len > RAFT_IDX_MAX_INLINE_BYTES || pos + RAFT_IDX_HDR_BYTES + inline_len > data.len() {
+        return .None
+    }
+    let kafka_base_offset: i64 = std.bytes.load_u64_be(data, pos + 20).to_i64()
+    let kafka_next_offset: i64 = std.bytes.load_u64_be(data, pos + 28).to_i64()
+    let seg_base_offset: u64 = std.bytes.load_u64_be(data, pos + 36)
+    let file_pos: u64 = std.bytes.load_u64_be(data, pos + 44)
+    let byte_len: u32 = std.bytes.load_u32_be(data, pos + 52)
+    let stored_crc: u32 = std.bytes.load_u32_be(data, pos + 56)
+
+    let pstart: u64 = pos + RAFT_IDX_HDR_BYTES
+    let pend: u64 = pstart + inline_len
+    let head_crc: u32 = std.hash.crc32c(data[pos..(pos + 56)])
+    let full_crc: u32 = std.hash.crc32c_from(head_crc, data[pstart..pend])
+    if stored_crc != full_crc {
+        return .None
+    }
+
+    let inline_payload: Vec<u8> = Vec.with_capacity<u8>(inline_len)
+    if inline_len > 0 {
+        inline_payload.push_bytes(data[pstart..pend])
+    }
+    .Some((
+        RaftIndexEntry {
+            raft_index,
+            raft_term,
+            kind,
+            flags,
+            kafka_base_offset,
+            kafka_next_offset,
+            seg_base_offset,
+            file_pos,
+            byte_len,
+            inline_payload,
+        },
+        pend,
+    ))
+}
+
+/// Opens or initializes `<part_dir>/raft.idx` starting at `snapshot_index`, verifying CRC-32C
+/// checksums and contiguous 1-based Raft indices and truncating any torn tail.
+pub fn RaftIndexLog.open(part_dir: str, snapshot_index: u64) -> RaftIndexLog needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(part_dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let path: str = std.path.join(part_dir, RAFT_INDEX_FILE_NAME)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    errdefer close_part_fd_quiet(move fd)
+
+    let size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let entries: Vec<RaftIndexEntry> = []
+    let offsets: Vec<RaftIdxPos> = []
+    let valid_pos: u64 = 0
+    if size > 0 {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size)
+        let got: u64 = part_read_up_to_at(fd, 0, size, mut raw)?
+        let view: [u8] = raw.view_of()
+        let pos: u64 = 0
+        let expected_idx: u64 = snapshot_index + 1
+        while pos < got {
+            match decode_raft_idx_entry_at(view, pos) {
+                .Some((entry, next_pos)) => {
+                    if entry.raft_index <= snapshot_index {
+                        // Skip entries already subsumed by snapshot floor.
+                        pos = next_pos
+                        continue
+                    }
+                    if entry.raft_index != expected_idx {
+                        break
+                    }
+                    offsets.push(RaftIdxPos { raft_index: entry.raft_index, file_offset: pos })
+                    entries.push(entry)
+                    expected_idx += 1
+                    pos = next_pos
+                }
+                .None => break
+            }
+        }
+        valid_pos = pos
+        if valid_pos < size {
+            try {
+                std.sys.Fs.truncate(fd, valid_pos)?
+                std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+            } catch {
+                e => fail wrap_io(e)
+            }
+        }
+    }
+
+    RaftIndexLog {
+        path,
+        fd,
+        file_len: valid_pos,
+        snapshot_index,
+        entries,
+        offsets,
+        pending: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn RaftIndexLog.snapshot_index(r: RaftIndexLog) -> u64 { r.snapshot_index }
+pub fn RaftIndexLog.len(r: RaftIndexLog) -> u64 { r.entries.len() }
+pub fn RaftIndexLog.last_raft_index(r: RaftIndexLog) -> u64 { r.snapshot_index + r.entries.len() }
+
+pub fn RaftIndexLog.entry_at(r: RaftIndexLog, raft_index: u64) -> Option<RaftIndexEntry> {
+    if raft_index <= r.snapshot_index || raft_index > r.last_raft_index() {
+        return .None
+    }
+    .Some(r.entries[raft_index - r.snapshot_index - 1].clone())
+}
+
+pub fn RaftIndexLog.entries(r: RaftIndexLog) -> Vec<RaftIndexEntry> {
+    r.entries.clone()
+}
+
+/// Appends one entry into the buffered `raft.idx` log (flushing/syncing immediately if `sync` is true).
+pub fn RaftIndexLog.append(mut r: RaftIndexLog, entry: RaftIndexEntry, sync: bool) needs { std.sys.Fs } fails { Error } {
+    let expected: u64 = r.last_raft_index() + 1
+    if entry.raft_index != expected {
+        fail Error.CorruptMetadata {
+            path: r.path.clone(),
+            reason: "non-contiguous raft.idx append: expected $expected, got ${entry.raft_index}",
+        }
+    }
+    let rec_off: u64 = r.file_len + r.pending.len()
+    encode_raft_idx_entry(entry, mut r.pending)?
+    r.offsets.push(RaftIdxPos { raft_index: entry.raft_index, file_offset: rec_off })
+    r.entries.push(entry.clone())
+    if sync {
+        r.flush_and_sync()?
+    }
+}
+
+/// Writes any buffered `raft.idx` bytes to disk without fsyncing.
+pub fn RaftIndexLog.flush(mut r: RaftIndexLog) needs { std.sys.Fs } fails { Error } {
+    if r.pending.is_empty() {
+        return
+    }
+    let plen: u64 = r.pending.len()
+    part_write_all_at(r.fd, r.file_len, r.pending.view_of())?
+    r.file_len += plen
+    r.pending.clear()
+}
+
+/// Flushes buffered `raft.idx` bytes and issues one `fdatasync` (`SyncMode.Ordered`).
+pub fn RaftIndexLog.flush_and_sync(mut r: RaftIndexLog) needs { std.sys.Fs } fails { Error } {
+    r.flush()?
+    try {
+        std.sys.Fs.sync(r.fd, std.os.SyncMode.Ordered)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Truncates `raft.idx` removing all entries with `raft_index >= from_raft_index`.
+/// Returns `.Some(lowest_kafka_base_offset)` if any removed entries were `RAFT_ENTRY_DATA`
+/// so the caller can truncate the matching uncommitted tail of `<base>.log`.
+pub fn RaftIndexLog.truncate_from(mut r: RaftIndexLog, from_raft_index: u64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    r.flush()?
+    if from_raft_index > r.last_raft_index() {
+        return .None
+    }
+    let keep_count: u64 = if from_raft_index > r.snapshot_index {
+        from_raft_index - r.snapshot_index - 1
+    } else {
+        0
+    }
+    let lowest_kafka_off: Option<i64> = .None
+    for i in keep_count..r.entries.len() {
+        if r.entries[i].kind == RAFT_ENTRY_DATA {
+            let bo: i64 = r.entries[i].kafka_base_offset
+            match lowest_kafka_off {
+                .Some(prev) => { if bo < prev { lowest_kafka_off = .Some(bo) } }
+                .None => { lowest_kafka_off = .Some(bo) }
+            }
+        }
+    }
+    let cut_pos: u64 = if keep_count < r.offsets.len() {
+        r.offsets[keep_count].file_offset
+    } else {
+        r.file_len
+    }
+    try {
+        std.sys.Fs.truncate(r.fd, cut_pos)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    r.file_len = cut_pos
+    r.entries.truncate(keep_count)
+    r.offsets.truncate(keep_count)
+    lowest_kafka_off
+}
+
+/// Compacts `raft.idx` by rewriting only entries strictly above `new_snapshot_index`.
+pub fn RaftIndexLog.compact_to(mut r: RaftIndexLog, new_snapshot_index: u64) needs { std.sys.Fs } fails { Error } {
+    r.flush()?
+    if new_snapshot_index <= r.snapshot_index {
+        return
+    }
+    let kept: Vec<RaftIndexEntry> = []
+    for i in 0..r.entries.len() {
+        if r.entries[i].raft_index > new_snapshot_index {
+            kept.push(r.entries[i].clone())
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let new_offsets: Vec<RaftIdxPos> = Vec.with_capacity<RaftIdxPos>(kept.len())
+    for i in 0..kept.len() {
+        new_offsets.push(RaftIdxPos { raft_index: kept[i].raft_index, file_offset: buf.len() })
+        encode_raft_idx_entry(kept[i], mut buf)?
+    }
+    try {
+        std.sys.Fs.truncate(r.fd, 0)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if !buf.is_empty() {
+        part_write_all_at(r.fd, 0, buf.view_of())?
+    }
+    try {
+        std.sys.Fs.sync(r.fd, std.os.SyncMode.Ordered)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    r.file_len = buf.len()
+    r.snapshot_index = new_snapshot_index
+    r.entries = kept
+    r.offsets = new_offsets
+}
+
+/// Empties `raft.idx` and advances `snapshot_index` to `new_snapshot_index` after `InstallSnapshot`.
+pub fn RaftIndexLog.reset_to_snapshot(mut r: RaftIndexLog, new_snapshot_index: u64) needs { std.sys.Fs } fails { Error } {
+    r.pending.clear()
+    try {
+        std.sys.Fs.truncate(r.fd, 0)?
+        std.sys.Fs.sync(r.fd, std.os.SyncMode.Ordered)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    r.file_len = 0
+    r.snapshot_index = new_snapshot_index
+    r.entries.clear()
+    r.offsets.clear()
+}
+
+/// Returns the highest Raft index in `r` whose `Data` extent ends strictly at or before `target_lso`,
+/// or `r.snapshot_index` if none qualify (used to advance snapshot floor after retention/DeleteRecords).
+pub fn RaftIndexLog.highest_index_below_offset(r: RaftIndexLog, target_lso: i64) -> u64 {
+    let best: u64 = r.snapshot_index
+    for i in 0..r.entries.len() {
+        let e: RaftIndexEntry = r.entries[i]
+        if e.kind == RAFT_ENTRY_DATA {
+            if e.kafka_next_offset <= target_lso {
+                best = e.raft_index
+            } else {
+                break
+            }
+        } else {
+            best = e.raft_index
+        }
+    }
+    best
+}
+
+/// Crash-atomic startup tail reconciliation between `<base>.log` and `raft.idx`:
+/// 1. If `raft.idx` references a `Data` extent past `part.next_offset()`, truncate `raft.idx` back
+///    to the last intact entry.
+/// 2. If `part` has valid `.log` records past the last surviving `Data` entry in `raft.idx`,
+///    truncate `part`'s uncommitted tail back to `last_raft_kafka_next`.
+pub fn reconcile_unified_partition(
+    mut part: Partition,
+    mut ridx: RaftIndexLog,
+    snapshot_lso: i64,
+) needs { std.sys.Fs } fails { Error } {
+    // Pass 1: trim any raft.idx entries referencing Kafka offsets missing from `.log`.
+    let log_leo: i64 = part.next_offset()
+    let cut_raft_idx: Option<u64> = .None
+    for i in 0..ridx.entries.len() {
+        let e: RaftIndexEntry = ridx.entries[i]
+        if e.kind == RAFT_ENTRY_DATA {
+            if e.kafka_next_offset > log_leo || !part.has_extent(e.seg_base_offset, e.file_pos, e.byte_len.to_u64()) {
+                cut_raft_idx = .Some(e.raft_index)
+                break
+            }
+        }
+    }
+    if cut_raft_idx is .Some(ci) {
+        let _ = ridx.truncate_from(ci)?
+        ridx.flush_and_sync()?
+    }
+
+    // Pass 2: if `.log` contains trailing batches not indexed by `raft.idx` (crash between
+    // `.log` write and `raft.idx` write), truncate `.log` back to the last indexed Kafka offset.
+    let expected_leo: i64 = snapshot_lso
+    let saw_data: bool = false
+    for i in 0..ridx.entries.len() {
+        if ridx.entries[i].kind == RAFT_ENTRY_DATA {
+            expected_leo = ridx.entries[i].kafka_next_offset
+            saw_data = true
+        }
+    }
+    if saw_data && part.next_offset() > expected_leo {
+        part.truncate_uncommitted_to(expected_leo)?
+        part.sync()?
+    }
+}
+
+pub fn RaftIndexLog.close(move r: RaftIndexLog) needs { std.sys.Fs } fails { Error } {
+    let flush_res: Result<(), Error> = try {
+        r.flush()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let RaftIndexLog { fd, .. } = move r
+    let close_res: Result<(), Error> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(wrap_io(e))
+    }
+    if flush_res is .Err(e) {
+        fail e
+    }
+    if close_res is .Err(e) {
+        fail e
+    }
+}
+
+pub fn RaftIndexLog.close_quiet(move r: RaftIndexLog) needs { std.sys.Fs } {
+    let res: Result<(), Error> = try { r.flush()?; .Ok(()) } catch { e => .Err(e) }
+    let _ = res
+    let RaftIndexLog { fd, .. } = move r
+    close_part_fd_quiet(move fd)
+}

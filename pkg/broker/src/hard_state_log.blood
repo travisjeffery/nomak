@@ -1,0 +1,293 @@
+namespace nomak.broker
+
+priv const HARD_STATE_LOG_MAGIC: u32 = 0x4e4d_4853u32 // "NMHS"
+/// Fixed binary record size:
+/// `[magic:4][group_id:8][term:8][has_vote:1][voted_for:4][snap_idx:8][snap_term:8][lso:8][crc32c:4]` = 53 bytes.
+priv const HARD_STATE_REC_BYTES: u64 = 53
+priv const HARD_STATE_COMPACT_BYTES: u64 = 4_194_304
+
+/// Durable per-group Raft state persisted in a shard's shared `hard_state.log`.
+@derive(Copy, Eq)
+pub struct GroupDurableState {
+    pub group_id: u64
+    pub current_term: u64 = 0
+    pub voted_for: Option<i32> = .None
+    pub snapshot_index: u64 = 0
+    pub snapshot_term: u64 = 0
+    pub log_start_offset: i64 = 0
+}
+
+/// Compact metadata-only snapshot payload for a Kafka partition Raft group (`InstallSnapshot`).
+/// Encoded as 44 big-endian bytes:
+/// `[magic:4][group_id:8][snap_idx:8][snap_term:8][lso:8][next_offset:8][leader_epoch:4]` = 48 bytes.
+@derive(Copy, Eq)
+pub struct PartitionSnapshotMeta {
+    pub group_id: u64
+    pub last_included_raft_index: u64
+    pub last_included_raft_term: u64
+    pub log_start_offset: i64
+    pub next_offset: i64
+    pub last_leader_epoch: i32
+}
+
+priv const PART_SNAP_MAGIC: u32 = 0x4e4d_5053u32 // "NMPS"
+priv const PART_SNAP_BYTES: u64 = 48
+
+pub fn encode_partition_snapshot_meta(m: PartitionSnapshotMeta) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PART_SNAP_BYTES)
+    out.push_u32_be(PART_SNAP_MAGIC)
+    out.push_u64_be(m.group_id)
+    out.push_u64_be(m.last_included_raft_index)
+    out.push_u64_be(m.last_included_raft_term)
+    out.push_u64_be(m.log_start_offset.to_u64())
+    out.push_u64_be(m.next_offset.to_u64())
+    out.push_u32_be(m.last_leader_epoch.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_partition_snapshot_meta(src: [u8]) -> PartitionSnapshotMeta fails { Error } {
+    if src.len() != PART_SNAP_BYTES {
+        fail Error.CorruptMetadata {
+            path: "partition_snapshot",
+            reason: "invalid PartitionSnapshotMeta length: ${src.len()} (expected $PART_SNAP_BYTES)",
+        }
+    }
+    let magic: u32 = std.bytes.load_u32_be(src, 0)
+    if magic != PART_SNAP_MAGIC {
+        fail Error.CorruptMetadata {
+            path: "partition_snapshot",
+            reason: "invalid PartitionSnapshotMeta magic: $magic",
+        }
+    }
+    PartitionSnapshotMeta {
+        group_id: std.bytes.load_u64_be(src, 4),
+        last_included_raft_index: std.bytes.load_u64_be(src, 12),
+        last_included_raft_term: std.bytes.load_u64_be(src, 20),
+        log_start_offset: std.bytes.load_u64_be(src, 28).to_i64(),
+        next_offset: std.bytes.load_u64_be(src, 36).to_i64(),
+        last_leader_epoch: std.bytes.load_u32_be(src, 44).to_i32(),
+    }
+}
+
+pub fn shard_dir(data_dir: str, shard_id: u64) -> str {
+    let shards: str = std.path.join(data_dir, "shards")
+    std.path.join(shards, "$shard_id")
+}
+
+pub fn shard_hard_state_log_path(data_dir: str, shard_id: u64) -> str {
+    std.path.join(shard_dir(data_dir, shard_id), "hard_state.log")
+}
+
+/// Per-shard append-only CRC-32C log batching `HardState` and snapshot-floor updates across all
+/// Raft groups owned by one shard into a single `write_all` + `fdatasync` per poll turn.
+pub linear struct HardStateLog {
+    priv dir: str
+    priv path: str
+    priv fd: std.os.Fd
+    priv file_len: u64
+    priv states: Map<u64, GroupDurableState>
+}
+
+priv fn encode_hs_record(st: GroupDurableState, mut out: std.bytes.Bytes) {
+    let start: u64 = out.len()
+    out.push_u32_be(HARD_STATE_LOG_MAGIC)
+    out.push_u64_be(st.group_id)
+    out.push_u64_be(st.current_term)
+    match st.voted_for {
+        .Some(v) => {
+            out.push_byte(1u8)
+            out.push_u32_be(v.to_u32())
+        }
+        .None => {
+            out.push_byte(0u8)
+            out.push_u32_be(0u32)
+        }
+    }
+    out.push_u64_be(st.snapshot_index)
+    out.push_u64_be(st.snapshot_term)
+    out.push_u64_be(st.log_start_offset.to_u64())
+    let crc: u32 = std.hash.crc32c(out.view_range(start, start + 49))
+    out.push_u32_be(crc)
+}
+
+priv fn decode_hs_record_at(data: [u8], pos: u64) -> Option<GroupDurableState> {
+    if pos + HARD_STATE_REC_BYTES > data.len() {
+        return .None
+    }
+    let magic: u32 = std.bytes.load_u32_be(data, pos)
+    if magic != HARD_STATE_LOG_MAGIC {
+        return .None
+    }
+    let stored_crc: u32 = std.bytes.load_u32_be(data, pos + 49)
+    let computed_crc: u32 = std.hash.crc32c(data[pos..(pos + 49)])
+    if stored_crc != computed_crc {
+        return .None
+    }
+    let group_id: u64 = std.bytes.load_u64_be(data, pos + 4)
+    let current_term: u64 = std.bytes.load_u64_be(data, pos + 12)
+    let has_vote: u8 = data[pos + 20]
+    if has_vote > 1u8 {
+        return .None
+    }
+    let voted_raw: i32 = std.bytes.load_u32_be(data, pos + 21).to_i32()
+    let voted_for: Option<i32> = if has_vote == 1u8 { .Some(voted_raw) } else { .None }
+    let snapshot_index: u64 = std.bytes.load_u64_be(data, pos + 25)
+    let snapshot_term: u64 = std.bytes.load_u64_be(data, pos + 33)
+    let log_start_offset: i64 = std.bytes.load_u64_be(data, pos + 41).to_i64()
+    .Some(GroupDurableState {
+        group_id,
+        current_term,
+        voted_for,
+        snapshot_index,
+        snapshot_term,
+        log_start_offset,
+    })
+}
+
+/// Opens or initializes a shard's `hard_state.log`, replaying all valid CRC-32C records and
+/// truncating any torn trailing bytes.
+pub fn HardStateLog.open(dir: str) -> HardStateLog needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let path: str = std.path.join(dir, "hard_state.log")
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    errdefer close_part_fd_quiet(move fd)
+
+    let size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let states: Map<u64, GroupDurableState> = Map.new()
+    let valid_pos: u64 = 0
+    if size > 0 {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size)
+        let got: u64 = part_read_up_to_at(fd, 0, size, mut raw)?
+        let view: [u8] = raw.view_of()
+        let pos: u64 = 0
+        while pos + HARD_STATE_REC_BYTES <= got {
+            match decode_hs_record_at(view, pos) {
+                .Some(st) => {
+                    states.insert(st.group_id, st)
+                    pos += HARD_STATE_REC_BYTES
+                }
+                .None => break
+            }
+        }
+        valid_pos = pos
+        if valid_pos < size {
+            try {
+                std.sys.Fs.truncate(fd, valid_pos)?
+                std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+            } catch {
+                e => fail wrap_io(e)
+            }
+        }
+    }
+
+    HardStateLog {
+        dir: dir.clone(),
+        path,
+        fd,
+        file_len: valid_pos,
+        states,
+    }
+}
+
+pub fn HardStateLog.get(log: HardStateLog, group_id: u64) -> Option<GroupDurableState> {
+    log.states.lookup(group_id)
+}
+
+pub fn HardStateLog.all_states(log: HardStateLog) -> Vec<GroupDurableState> {
+    let keys: [u64] = log.states.keys_view()
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+    for i in 0..keys.len() {
+        sorted.push(keys[i])
+    }
+    sorted.sort()
+    let out: Vec<GroupDurableState> = Vec.with_capacity<GroupDurableState>(sorted.len())
+    for i in 0..sorted.len() {
+        if log.states.lookup(sorted[i]) is .Some(st) {
+            out.push(st)
+        }
+    }
+    out
+}
+
+pub fn HardStateLog.remove_group(mut log: HardStateLog, group_id: u64) {
+    let _ = log.states.remove(group_id)
+}
+
+/// Persists a batch of per-group state updates in one contiguous write + one `fdatasync`.
+pub fn HardStateLog.append_batch(
+    mut log: HardStateLog,
+    updates: Vec<GroupDurableState>,
+    sync: bool,
+) needs { std.sys.Fs } fails { Error } {
+    if updates.is_empty() {
+        return
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(updates.len() * HARD_STATE_REC_BYTES)
+    for i in 0..updates.len() {
+        encode_hs_record(updates[i], mut buf)
+    }
+    part_write_all_at(log.fd, log.file_len, buf.view_of())?
+    log.file_len += buf.len()
+    for i in 0..updates.len() {
+        log.states.insert(updates[i].group_id, updates[i])
+    }
+    if sync {
+        try {
+            std.sys.Fs.sync(log.fd, std.os.SyncMode.Ordered)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+    }
+    if log.file_len >= HARD_STATE_COMPACT_BYTES {
+        log.compact()?
+    }
+}
+
+/// Rewrites `hard_state.log` in place with only the latest live record per group.
+pub fn HardStateLog.compact(mut log: HardStateLog) needs { std.sys.Fs } fails { Error } {
+    let live: Vec<GroupDurableState> = log.all_states()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(live.len() * HARD_STATE_REC_BYTES)
+    for i in 0..live.len() {
+        encode_hs_record(live[i], mut buf)
+    }
+    try {
+        std.sys.Fs.truncate(log.fd, 0)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if !buf.is_empty() {
+        part_write_all_at(log.fd, 0, buf.view_of())?
+    }
+    try {
+        std.sys.Fs.sync(log.fd, std.os.SyncMode.Ordered)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    log.file_len = buf.len()
+}
+
+pub fn HardStateLog.close(move log: HardStateLog) needs { std.sys.Fs } fails { Error } {
+    let HardStateLog { fd, .. } = move log
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+pub fn HardStateLog.close_quiet(move log: HardStateLog) needs { std.sys.Fs } {
+    let HardStateLog { fd, .. } = move log
+    close_part_fd_quiet(move fd)
+}
