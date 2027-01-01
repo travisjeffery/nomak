@@ -4,7 +4,7 @@ Package {
     name: "nomak.broker"
     version: "0.1.0"
     src: "src"
-    caps: [.Clock, .Fs, .Net]
+    caps: [.Clock, .Fs, .Net, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
     ffi: Ffi {
         symbols: ["nomak_crc32c_u32"]

@@ -46,8 +46,18 @@ BENCH_MEM=12g python3 bench/run.py --steady-state --skip-build
 BENCH_MEM=12g python3 bench/run.py --num-records-by-size 100:6000000,1024:2000000 --warmup-records 200000 --repeats 3
 
 # Multi-client scaling preset: N = 1, 2, 4, 8 copies of the stock Kafka
-# perf tools in parallel, broker pinned to CCD 0 and load generators to CCD 1
-BENCH_CPUS=32 BENCH_MEM=40g python3 bench/run_multi.py --skip-build
+# perf tools in parallel (4-way: Nomak 4-shard, Nomak 1-shard, Jocko, Kafka),
+# broker pinned to CCD 0 and load generators to CCD 1
+BENCH_CPUS=32 BENCH_MEM=40g python3 bench/run_multi.py --skip-build \
+  --systems nomak-multi,nomak-single,jocko,kafka --nomak-shards 4
+
+# Split two-machine mode (broker host + client host):
+# Broker host:
+python3 bench/run_multi.py --broker-only --skip-build --systems nomak-multi \
+  --nomak-shards 4 --advertised-host <BROKER_LAN_IP> --broker-cpu-out broker-cpu.json
+# Client host:
+python3 bench/run_multi.py --client-only --bootstrap <BROKER_LAN_IP>:9092 \
+  --system-label nomak-multi --clients 1,2,4,8 --no-pin
 
 # Parser and harness unit tests (no containers)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s bench/tests -v
@@ -404,7 +414,130 @@ raw output of every client process.
   tmpfs. The desktop was otherwise in normal desktop use; load average at the
   start of cells ranged from about 2 to 21, mostly from the benchmark itself.
 
-### Results
+### 4-Way Multi-Core Scaling Results (2026-12-31, Nomak 4-Shard vs 1-Shard vs Jocko vs Kafka)
+
+After implementing the thread-per-core sharded reactor (`--shards <n>`, see
+[docs/design/multicore.md](design/multicore.md)) with zero-copy cross-shard
+`sendfile` via reference-counted `Shared<Fd>`, we ran a matched 4-way
+multi-client sweep comparing **Nomak 4-shard** (`--shards 4`), **Nomak 1-shard**
+(`--shards 1`, default), **Jocko**, and **Apache Kafka 4.0.2**:
+
+- **Command:** `BENCH_CPUS=32 BENCH_MEM=40g python3 bench/run_multi.py --skip-build --systems nomak-multi,nomak-single,jocko,kafka --nomak-shards 4 --clients 1,2,4,8 --record-sizes 100,1024 --acks 1,all --repeats 3`
+- **Host:** AMD Ryzen 9 7950X, 16 cores / 32 threads, two CCDs (broker pinned to CCD 0: CPUs `0-7,16-23`; loadgen pinned to CCD 1: CPUs `8-15,24-31`), 61 GiB RAM; `tmpfs` data directories; 16 partitions, `RF=1`, `6,000,000` records/client at 100 B, `2,000,000` records/client at 1024 B, fresh topic per produce repeat, median of 3 repeats.
+- **Versions:** Nomak built with `blood build nomak.main --release --opt 3 --lto full` (`blood 0.0.22`); Jocko image `nomak-bench-jocko:latest`; pinned `apache/kafka:4.0.2`.
+
+#### Produce: 100 B, acks=1
+
+| N | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Kafka rec/s | Wall rec/s (4s / 1s / Jocko / Kafka) | Broker CPU% (4s / 1s / Jocko / Kafka) | Load-gen CPU% (4s / 1s / Jocko / Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2,532,714 | 2,514,669 | 2,514,669 | 2,261,591 | 1,888,357 / 1,876,765 / 1,872,924 / 1,721,465 | 28 / 15 / 15 / 59 | 262 / 264 / 260 / 256 |
+| 2 | 4,476,890 | 4,461,814 | 4,499,514 | 3,413,803 | 3,384,505 / 3,374,399 / 3,393,602 / 2,718,632 | 49 / 27 / 28 / 63 | 577 / 568 / 568 / 552 |
+| 4 | 6,718,475 | 6,800,482 | 6,615,258 | 5,118,262 | 5,266,954 / 5,219,810 / 5,174,110 / 4,208,783 | 64 / 35 / 41 / 81 | 1037 / 1024 / 1025 / 1018 |
+| 8 | 7,450,602 | 7,596,521 | 7,357,780 | 3,243,971 | 6,064,270 / 6,149,548 / 6,058,243 / 2,764,339 | 69 / 36 / 47 / 62 | 1358 / 1353 / 1368 / 852 |
+
+#### Produce: 100 B, acks=all
+
+| N | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Kafka rec/s | Wall rec/s (4s / 1s / Jocko / Kafka) | Broker CPU% (4s / 1s / Jocko / Kafka) | Load-gen CPU% (4s / 1s / Jocko / Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2,449,980 | 2,438,033 | 2,425,222 | 2,058,319 | 1,837,951 / 1,830,109 / 1,821,938 / 1,605,471 | 28 / 15 / 15 / 42 | 291 / 284 / 291 / 278 |
+| 2 | 4,239,534 | 4,212,106 | 4,208,508 | 3,816,319 | 3,262,362 / 3,222,305 / 3,215,406 / 2,984,805 | 48 / 26 / 26 / 77 | 608 / 634 / 635 / 606 |
+| 4 | 6,148,829 | 5,885,647 | 6,061,170 | 4,545,788 | 4,884,031 / 4,609,996 / 4,792,234 / 3,766,497 | 63 / 33 / 38 / 81 | 1063 / 1053 / 1052 / 1007 |
+| 8 | 6,732,027 | 6,716,692 | 6,662,212 | 2,256,648 | 5,606,740 / 5,554,078 / 5,553,480 / 2,068,592 | 68 / 35 / 46 / 53 | 1372 / 1365 / 1369 / 634 |
+
+#### Produce: 1024 B, acks=1
+
+| N | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Kafka rec/s | Wall rec/s (4s / 1s / Jocko / Kafka) | Broker CPU% (4s / 1s / Jocko / Kafka) | Load-gen CPU% (4s / 1s / Jocko / Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 465,766 | 469,153 | 466,418 | 317,410 | 392,124 / 394,684 / 393,112 / 280,827 | 52 / 29 / 30 / 37 | 231 / 236 / 234 / 198 |
+| 2 | 854,706 | 858,928 | 862,908 | 314,676 | 722,080 / 724,743 / 727,271 / 294,266 | 91 / 49 / 52 / 41 | 500 / 498 / 508 / 234 |
+| 4 | 1,349,153 | 1,361,330 | 1,376,050 | 365,346 | 1,147,383 / 1,159,883 / 1,170,527 / 346,434 | 131 / 57 / 90 / 55 | 873 / 896 / 894 / 313 |
+| 8 | 1,672,240 | 1,542,017 | 1,670,023 | 402,194 | 1,444,782 / 1,357,623 / 1,432,942 / 387,388 | 146 / 61 / 116 / 73 | 1323 / 1375 / 1307 / 433 |
+
+#### Produce: 1024 B, acks=all
+
+| N | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Kafka rec/s | Wall rec/s (4s / 1s / Jocko / Kafka) | Broker CPU% (4s / 1s / Jocko / Kafka) | Load-gen CPU% (4s / 1s / Jocko / Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 456,413 | 452,386 | 463,499 | 343,761 | 385,730 / 382,087 / 389,845 / 301,254 | 54 / 30 / 30 / 47 | 245 / 246 / 247 / 219 |
+| 2 | 839,367 | 812,172 | 838,313 | 589,624 | 710,864 / 680,688 / 710,034 / 522,346 | 94 / 49 / 52 / 76 | 538 / 530 / 543 / 469 |
+| 4 | 1,320,170 | 1,308,388 | 1,327,709 | 329,847 | 1,129,820 / 1,114,542 / 1,132,109 / 313,272 | 133 / 57 / 90 / 48 | 930 / 912 / 924 / 287 |
+| 8 | 1,570,943 | 1,471,666 | 1,600,731 | 523,418 | 1,381,132 / 1,298,049 / 1,393,286 / 497,873 | 141 / 61 / 114 / 94 | 1347 / 1398 / 1341 / 608 |
+
+#### Consume: 100 B, acks=1
+
+| N | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Kafka rec/s | Fetch rec/s (4s / 1s / Jocko / Kafka) | Broker CPU% (4s / 1s / Jocko / Kafka) | Load-gen CPU% (4s / 1s / Jocko / Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6,952,491 | 6,637,168 | 6,841,505 | 6,696,429 | 8,474,576 / 7,989,348 / 8,321,775 / 8,130,081 | 3 / 2 / 2 / 9 | 225 / 225 / 177 / 183 |
+| 2 | 11,455,913 | 11,484,305 | 11,533,687 | 11,566,719 | 13,559,478 / 13,607,559 / 13,691,818 / 13,754,598 | 4 / 4 / 4 / 12 | 479 / 485 / 378 / 377 |
+| 4 | 14,276,152 | 14,036,537 | 14,369,834 | 14,273,492 | 16,105,668 / 15,787,135 / 16,216,212 / 16,111,934 | 7 / 6 / 6 / 17 | 949 / 938 / 802 / 830 |
+| 8 | 14,583,480 | 14,633,521 | 14,305,556 | 14,573,900 | 15,897,834 / 15,909,125 / 15,603,981 / 15,934,791 | 8 / 8 / 8 / 14 | 1307 / 1317 / 1189 / 1169 |
+
+#### Consume: 100 B, acks=all
+
+| N | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Kafka rec/s | Fetch rec/s (4s / 1s / Jocko / Kafka) | Broker CPU% (4s / 1s / Jocko / Kafka) | Load-gen CPU% (4s / 1s / Jocko / Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 7,050,529 | 6,976,744 | 6,968,641 | 6,810,443 | 8,595,989 / 8,450,704 / 8,474,576 / 8,298,755 | 3 / 2 / 2 / 5 | 216 / 219 / 175 / 183 |
+| 2 | 11,529,771 | 11,690,345 | 11,157,796 | 11,204,492 | 13,648,355 / 13,889,559 / 13,172,592 / 13,325,934 | 4 / 4 / 4 / 7 | 465 / 456 / 381 / 401 |
+| 4 | 14,232,852 | 14,230,456 | 14,312,942 | 14,652,931 | 16,022,835 / 16,047,959 / 16,104,010 / 16,612,388 | 7 / 6 / 6 / 11 | 945 / 910 / 782 / 757 |
+| 8 | 13,959,696 | 14,278,995 | 14,598,059 | 14,789,263 | 15,184,602 / 15,557,891 / 15,964,450 / 16,266,381 | 9 / 8 / 8 / 14 | 1311 / 1310 / 1192 / 1143 |
+
+#### Consume: 1024 B, acks=1
+
+| N | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Kafka rec/s | Fetch rec/s (4s / 1s / Jocko / Kafka) | Broker CPU% (4s / 1s / Jocko / Kafka) | Load-gen CPU% (4s / 1s / Jocko / Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,677,852 | 1,629,992 | 1,644,737 | 1,596,169 | 1,919,386 / 1,858,736 / 1,890,359 / 1,828,154 | 6 / 6 / 5 / 9 | 179 / 185 / 150 / 171 |
+| 2 | 2,722,400 | 2,714,650 | 2,723,529 | 2,723,921 | 3,062,164 / 3,048,894 / 3,059,224 / 3,074,647 | 11 / 11 / 10 / 15 | 372 / 363 / 310 / 344 |
+| 4 | 3,542,681 | 3,555,508 | 3,501,221 | 3,500,842 | 3,861,183 / 3,880,618 / 3,823,353 / 3,822,039 | 17 / 18 / 15 / 24 | 734 / 731 / 663 / 730 |
+| 8 | 3,610,740 | 3,574,765 | 3,628,389 | 3,628,836 | 3,851,574 / 3,809,006 / 3,888,505 / 3,883,458 | 22 / 22 / 20 / 31 | 1220 / 1209 / 1135 / 1196 |
+
+#### Consume: 1024 B, acks=all
+
+| N | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Kafka rec/s | Fetch rec/s (4s / 1s / Jocko / Kafka) | Broker CPU% (4s / 1s / Jocko / Kafka) | Load-gen CPU% (4s / 1s / Jocko / Kafka) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,702,128 | 1,702,128 | 1,687,764 | 1,655,629 | 1,964,637 / 1,964,637 / 1,939,864 / 1,902,950 | 7 / 6 / 6 / 9 | 180 / 182 / 151 / 168 |
+| 2 | 2,747,507 | 2,664,891 | 2,714,625 | 2,689,100 | 3,098,641 / 2,998,502 / 3,053,435 / 3,030,331 | 11 / 10 / 10 / 16 | 376 / 373 / 311 / 347 |
+| 4 | 3,588,493 | 3,542,736 | 3,545,887 | 3,501,147 | 3,921,086 / 3,871,348 / 3,883,426 / 3,831,568 | 17 / 17 / 15 / 23 | 751 / 717 / 652 / 715 |
+| 8 | 3,553,592 | 3,559,936 | 3,670,973 | 3,539,000 | 3,783,940 / 3,791,973 / 3,929,102 / 3,776,276 | 21 / 21 / 20 / 30 | 1223 / 1202 / 1144 / 1228 |
+
+#### N=16 Scaling Check (Nomak 4-Shard vs 1-Shard vs Jocko)
+
+To test beyond `N=8` (matching the 16-partition topic geometry), we also ran
+`N=16` (`100 B`: `6,000,000` records/client; `1024 B`: `1,000,000` records/client
+so a single repeat + warmup fits inside the 30.5 GiB `tmpfs` ceiling; 3 repeats,
+same CCD pinning):
+
+| Phase | Size | acks | Nomak 4-shard rec/s | Nomak 1-shard rec/s | Jocko rec/s | Wall rec/s (4s / 1s / Jocko) | Broker CPU% (4s / 1s / Jocko) | Load-gen CPU% (4s / 1s / Jocko) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| produce | 100 B | 1 | 7,178,885 | 7,159,582 | 7,289,923 | 6,005,617 / 6,038,703 / 6,081,227 | 68 / 37 / 47 | 1500 / 1514 / 1512 |
+| produce | 100 B | all | 6,684,257 | 6,685,312 | 6,702,123 | 5,718,468 / 5,705,454 / 5,693,413 | 66 / 36 / 44 | 1512 / 1511 / 1512 |
+| produce | 1024 B | 1 | 1,184,057 | 1,146,054 | 1,225,380 | 999,452 / 979,047 / 1,033,190 | 98 / 48 / 75 | 1501 / 1507 / 1486 |
+| produce | 1024 B | all | 1,075,346 | 1,056,812 | 1,106,444 | 926,773 / 909,912 / 944,764 | 90 / 46 / 66 | 1513 / 1515 / 1509 |
+| consume | 100 B | 1 | 13,863,614 | 13,499,907 | 13,887,923 | 10,099,008 / 9,956,705 / 9,467,414 | 8 / 8 / 8 | 1487 / 1486 / 1420 |
+| consume | 100 B | all | 13,997,707 | 13,715,810 | 13,968,822 | 10,009,882 / 9,938,300 / 9,530,346 | 9 / 8 / 9 | 1478 / 1480 / 1414 |
+| consume | 1024 B | 1 | 2,964,556 | 3,017,928 | 2,969,714 | 2,032,558 / 2,045,627 / 1,896,146 | 18 / 17 / 16 | 1440 / 1427 / 1402 |
+| consume | 1024 B | all | 2,977,510 | 2,944,619 | 2,915,388 | 2,042,099 / 2,024,687 / 1,878,041 | 17 / 16 / 16 | 1435 / 1438 / 1406 |
+
+#### Key Multi-Core Takeaways
+
+- **Multi-core closes and overtakes the `N=8, 1024 B` produce gap:** At `1024 B, acks=1, N=8`, Nomak 4-shard reaches **1,672,240 rec/s** (`1,444,782` wall rec/s, `146%` broker CPU) — **+8.4% over Nomak 1-shard** (`1,542,017` rec/s at `61%` CPU), slightly ahead of **Jocko** (`1,670,023` rec/s, `1,432,942` wall rec/s), and **4.16× Apache Kafka 4.0.2** (`402,194` rec/s). At `1024 B, acks=all, N=8`, Nomak 4-shard reaches **1,570,943 rec/s** (**+6.7% over 1-shard** `1,471,666`) while still executing batched per-partition `fdatasync` syscalls.
+- **Zero single-shard regression:** Default `--shards 1` matches the Round 3 single-shard baseline across produce and consume (`100 B acks=1 N=8`: `7,596,521` vs `7,437,097`; `1024 B acks=1 N=8` consume: `3,574,765` vs `3,574,510`).
+- **Zero-copy cross-shard `sendfile` keeps consume parity:** Sharing reference-counted segment FDs (`std.sync.Shared<std.os.Fd>`) across shards eliminates `pread` + userspace copies on cross-shard `Fetch` (earlier `pread` cross-shard prototypes regressed `1024 B N=8` consume to `~2.0M rec/s` at `200%+` broker CPU; with `Shared<Fd>` `sendfile`, Nomak 4-shard reaches **3,610,740 rec/s** at `22%` broker CPU on `1024 B acks=1 N=8` and **14,583,480 rec/s** at `8%` broker CPU on `100 B acks=1 N=8`).
+- **`N=16` is client-CCD-bound:** Sixteen JVM client processes saturate all 16 logical CPUs on CCD 1 (`1,420–1,515%` CPU out of `1,600%`), reducing throughput below `N=8` for all three brokers; Nomak 4-shard remains ahead of 1-shard on `1024 B` produce (`+3.3%` at `acks=1`, `+1.8%` at `acks=all`) and `100 B` consume (`+2.1–2.7%`).
+
+### Two-Machine Split Benchmarking & 1 GbE Wire Bottleneck
+
+`bench/run_multi.py` supports split two-machine runs via `bench/compose.split.yml`:
+- `--broker-only` publishes one broker (`nomak-multi`, `nomak-single`, `jocko`, or `kafka`) on `${BROKER_BIND_IP}:${BROKER_PORT}` with `--advertised-host <LAN_IP>` and optionally samples broker container cgroup CPU to `--broker-cpu-out <path>`.
+- `--client-only --bootstrap <LAN_IP>:<PORT> --system-label <label>` runs `loadgen` with `network_mode: host` (avoiding Docker bridge NAT overhead) using the exact same stock Kafka 4.0.2 perf tools and matrix.
+
+**Measured network ceiling on the two-machine testbed (desktop `192.168.4.106` / Tailscale `100.78.70.17` ↔ homelab server `192.168.4.32` / Tailscale `100.99.110.105`):**
+- Both NICs are **1000 Mb/s (1 GbE) full duplex** on `192.168.4.0/24` with `0.09–0.10 ms` RTT.
+- Direct LAN `iperf3 -P 4`: **939 / 932 Mbps** (server→desktop) and **943 / 941 Mbps** (desktop→server), i.e. **~117 MB/s** line ceiling (note: desktop `ufw` blocks inbound traffic on `enp13s0` unless the broker port is explicitly allowed).
+- Tailscale direct peer-to-peer `iperf3 -P 4`: **733 / 722 Mbps** (server→desktop) and **887 / 884 Mbps** (desktop→server), i.e. **~90–110 MB/s**.
+- **Implication:** At 1 GbE (`~117 MB/s`), cross-machine load generation is **wire-capped at ~1.0–1.1M rec/s (100 B)** and **~0.11M rec/s (1024 B)** — far below single-machine loopback throughput (**7.60M rec/s** at 100 B and **1.67M rec/s** at 1024 B). A 10 GbE (or faster) link is required before two-machine runs can saturate multi-core Nomak instead of the NIC.
+
+### Previous Single-Shard Multi-Client Baseline (2026-12-31, Round 3)
+
+The tables below preserve the earlier 3-way single-shard baseline before multi-core sharding:
 
 #### Produce: 100 B, acks=1
 

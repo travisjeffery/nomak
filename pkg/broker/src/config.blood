@@ -27,6 +27,12 @@ pub const DEFAULT_RAFT_REQUEST_TIMEOUT_MS: u64 = 5_000
 /// Default delay in milliseconds before completing the initial rebalance of an empty consumer group.
 pub const DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: i32 = 0
 
+/// Default worker shard count (1 = single-reactor mode).
+pub const DEFAULT_SHARDS: u64 = 1u64
+
+/// Maximum supported worker shard count.
+pub const MAX_SHARDS: u64 = 64u64
+
 /// Configuration for a [[Broker]], [[Server]], or multi-broker [[ClusterServer]].
 @derive(Eq)
 pub struct Config {
@@ -53,6 +59,8 @@ pub struct Config {
     pub raft_request_timeout_ms: u64 = DEFAULT_RAFT_REQUEST_TIMEOUT_MS
     /// Initial rebalance delay in milliseconds for classic consumer groups transitioning out of `Empty`.
     pub group_initial_rebalance_delay_ms: i32 = DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS
+    /// Number of thread-per-core broker reactor shards (`1` = single-threaded reactor).
+    pub shards: u64 = DEFAULT_SHARDS
 }
 
 pub fn Config.default() -> Config {
@@ -131,6 +139,10 @@ pub fn Config.with_group_initial_rebalance_delay_ms(c: Config, group_initial_reb
     Config { group_initial_rebalance_delay_ms, ..c.clone() }
 }
 
+pub fn Config.with_shards(c: Config, shards: u64) -> Config {
+    Config { shards, ..c.clone() }
+}
+
 /// Returns true when multi-broker Raft clustering is enabled (`peers` or `raft_listen_addr` configured).
 pub fn Config.is_clustered(c: Config) -> bool {
     !c.peers.is_empty() || c.raft_listen_addr is .Some(_)
@@ -182,12 +194,18 @@ pub fn Config.validate(c: Config) fails { Error } {
     if c.group_initial_rebalance_delay_ms < 0 {
         fail Error.InvalidConfig { reason: "group_initial_rebalance_delay_ms must be non-negative" }
     }
+    if c.shards < 1 || c.shards > MAX_SHARDS {
+        fail Error.InvalidConfig { reason: "shards must be in 1..=$MAX_SHARDS" }
+    }
     try {
         c.storage.validate()?
     } catch {
         e => fail wrap_storage(e)
     }
     if c.is_clustered() {
+        if c.shards > 1 {
+            fail Error.InvalidConfig { reason: "shards > 1 is not supported in clustered Raft mode" }
+        }
         if c.raft_listen_addr is .None {
             fail Error.InvalidConfig { reason: "raft_listen_addr is required when peers are configured" }
         }

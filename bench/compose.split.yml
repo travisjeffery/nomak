@@ -1,0 +1,53 @@
+# Compose overlay for two-machine split benchmarking (--broker-only / --client-only).
+# Publishes the broker port to the host and removes `internal: true` so the
+# loadgen container can reach a remote broker over LAN or Tailscale.
+services:
+  nomak:
+    command:
+      - /usr/local/bin/nomak
+      - serve
+      - --listen
+      - 0.0.0.0:9092
+      - --advertised-host
+      - "${BROKER_ADVERTISED_HOST:-127.0.0.1}"
+      - --advertised-port
+      - "${BROKER_PORT:-9092}"
+      - --broker-id
+      - "1"
+      - --cluster-id
+      - nomak-bench-cluster
+      - --data-dir
+      - /var/lib/nomak
+      - --no-auto-create-topics
+      - --shards
+      - "${NOMAK_SHARDS:-1}"
+    ports:
+      - "${BROKER_BIND_IP:-0.0.0.0}:${BROKER_PORT:-9092}:9092"
+
+  jocko:
+    command:
+      - broker
+      - --config=/etc/jocko/bench.toml
+      - --id=1
+      - --data-dir=/var/lib/jocko
+      - --broker-addr=0.0.0.0:9092
+      - --advertised-addr=${BROKER_ADVERTISED_HOST:-127.0.0.1}:${BROKER_PORT:-9092}
+      - --raft-addr=0.0.0.0:9093
+      - --advertised-raft-addr=jocko:9093
+      - --metrics-addr=0.0.0.0:9095
+      - --bootstrap
+    ports:
+      - "${BROKER_BIND_IP:-0.0.0.0}:${BROKER_PORT:-9092}:9092"
+
+  kafka:
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://${BROKER_ADVERTISED_HOST:-127.0.0.1}:${BROKER_PORT:-9092}"
+    ports:
+      - "${BROKER_BIND_IP:-0.0.0.0}:${BROKER_PORT:-9092}:9092"
+
+  loadgen:
+    network_mode: host
+
+networks:
+  default:
+    internal: false

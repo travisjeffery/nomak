@@ -1,0 +1,609 @@
+namespace nomak.broker
+
+priv fn run_pipelined_ordering_client_inner(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, nomak.protocol.Error } {
+    // Open two connections so at least one lands on Shard 0 and one lands on Shard 1 (round-robin).
+    let fd0: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd0)
+    let fd1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd1)
+
+    // 1. Create a 16-partition topic from fd1 (worker shard -> forwarded to Shard 0 -> synced to all shards).
+    let (_, ct_body) = tcp_rpc(
+        fd1,
+        nomak.protocol.ApiKey.CreateTopics,
+        7i16,
+        10,
+        nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+            topics: [nomak.protocol.CreatableTopic { name: "pipe-orders", num_partitions: 16, replication_factor: 1i16 }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.CreateTopics(ct) = ct_body else { return false }
+    assert ct.topics.len() == 1
+    assert ct.topics[0].error_code == 0i16
+    let tid: nomak.protocol.Uuid = ct.topics[0].topic_id
+
+    // 2. Pipeline 12 mixed requests back-to-back on fd1 without waiting between sends:
+    //    - 8 Produce requests (alternating acks=1 and acks=-1) touching different shards (partitions 0..7)
+    //    - 1 ApiVersions (local immutable on worker shard, MUST NOT overtake earlier cross-shard Produces!)
+    //    - 1 Produce acks=0 on partition 0 (fire-and-forget, NO reply!)
+    //    - 1 ListOffsets on partition 0 (MUST observe the acks=0 produce!)
+    //    - 1 Metadata (Coordinator Shard 0)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let expected_cids: Vec<i32> = []
+    let expected_apis: Vec<(nomak.protocol.ApiKey, i16)> = []
+
+    for p in 0..8i32 {
+        let cid: i32 = 100 + p
+        let acks: i16 = if (p % 2) == 0 { 1i16 } else { -1i16 }
+        let batch: Vec<u8> = make_test_batch(["pipe-p${p}-a", "pipe-p${p}-b"], 1_700_000_000_000 + p.to_i64())?
+        let frame: Vec<u8> = nomak.protocol.encode_request_frame(
+            make_req_header(nomak.protocol.ApiKey.Produce, 9i16, cid),
+            nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                acks,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "pipe-orders",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: p, records: .Some(batch) }],
+                }],
+            }),
+            nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+        )?
+        wire.push_bytes(frame.view_of())
+        expected_cids.push(cid)
+        expected_apis.push((nomak.protocol.ApiKey.Produce, 9i16))
+    }
+
+    // Local immutable ApiVersions (cid 200) must wait behind earlier cross-shard Produces!
+    {
+        let av_frame: Vec<u8> = nomak.protocol.encode_request_frame(
+            make_req_header(nomak.protocol.ApiKey.ApiVersions, 3i16, 200),
+            nomak.protocol.RequestBody.ApiVersions(nomak.protocol.ApiVersionsRequest {
+                client_software_name: "pipe-test",
+                client_software_version: "1.0",
+            }),
+            nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+        )?
+        wire.push_bytes(av_frame.view_of())
+        expected_cids.push(200)
+        expected_apis.push((nomak.protocol.ApiKey.ApiVersions, 3i16))
+    }
+
+    // Fire-and-forget Produce acks=0 to partition 0 (cid 201 -> no response)
+    {
+        let b0: Vec<u8> = make_test_batch(["pipe-p0-ack0"], 1_700_000_000_100)?
+        let p0_frame: Vec<u8> = nomak.protocol.encode_request_frame(
+            make_req_header(nomak.protocol.ApiKey.Produce, 9i16, 201),
+            nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                acks: 0i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "pipe-orders",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 0, records: .Some(b0) }],
+                }],
+            }),
+            nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+        )?
+        wire.push_bytes(p0_frame.view_of())
+    }
+
+    // Pipelined ListOffsets on partition 0 (cid 202 -> must see offset 3 after 2 + 1 records)
+    {
+        let lo_frame: Vec<u8> = nomak.protocol.encode_request_frame(
+            make_req_header(nomak.protocol.ApiKey.ListOffsets, 7i16, 202),
+            nomak.protocol.RequestBody.ListOffsets(nomak.protocol.ListOffsetsRequest {
+                topics: [nomak.protocol.ListOffsetsTopic {
+                    name: "pipe-orders",
+                    partitions: [
+                        nomak.protocol.ListOffsetsPartition { partition_index: 0, timestamp: nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP },
+                        nomak.protocol.ListOffsetsPartition { partition_index: 5, timestamp: nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP },
+                    ],
+                }],
+            }),
+            nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+        )?
+        wire.push_bytes(lo_frame.view_of())
+        expected_cids.push(202)
+        expected_apis.push((nomak.protocol.ApiKey.ListOffsets, 7i16))
+    }
+
+    // Pipelined Metadata (cid 203 -> Coordinator Shard 0)
+    {
+        let md_frame: Vec<u8> = nomak.protocol.encode_request_frame(
+            make_req_header(nomak.protocol.ApiKey.Metadata, 12i16, 203),
+            nomak.protocol.RequestBody.Metadata(nomak.protocol.MetadataRequest {
+                topics: .Some([nomak.protocol.MetadataRequestTopic { name: .Some("pipe-orders") }]),
+            }),
+            nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+        )?
+        wire.push_bytes(md_frame.view_of())
+        expected_cids.push(203)
+        expected_apis.push((nomak.protocol.ApiKey.Metadata, 12i16))
+    }
+
+    // Send ALL 12 frames in one write burst!
+    std.sys.Net.send(fd1, wire.view_of())?
+
+    // Read responses and verify STRICT FIFO correlation_id order!
+    for idx in 0..expected_cids.len() {
+        let raw_resp: Vec<u8> = tcp_read_frame(fd1)?
+        let (api_key, ver) = expected_apis[idx]
+        let (hdr, body, consumed) = nomak.protocol.decode_response_frame(
+            api_key,
+            ver,
+            raw_resp.view_of(),
+            nomak.protocol.DEFAULT_MAX_FRAME_SIZE,
+        )?
+        assert consumed == raw_resp.len()
+        assert hdr.correlation_id == expected_cids[idx]
+
+        if idx < 8 {
+            let nomak.protocol.ResponseBody.Produce(pr) = body else { return false }
+            assert pr.responses[0].partition_responses[0].error_code == 0i16
+            assert pr.responses[0].partition_responses[0].base_offset == 0
+        } else if idx == 8 {
+            let nomak.protocol.ResponseBody.ApiVersions(av) = body else { return false }
+            assert av.error_code == 0i16
+        } else if idx == 9 {
+            let nomak.protocol.ResponseBody.ListOffsets(lo) = body else { return false }
+            assert lo.topics[0].partitions[0].offset == 3
+            assert lo.topics[0].partitions[1].offset == 2
+        } else if idx == 10 {
+            let nomak.protocol.ResponseBody.Metadata(md) = body else { return false }
+            assert md.topics[0].topic_id == tid
+            assert md.topics[0].partitions.len() == 16
+        }
+    }
+
+    // 3. Multi-partition Fetch across all 8 partitions (spanning all 4 shards) on fd0,
+    //    verifying exact partition ordering and payloads!
+    let fetch_parts: Vec<nomak.protocol.FetchPartition> = []
+    for p in 0..8i32 {
+        fetch_parts.push(nomak.protocol.FetchPartition {
+            partition: p,
+            fetch_offset: 0,
+            partition_max_bytes: 1_048_576,
+        })
+    }
+    let (_, f_body) = tcp_rpc(
+        fd0,
+        nomak.protocol.ApiKey.Fetch,
+        13i16,
+        300,
+        nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+            max_bytes: 52_428_800,
+            topics: [nomak.protocol.FetchTopic { topic_id: tid, partitions: fetch_parts }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Fetch(fr) = f_body else { return false }
+    assert fr.responses.len() == 1
+    assert fr.responses[0].partitions.len() == 8
+    for p in 0..8u64 {
+        let fp: nomak.protocol.FetchPartitionResponse = fr.responses[0].partitions[p]
+        assert fp.partition_index == p.to_i32()
+        assert fp.error_code == 0i16
+        let expected_hwm: i64 = if p == 0 { 3 } else { 2 }
+        assert fp.high_watermark == expected_hwm
+        let .Some(rec_raw) = fp.records else { return false }
+        let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(rec_raw.view_of())?
+        assert batches[0].records[0].value == .Some(std.bytes.of_str("pipe-p${p}-a"))
+    }
+
+    // 4. Tight max_bytes Fetch across shards (exercises FetchSeq sequential budget enforcement).
+    let tight_parts: Vec<nomak.protocol.FetchPartition> = [
+        nomak.protocol.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 4096 },
+        nomak.protocol.FetchPartition { partition: 1, fetch_offset: 0, partition_max_bytes: 4096 },
+        nomak.protocol.FetchPartition { partition: 2, fetch_offset: 0, partition_max_bytes: 4096 },
+    ]
+    let (_, tf_body) = tcp_rpc(
+        fd1,
+        nomak.protocol.ApiKey.Fetch,
+        12i16,
+        301,
+        nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+            max_bytes: 120,
+            topics: [nomak.protocol.FetchTopic { topic: "pipe-orders", partitions: tight_parts }],
+        }),
+    )?
+    let nomak.protocol.ResponseBody.Fetch(tfr) = tf_body else { return false }
+    assert tfr.responses[0].partitions.len() == 3
+    // First partition gets at least one batch even under tight max_bytes; remaining budget is exhausted.
+    let .Some(p0_bytes) = tfr.responses[0].partitions[0].records else { return false }
+    assert !p0_bytes.is_empty()
+    let .Some(p2_bytes) = tfr.responses[0].partitions[2].records else { return false }
+    assert p2_bytes.is_empty()
+
+    true
+}
+
+priv fn run_concurrent_producer_worker(port: u16, worker_id: u64, rounds: u64) -> bool needs { std.sys.Net } fails { Error } {
+    try {
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+
+        for r in 0..rounds {
+            // Each produce touches 4 partitions (one per shard!) in a single ProduceRequest.
+            let p_data: Vec<nomak.protocol.PartitionProduceData> = []
+            for k in 0..4u64 {
+                let p_idx: i32 = ((worker_id * 4 + k) % 16).to_i32()
+                let batch: Vec<u8> = make_test_batch(["w${worker_id}-r${r}-p${p_idx}"], 1_700_000_000_000 + r.to_i64())?
+                p_data.push(nomak.protocol.PartitionProduceData { index: p_idx, records: .Some(batch) })
+            }
+            let acks: i16 = if (r % 2) == 0 { 1i16 } else { -1i16 }
+            let cid: i32 = (worker_id * 1000 + r + 1).to_i32()
+            let (_, body) = tcp_rpc(
+                fd,
+                nomak.protocol.ApiKey.Produce,
+                9i16,
+                cid,
+                nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                    acks,
+                    topic_data: [nomak.protocol.TopicProduceData {
+                        name: "conc-topic",
+                        partition_data: p_data,
+                    }],
+                }),
+            )?
+            let nomak.protocol.ResponseBody.Produce(pr) = body else { return false }
+            assert pr.responses.len() == 1
+            assert pr.responses[0].partition_responses.len() == 4
+            for k in 0..4u64 {
+                assert pr.responses[0].partition_responses[k].error_code == 0i16
+                assert pr.responses[0].partition_responses[k].base_offset >= 0
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+}
+
+priv fn run_ddl_and_restart_session1(port: u16) -> bool needs { std.sys.Net } fails { Error } {
+    try {
+        // Connect two clients so we hit both Shard 0 and a worker shard.
+        let c0: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move c0)
+        let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move c1)
+
+        // Create topic with 4 partitions, then expand to 8 partitions via CreatePartitions,
+        // and also create & delete a transient topic.
+        let (_, ct1) = tcp_rpc(
+            c1,
+            nomak.protocol.ApiKey.CreateTopics,
+            7i16,
+            1,
+            nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+                topics: [
+                    nomak.protocol.CreatableTopic { name: "durable-sharded", num_partitions: 4, replication_factor: 1i16 },
+                    nomak.protocol.CreatableTopic { name: "ephemeral-sharded", num_partitions: 4, replication_factor: 1i16 },
+                ],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.CreateTopics(ct) = ct1 else { return false }
+        assert ct.topics.len() == 2
+        assert ct.topics[0].error_code == 0i16
+        assert ct.topics[1].error_code == 0i16
+
+        // Expand durable-sharded from 4 -> 8 partitions from worker shard c1.
+        let (_, cp_body) = tcp_rpc(
+            c1,
+            nomak.protocol.ApiKey.CreatePartitions,
+            3i16,
+            2,
+            nomak.protocol.RequestBody.CreatePartitions(nomak.protocol.CreatePartitionsRequest {
+                topics: [nomak.protocol.CreatePartitionsTopic { name: "durable-sharded", count: 8 }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.CreatePartitions(cp) = cp_body else { return false }
+        assert cp.results[0].error_code == 0i16
+
+        // Produce acks=-1 across all 8 partitions (including newly added 4..7) from c1.
+        let pdata: Vec<nomak.protocol.PartitionProduceData> = []
+        for p in 0..8i32 {
+            let b: Vec<u8> = make_test_batch(["dur-p${p}"], 1_700_000_000_000 + p.to_i64())?
+            pdata.push(nomak.protocol.PartitionProduceData { index: p, records: .Some(b) })
+        }
+        let (_, pr_body) = tcp_rpc(
+            c1,
+            nomak.protocol.ApiKey.Produce,
+            9i16,
+            3,
+            nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                acks: -1i16,
+                topic_data: [nomak.protocol.TopicProduceData { name: "durable-sharded", partition_data: pdata }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.Produce(pr) = pr_body else { return false }
+        for p in 0..8u64 {
+            assert pr.responses[0].partition_responses[p].error_code == 0i16
+            assert pr.responses[0].partition_responses[p].base_offset == 0
+        }
+
+        // Produce to ephemeral-sharded then delete it cleanly across all shards.
+        let eb: Vec<u8> = make_test_batch(["bye"], 1_700_000_000_500)?
+        let (_, epr) = tcp_rpc(
+            c0,
+            nomak.protocol.ApiKey.Produce,
+            9i16,
+            4,
+            nomak.protocol.RequestBody.Produce(nomak.protocol.ProduceRequest {
+                acks: 1i16,
+                topic_data: [nomak.protocol.TopicProduceData {
+                    name: "ephemeral-sharded",
+                    partition_data: [nomak.protocol.PartitionProduceData { index: 3, records: .Some(eb) }],
+                }],
+            }),
+        )?
+        assert epr is .Produce(_)
+
+        let (_, del_body) = tcp_rpc(
+            c1,
+            nomak.protocol.ApiKey.DeleteTopics,
+            6i16,
+            5,
+            nomak.protocol.RequestBody.DeleteTopics(nomak.protocol.DeleteTopicsRequest {
+                topics: [nomak.protocol.DeleteTopicState { name: .Some("ephemeral-sharded") }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.DeleteTopics(dt) = del_body else { return false }
+        assert dt.responses[0].error_code == 0i16
+
+        // Verify ephemeral-sharded is gone on c0 as well.
+        let (_, lo_del) = tcp_rpc(
+            c0,
+            nomak.protocol.ApiKey.ListOffsets,
+            7i16,
+            6,
+            nomak.protocol.RequestBody.ListOffsets(nomak.protocol.ListOffsetsRequest {
+                topics: [nomak.protocol.ListOffsetsTopic {
+                    name: "ephemeral-sharded",
+                    partitions: [nomak.protocol.ListOffsetsPartition { partition_index: 3, timestamp: -1 }],
+                }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.ListOffsets(lo) = lo_del else { return false }
+        assert lo.topics[0].partitions[0].error_code == nomak.protocol.ErrorCode.UnknownTopicOrPartition.code()
+        true
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+}
+
+priv fn run_ddl_and_restart_session2(port: u16) -> bool needs { std.sys.Net } fails { Error } {
+    try {
+        let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move c)
+
+        let parts: Vec<nomak.protocol.FetchPartition> = []
+        for p in 0..8i32 {
+            parts.push(nomak.protocol.FetchPartition { partition: p, fetch_offset: 0, partition_max_bytes: 65_536 })
+        }
+        let (_, f_body) = tcp_rpc(
+            c,
+            nomak.protocol.ApiKey.Fetch,
+            12i16,
+            1,
+            nomak.protocol.RequestBody.Fetch(nomak.protocol.FetchRequest {
+                max_bytes: 1_048_576,
+                topics: [nomak.protocol.FetchTopic { topic: "durable-sharded", partitions: parts }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.Fetch(fr) = f_body else { return false }
+        assert fr.responses[0].partitions.len() == 8
+        for p in 0..8u64 {
+            let fp: nomak.protocol.FetchPartitionResponse = fr.responses[0].partitions[p]
+            assert fp.error_code == 0i16
+            assert fp.high_watermark == 1
+            let .Some(raw) = fp.records else { return false }
+            let batches: Vec<nomak.protocol.RecordBatch> = nomak.protocol.decode_record_batches(raw.view_of())?
+            assert batches[0].records[0].value == .Some(std.bytes.of_str("dur-p${p}"))
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+}
+
+test "multi-shard per-connection FIFO response ordering and cross-shard pipelining" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-shard-pipe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_data_dir(tmp.path().clone())
+            .with_broker_id(1)
+            .with_shards(4)
+
+        let (server, handle): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move handle)
+        let port: u16 = handle.port()
+
+        let ok: bool = scope {
+            let client = fork {
+                defer handle.shutdown()
+                try {
+                    run_pipelined_ordering_client_inner(port)?
+                } catch {
+                    std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+                    e => fail wrap_protocol(e)
+                }
+            }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) } }
+            let joined = std.tasks.Task.join(move client)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok
+        assert handle.active_connections() == 0
+    }
+}
+
+priv fn run_concurrent_driver(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { Error } {
+    let setup_ok: bool = try {
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let (_, ct_body) = tcp_rpc(
+            fd,
+            nomak.protocol.ApiKey.CreateTopics,
+            7i16,
+            1,
+            nomak.protocol.RequestBody.CreateTopics(nomak.protocol.CreateTopicsRequest {
+                topics: [nomak.protocol.CreatableTopic { name: "conc-topic", num_partitions: 16, replication_factor: 1i16 }],
+            }),
+        )?
+        match ct_body {
+            .CreateTopics(ct) => ct.topics[0].error_code == 0i16
+            _ => false
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+    if !setup_ok {
+        return false
+    }
+
+    // Launch 8 concurrent producer connections (2 per shard across 4 shards),
+    // each producing 12 rounds x 4 partitions = 48 batches (384 total records across 16 partitions).
+    let workers_ok: bool = scope {
+        let wtasks: Vec<std.tasks.Task<bool, Error>> = Vec.new_linear<std.tasks.Task<bool, Error>>()
+        for w in 0..8u64 {
+            let wid: u64 = w
+            let wt = fork { run_concurrent_producer_worker(port, wid, 12u64)? }
+            wtasks.push_linear(move wt)
+        }
+        let ok_acc: bool = true
+        for wt in move wtasks {
+            match std.tasks.Task.join(move wt) {
+                .Ok(true) => ()
+                _ => ok_acc = false
+            }
+        }
+        ok_acc
+    }
+    if !workers_ok {
+        return false
+    }
+
+    // Verify total records across all 16 partitions == 8 * 12 * 4 = 384!
+    try {
+        let vfd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move vfd)
+        let lo_parts: Vec<nomak.protocol.ListOffsetsPartition> = []
+        for p in 0..16i32 {
+            lo_parts.push(nomak.protocol.ListOffsetsPartition {
+                partition_index: p,
+                timestamp: nomak.protocol.LIST_OFFSETS_LATEST_TIMESTAMP,
+            })
+        }
+        let (_, lo_body) = tcp_rpc(
+            vfd,
+            nomak.protocol.ApiKey.ListOffsets,
+            7i16,
+            99,
+            nomak.protocol.RequestBody.ListOffsets(nomak.protocol.ListOffsetsRequest {
+                topics: [nomak.protocol.ListOffsetsTopic { name: "conc-topic", partitions: lo_parts }],
+            }),
+        )?
+        let nomak.protocol.ResponseBody.ListOffsets(lo) = lo_body else { return false }
+        let total: i64 = 0
+        for p in 0..16u64 {
+            assert lo.topics[0].partitions[p].error_code == 0i16
+            total += lo.topics[0].partitions[p].offset
+        }
+        assert total == 384
+        true
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io { kind, path }
+        e => fail wrap_protocol(e)
+    }
+}
+
+test "multi-shard concurrent producers across 8 connections and 16 partitions with clean shutdown" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-shard-conc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_data_dir(tmp.path().clone())
+            .with_broker_id(1)
+            .with_shards(4)
+
+        let (server, handle): (Server, ServerHandle) = Server.bind(cfg)?
+        defer ServerHandle.release(move handle)
+        let port: u16 = handle.port()
+
+        let all_ok: bool = scope {
+            let driver = fork {
+                defer handle.shutdown()
+                run_concurrent_driver(port)?
+            }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move server)?; .Ok(()) } catch { e => .Err(e) } }
+            let joined = std.tasks.Task.join(move driver)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert all_ok
+        assert handle.active_connections() == 0
+    }
+}
+
+test "multi-shard DDL sync (CreateTopics, CreatePartitions, DeleteTopics) and restart across shard counts" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nomak-shard-restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Session 1: 4 shards
+        let cfg1: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_data_dir(tmp.path().clone())
+            .with_shards(4)
+        let (s1, h1): (Server, ServerHandle) = Server.bind(cfg1)?
+        defer ServerHandle.release(move h1)
+        let p1: u16 = h1.port()
+        let ok1: bool = scope {
+            let client = fork {
+                defer h1.shutdown()
+                run_ddl_and_restart_session1(p1)?
+            }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move s1)?; .Ok(()) } catch { e => .Err(e) } }
+            let joined = std.tasks.Task.join(move client)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok1
+        assert h1.active_connections() == 0
+
+        // Session 2: restart against same directory with 2 shards -> all 8 partitions recover cleanly!
+        let cfg2: Config = Config.default()
+            .with_listen_addr(std.sys.SocketAddr.localhost(0u16))
+            .with_data_dir(tmp.path().clone())
+            .with_shards(2)
+        let (s2, h2): (Server, ServerHandle) = Server.bind(cfg2)?
+        defer ServerHandle.release(move h2)
+        let p2: u16 = h2.port()
+        let ok2: bool = scope {
+            let client = fork {
+                defer h2.shutdown()
+                run_ddl_and_restart_session2(p2)?
+            }
+            let srv_res: Result<(), Error> = provide { NativeCrc } { try { Server.run(move s2)?; .Ok(()) } catch { e => .Err(e) } }
+            let joined = std.tasks.Task.join(move client)
+            match srv_res {
+                .Ok(_) => joined is .Ok(true)
+                .Err(e) => fail e
+            }
+        }
+        assert ok2
+        assert h2.active_connections() == 0
+    }
+}

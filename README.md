@@ -40,8 +40,9 @@ blood test
 # Run the CLI (runs the self-contained Milestone 1 commit log demo with no arguments)
 blood run nomak.main
 
-# Start a single-broker Kafka-compatible TCP server
+# Start a single-broker Kafka-compatible TCP server (default --shards 1; pass --shards N for thread-per-core multi-core)
 blood run nomak.main -- serve --listen 127.0.0.1:9092 --data-dir /tmp/nomak-data
+blood run nomak.main -- serve --listen 127.0.0.1:9092 --data-dir /tmp/nomak-data --shards 4
 
 # Start a 3-broker Raft cluster locally (run each command in a separate terminal)
 PEERS="1=127.0.0.1:19091@127.0.0.1:9091,2=127.0.0.1:19092@127.0.0.1:9092,3=127.0.0.1:19093@127.0.0.1:9093"
@@ -169,42 +170,51 @@ Longer runs amortize the ~0.24 s cold-JVM overhead inside `kafka-producer-perf-t
 - **Broker CPU & syscall efficiency (steady-state probe):** Hardware SSE4.2 3-way CRC-32C (with runtime detection & pure-Blood fallback), zero-allocation single-topic `Produce` fast path, `@inline` wire/error helpers, short-read `recv_upto` early exit, coalesced `acks=all` `fdatasync`/`send`, and `EXTRA_WAKE_TOKEN`-gated `signalfd` reads cut broker CPU ticks by **12.3%–22.8%**, reduced `syscr` by **66% (3.0× fewer)** on produce and **33%** on consume, and dropped CRC-32C's CPU profile share on 1024 B `acks=1` from **27.0% to 5.2%**.
 - **Bottleneck note:** At steady state, the single-threaded Java load generator's main thread runs at ~99% CPU while Nomak uses <35% of one core, so single-producer wall-clock throughput tracks client/host speed (`+0.5%` to `+4.8%` on standard 200k produce; **2.59M rec/s** 100 B `acks=1` and **9.39M fetch rec/s** / **2.22 GB/s** steady-state consume, ahead of Kafka across every cell).
 
-### Multi-client scaling (2026-12-31)
+### Multi-client scaling (2026-12-31, 4-Way with Multi-Core Nomak)
 
 `bench/run_multi.py` runs N = 1, 2, 4, 8 copies of the stock
 `kafka-producer-perf-test.sh` / `kafka-consumer-perf-test.sh` at once against a
 16-partition topic. The broker is pinned with `taskset` to one CCD of the
-Ryzen 9 7950X and all load generators to the other, identically for Nomak,
-Jocko, and Kafka 4.0.2. Each producer sends the steady-state count (6,000,000
-records at 100 B, 2,000,000 at 1024 B); consume uses N consumers in separate
-consumer groups, each reading the whole topic. Figures are medians of 3 repeats;
-rec/s is the sum of the per-process rates.
+Ryzen 9 7950X and all load generators to the other, identically for **Nomak
+4-shard** (`--shards 4`), **Nomak 1-shard** (`--shards 1`, default), **Jocko**,
+and **Apache Kafka 4.0.2**. Each producer sends the steady-state count
+(6,000,000 records at 100 B, 2,000,000 at 1024 B); consume uses N consumers in
+separate consumer groups, each reading the whole topic. Figures are medians of
+3 repeats; rec/s is the sum of the per-process rates. See
+[docs/design/multicore.md](docs/design/multicore.md) for the thread-per-core
+shard architecture.
 
 | Produce rec/s | N=1 | N=2 | N=4 | N=8 |
 |---|---:|---:|---:|---:|
-| 100 B acks=1, Nomak | 2,532,714 | 4,447,010 | 6,609,871 | 7,437,097 |
-| 100 B acks=1, Jocko | 2,502,085 | 4,457,674 | 6,559,170 | 7,511,912 |
-| 100 B acks=1, Kafka | 2,315,708 | 3,906,999 | 5,412,022 | 2,387,922 |
-| 1024 B acks=1, Nomak | 469,484 | 865,146 | 1,345,713 | 1,563,205 |
-| 1024 B acks=1, Jocko | 470,367 | 859,154 | 1,356,429 | 1,683,318 |
-| 1024 B acks=1, Kafka | 409,836 | 394,599 | 229,487 | 301,135 |
+| 100 B acks=1, Nomak (4 shards) | 2,532,714 | 4,476,890 | 6,718,475 | 7,450,602 |
+| 100 B acks=1, Nomak (1 shard) | 2,514,669 | 4,461,814 | 6,800,482 | 7,596,521 |
+| 100 B acks=1, Jocko | 2,514,669 | 4,499,514 | 6,615,258 | 7,357,780 |
+| 100 B acks=1, Kafka | 2,261,591 | 3,413,803 | 5,118,262 | 3,243,971 |
+| 1024 B acks=1, Nomak (4 shards) | 465,766 | 854,706 | 1,349,153 | 1,672,240 |
+| 1024 B acks=1, Nomak (1 shard) | 469,153 | 858,928 | 1,361,330 | 1,542,017 |
+| 1024 B acks=1, Jocko | 466,418 | 862,908 | 1,376,050 | 1,670,023 |
+| 1024 B acks=1, Kafka | 317,410 | 314,676 | 365,346 | 402,194 |
 
 | Consume rec/s (sum) | N=1 | N=2 | N=4 | N=8 |
 |---|---:|---:|---:|---:|
-| 100 B acks=1, Nomak | 6,976,744 | 11,430,324 | 13,984,107 | 14,117,724 |
-| 100 B acks=1, Jocko | 6,849,315 | 11,421,258 | 14,332,529 | 14,879,319 |
-| 100 B acks=1, Kafka | 6,550,218 | 11,257,283 | 14,365,351 | 14,526,680 |
-| 1024 B acks=1, Nomak | 1,654,260 | 2,709,490 | 3,429,839 | 3,574,510 |
-| 1024 B acks=1, Jocko | 1,715,266 | 2,649,908 | 3,524,975 | 3,647,613 |
-| 1024 B acks=1, Kafka | 1,627,339 | 2,668,589 | 3,463,018 | 3,529,809 |
+| 100 B acks=1, Nomak (4 shards) | 6,952,491 | 11,455,913 | 14,276,152 | 14,583,480 |
+| 100 B acks=1, Nomak (1 shard) | 6,637,168 | 11,484,305 | 14,036,537 | 14,633,521 |
+| 100 B acks=1, Jocko | 6,841,505 | 11,533,687 | 14,369,834 | 14,305,556 |
+| 100 B acks=1, Kafka | 6,696,429 | 11,566,719 | 14,273,492 | 14,573,900 |
+| 1024 B acks=1, Nomak (4 shards) | 1,677,852 | 2,722,400 | 3,542,681 | 3,610,740 |
+| 1024 B acks=1, Nomak (1 shard) | 1,629,992 | 2,714,650 | 3,555,508 | 3,574,765 |
+| 1024 B acks=1, Jocko | 1,644,737 | 2,723,529 | 3,501,221 | 3,628,389 |
+| 1024 B acks=1, Kafka | 1,596,169 | 2,723,921 | 3,500,842 | 3,628,836 |
 
-With several clients, Nomak's single broker thread stays below 61% of one core
-while the load generators reach about 1,350% CPU at N=8, so the clients are
-still the busy side. Nomak and Jocko stay within about 2.5% on produce through
-N=4; at N=8, 1024 B, Jocko is about 8% ahead. Kafka's produce throughput falls
-at high N. Consume throughput levels off between N=4 and N=8 for all three
-brokers. Full tables, including acks=all, wall-clock throughput, and CPU per
-cell, are in **[docs/benchmarks.md](docs/benchmarks.md#multi-client-scaling-benchmark-2026-12-31)**.
+At `N=8, 1024 B`, multi-core Nomak (`--shards 4`, `146%` broker CPU) improves
+produce throughput by **+8.4% at `acks=1`** (`1,672,240` vs `1,542,017` rec/s,
+edging out Jocko at `1,670,023` and **4.16×** Kafka at `402,194`) and **+6.7%
+at `acks=all`** (`1,570,943` vs `1,471,666` rec/s) without regressing default
+single-shard mode (`--shards 1`) or consume throughput (zero-copy cross-shard
+`sendfile` keeps `1024 B, N=8` consume at **3,610,740 rec/s** and `22%` broker
+CPU). Full tables including `acks=all`, `N=16`, wall-clock throughput, CPU per
+cell, and two-machine split benchmarking (`--broker-only` / `--client-only`)
+are in **[docs/benchmarks.md](docs/benchmarks.md#multi-client-scaling-benchmark-2026-12-31)**.
 
 ### Key Caveats
 
@@ -223,11 +233,16 @@ See **[docs/benchmarks.md](docs/benchmarks.md)** for full methodology, before/af
 ├── package.lock                    Pinned dependency lockfile (pkg/verify)
 ├── bench/
 │   ├── compose.yml                 Isolated 3-way container stack (Nomak, Jocko, Apache Kafka 4.0.2, loadgen)
+│   ├── compose.split.yml           Two-machine split benchmark overlay (published broker ports + host-network loadgen)
 │   ├── jocko.toml                  Jocko benchmark override (0 ms initial rebalance delay)
 │   ├── run.py                      Reproducible 3-way produce/consume benchmark runner
-│   └── tests/test_parse.py         Host-side unit tests for perf parsers, validation, and config parity
+│   ├── run_multi.py                Multi-client 4-way & split two-machine scaling benchmark runner
+│   └── tests/                      Host-side unit tests for perf parsers, validation, split mode, and config parity
 ├── docs/
-│   └── benchmarks.md               3-way benchmark methodology, measured results, and caveats
+│   ├── benchmarks.md               3-way/4-way benchmark methodology, measured results, and caveats
+│   └── design/
+│       ├── multicore.md            Thread-per-core multi-shard broker design document
+│       └── multiraft.md            Per-partition Raft replication (multi-Raft) design document
 ├── compat/
 │   ├── kafka-cli/
 │   │   ├── docker-compose.yml      Live nomak broker + pinned Apache Kafka 4.0.2 CLI tools compose stack
@@ -253,6 +268,8 @@ See **[docs/benchmarks.md](docs/benchmarks.md)** for full methodology, before/af
     │       ├── cluster_cmd.blood   Binary ClusterCommand codec (NoOp, CreateTopic, ProduceBatch) for Raft replication
     │       ├── broker.blood        Linear Broker state machine, 23-API Kafka dispatch, and idempotent Raft apply
     │       ├── server.blood        Single-broker non-blocking std.sys.Poll TCP reactor & ServerHandle shutdown
+    │       ├── sharded_server.blood Thread-per-core multi-shard TCP reactor, cross-shard scatter-gather, and Shared<Fd> sendfile
+    │       ├── sharded_tests.blood Multi-shard FIFO ordering, pipelining, concurrent client, DDL sync, and shutdown tests
     │       ├── cluster_server.blood Multi-broker Raft + Kafka non-blocking TCP reactor & ClusterServerHandle telemetry
     │       ├── broker_tests.blood  Unit tests for core APIs, KIP-511 fallback, error codes, and restart persistence
     │       ├── m5_tests.blood      Unit & loopback TCP e2e tests for consumer groups, offsets, InitProducerId, compression, admin

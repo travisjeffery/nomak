@@ -69,6 +69,7 @@ pub linear struct Server {
     priv broker: Broker
     priv listener: std.os.Fd
     priv poller: std.sys.Poller
+    priv waker: std.sys.Waker
     priv port: u16
     priv stopped: std.sync.Shared<std.sync.Atomic<bool>>
     priv active_conns: std.sync.Shared<std.sync.Atomic<u64>>
@@ -270,12 +271,13 @@ pub fn Server.bind(config: Config) -> (Server, ServerHandle) needs { std.sys.Fs,
         stopped: stopped.share(),
         active_conns: active_conns.share(),
         total_requests: total_requests.share(),
-        waker,
+        waker: waker.share(),
     }
     let server: Server = Server {
         broker,
         listener,
         poller,
+        waker,
         port,
         stopped,
         active_conns,
@@ -291,7 +293,8 @@ pub fn Server.port(s: Server) -> u16 {
 
 /// Closes a bound server without entering the accept loop.
 pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let Server { broker, listener, poller, stopped, active_conns, total_requests, .. } = move s
+    let Server { broker, listener, poller, waker, stopped, active_conns, total_requests, .. } = move s
+    std.sys.Waker.release(move waker)
     close_poller_quiet(mut poller)
     std.sys.Net.close_quiet(move listener)
     Broker.close_quiet(move broker)
@@ -831,30 +834,34 @@ priv fn sweep_closed_conns(
     kept
 }
 
-/// Runs the non-blocking TCP accept and request-dispatch loop until `ServerHandle.shutdown` is called.
-///
-/// Deterministically closes all client connections, the listener socket, the poller, and every
-/// partition `CommitLog` before returning.
-pub fn Server.run(move s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, NativeCrc } fails { Error } {
-    Server.run_until(move s, .None) { false }?
+priv linear struct SingleLoopState {
+    broker: Broker
+    listener: std.os.Fd
+    poller: std.sys.Poller
+    stopped: std.sync.Shared<std.sync.Atomic<bool>>
+    active_conns: std.sync.Shared<std.sync.Atomic<u64>>
+    total_requests: std.sync.Shared<std.sync.Atomic<u64>>
+    max_frame_size: u64
+    conns: Vec<Conn>
+    events: Vec<std.sys.PollEvent>
+    next_token: u64
+    next_expire_ms: i64
+    has_wake_fd: bool
+    check_stop: bool
+    fatal_err: Option<Error>
 }
 
-/// Runs the non-blocking TCP accept and request-dispatch loop until either `ServerHandle.shutdown`
-/// is called or `should_stop()` returns true. When `wake_fd` is provided (for example from
-/// `std.sys.Signals.poll_fd`), it is registered with the poller for immediate wakeups.
-pub fn Server.run_until(
-    move s: Server,
+priv fn single_loop_init(
+    move broker: Broker,
+    move listener: std.os.Fd,
+    move poller: std.sys.Poller,
+    move stopped: std.sync.Shared<std.sync.Atomic<bool>>,
+    move active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
+    move total_requests: std.sync.Shared<std.sync.Atomic<u64>>,
     wake_fd: Option<std.os.BorrowedFd>,
-    should_stop: || -> bool from { should_stop },
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, NativeCrc } fails { Error } {
-    let Server { broker, listener, poller, stopped, active_conns, total_requests, .. } = move s
+) -> SingleLoopState needs { std.sys.Poll } {
     let max_frame_size: u64 = broker.config().max_frame_size
-    let conns: Vec<Conn> = Vec.new_linear<Conn>()
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64)
-    let next_token: u64 = FIRST_CONN_TOKEN
-    let next_expire_ms: i64 = 0
     let fatal_err: Option<Error> = .None
-
     if wake_fd is .Some(wfd) {
         let reg_res: Result<(), std.sys.IoError> = try {
             std.sys.Poll.register_fd(
@@ -871,86 +878,107 @@ pub fn Server.run_until(
             fatal_err = .Some(wrap_io(e))
         }
     }
-
     let has_wake_fd: bool = wake_fd is .Some(_)
-    let check_stop: bool = !has_wake_fd
-    let stop_requested: bool = false
+    SingleLoopState {
+        broker,
+        listener,
+        poller,
+        stopped,
+        active_conns,
+        total_requests,
+        max_frame_size,
+        conns: Vec.new_linear<Conn>(),
+        events: Vec.with_capacity<std.sys.PollEvent>(64),
+        next_token: FIRST_CONN_TOKEN,
+        next_expire_ms: 0,
+        has_wake_fd,
+        check_stop: !has_wake_fd,
+        fatal_err,
+    }
+}
 
-    while fatal_err is .None && !is_atomic_true(stopped) && !stop_requested {
-        if check_stop {
-            if should_stop() {
-                stop_requested = true
-                break
-            }
-            check_stop = !has_wake_fd
-        }
-        let wait_res: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(POLL_SLICE_NS))?)
-        } catch {
-            e => .Err(e)
-        }
-        match wait_res {
-            .Ok(_) => ()
-            .Err(e) => {
-                fatal_err = .Some(wrap_io(e))
-                break
-            }
-        }
-        if events.is_empty() {
-            check_stop = true
-        }
+priv fn single_loop_step(mut st: SingleLoopState) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, NativeCrc } {
+    if st.fatal_err is .Some(_) || is_atomic_true(st.stopped) {
+        return false
+    }
+    st.check_stop = !st.has_wake_fd
 
-        let any_closed: bool = false
-        let group_replies: Vec<DeferredGroupReply> = []
-        let now_ms: i64 = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-        if now_ms >= next_expire_ms {
-            let tick_replies: Vec<DeferredGroupReply> = broker.tick_groups(now_ms)
-            if !tick_replies.is_empty() {
-                if dispatch_group_replies(mut conns, mut poller, broker, max_frame_size, mut tick_replies) {
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.wait(mut st.poller, mut st.events, .Some(POLL_SLICE_NS))?)
+    } catch {
+        e => .Err(e)
+    }
+    match wait_res {
+        .Ok(_) => ()
+        .Err(e) => {
+            st.fatal_err = .Some(wrap_io(e))
+            return false
+        }
+    }
+    if st.events.is_empty() {
+        st.check_stop = true
+    }
+
+    let any_closed: bool = false
+    let group_replies: Vec<DeferredGroupReply> = []
+    let now_ms: i64 = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    if now_ms >= st.next_expire_ms {
+        let tick_replies: Vec<DeferredGroupReply> = st.broker.tick_groups(now_ms)
+        if !tick_replies.is_empty() {
+            if dispatch_group_replies(mut st.conns, mut st.poller, st.broker, st.max_frame_size, mut tick_replies) {
+                any_closed = true
+            }
+        }
+        st.next_expire_ms = now_ms + GROUP_EXPIRE_INTERVAL_MS
+        st.check_stop = true
+    }
+
+    for i in 0..st.events.len() {
+        let ev: std.sys.PollEvent = st.events[i]
+        let tok: u64 = ev.token.raw
+        if tok == LISTENER_TOKEN {
+            accept_pending(st.listener, mut st.poller, mut st.conns, mut st.next_token, st.active_conns)
+        } else if tok == WAKER_TOKEN {
+            ()
+        } else if tok == EXTRA_WAKE_TOKEN {
+            st.check_stop = true
+        } else if find_conn_index(st.conns, tok) is .Some(idx) {
+            service_conn_event(
+                mut st.conns[idx],
+                ev,
+                mut st.broker,
+                mut st.poller,
+                st.max_frame_size,
+                now_ms,
+                st.total_requests,
+                mut group_replies,
+            )
+            if st.conns[idx].closed {
+                any_closed = true
+            }
+            if !group_replies.is_empty() {
+                if dispatch_group_replies(mut st.conns, mut st.poller, st.broker, st.max_frame_size, mut group_replies) {
                     any_closed = true
                 }
             }
-            next_expire_ms = now_ms + GROUP_EXPIRE_INTERVAL_MS
-            check_stop = true
-        }
-
-        for i in 0..events.len() {
-            let ev: std.sys.PollEvent = events[i]
-            let tok: u64 = ev.token.raw
-            if tok == LISTENER_TOKEN {
-                accept_pending(listener, mut poller, mut conns, mut next_token, active_conns)
-            } else if tok == WAKER_TOKEN {
-                // Loop condition re-checks `stopped`.
-                ()
-            } else if tok == EXTRA_WAKE_TOKEN {
-                check_stop = true
-            } else if find_conn_index(conns, tok) is .Some(idx) {
-                service_conn_event(
-                    mut conns[idx],
-                    ev,
-                    mut broker,
-                    mut poller,
-                    max_frame_size,
-                    now_ms,
-                    total_requests,
-                    mut group_replies,
-                )
-                if conns[idx].closed {
-                    any_closed = true
-                }
-                if !group_replies.is_empty() {
-                    if dispatch_group_replies(mut conns, mut poller, broker, max_frame_size, mut group_replies) {
-                        any_closed = true
-                    }
-                }
-            }
-        }
-
-        if any_closed {
-            conns = sweep_closed_conns(mut poller, mut broker, move conns, active_conns)
         }
     }
 
+    if any_closed {
+        let old_c: Vec<Conn> = std.mem.replace(mut st.conns, Vec.new_linear<Conn>())
+        let kept_c: Vec<Conn> = sweep_closed_conns(mut st.poller, mut st.broker, move old_c, st.active_conns)
+        let empty_c: Vec<Conn> = std.mem.replace(mut st.conns, move kept_c)
+        close_conns(mut st.poller, move empty_c, st.active_conns)
+    }
+
+    st.fatal_err is .None && !is_atomic_true(st.stopped)
+}
+
+priv fn single_loop_finish(
+    move st: SingleLoopState,
+    wake_fd: Option<std.os.BorrowedFd>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    let SingleLoopState { broker, listener, poller, stopped, active_conns, total_requests, conns, fatal_err, .. } = move st
     if wake_fd is .Some(wfd) {
         deregister_fd_quiet(mut poller, wfd)
     }
@@ -973,4 +1001,99 @@ pub fn Server.run_until(
     if close_res is .Err(e) {
         fail e
     }
+}
+
+/// Runs the non-blocking TCP accept and request-dispatch loop until `ServerHandle.shutdown` is called.
+/// Supports both single-shard (`shards == 1`) and multi-shard (`shards > 1`) configurations.
+///
+/// Deterministically closes all client connections, the listener socket, the poller, and every
+/// partition `CommitLog` before returning.
+pub fn Server.run(move s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, NativeCrc } fails { Error } {
+    if s.broker.config().shards > 1 {
+        Server.run_sharded_until(move s, .None) { false }?
+    } else {
+        Server.run_until(move s, .None) { false }?
+    }
+}
+
+/// Runs a multi-shard (`shards > 1`) server until either `ServerHandle.shutdown` is called or
+/// `should_stop()` returns true.
+@inline
+pub fn Server.run_sharded_until(
+    move s: Server,
+    wake_fd: Option<std.os.BorrowedFd>,
+    should_stop: || -> bool from { should_stop },
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, NativeCrc } fails { Error } {
+    let Server { broker, listener, poller, waker, stopped, active_conns, total_requests, .. } = move s
+    let setup: ShardedSetup = sharded_setup_init(
+        move broker,
+        move listener,
+        move poller,
+        move waker,
+        move stopped,
+        move active_conns,
+        move total_requests,
+        wake_fd,
+    )?
+    let ShardedSetup { bus, worker_poller_chs, broker: coord_broker, store0, listener: coord_listener, poller0, fatal_err: init_fatal } = move setup
+    let (fatal_err, worker_err) = scope {
+        let tasks: Vec<std.tasks.Task<Result<(), Error>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(), Error>, std.tasks.NoError>>()
+        for sid in 1..bus.meta.num_shards {
+            let s_id: u64 = sid
+            let pch_idx: u64 = sid - 1
+            let t = fork {
+                run_worker_shard(s_id, bus, worker_poller_chs[pch_idx])
+            }
+            tasks.push_linear(move t)
+        }
+        let cstate: CoordLoopState = coord_loop_state_new(move init_fatal, wake_fd)
+        while cstate.fatal_err is .None && !is_atomic_true(bus.stopped) {
+            if cstate.check_stop && should_stop() {
+                break
+            }
+            if !coord_shard_step(bus, mut coord_broker, mut store0, coord_listener, mut poller0, mut cstate) {
+                break
+            }
+        }
+        let ferr: Option<Error> = coord_shard_stop_and_close(bus, move cstate, move coord_listener, mut poller0, wake_fd)
+        let werr: Option<Error> = .None
+        for t in move tasks {
+            let r: Result<(), Error> = std.tasks.Task.join_ok(move t)
+            if r is .Err(e) && werr is .None {
+                werr = .Some(e)
+            }
+        }
+        (ferr, werr)
+    }
+    sharded_setup_teardown(move bus, move worker_poller_chs, move coord_broker, move store0, move fatal_err, move worker_err)?
+}
+
+/// Runs the single-shard non-blocking TCP accept and request-dispatch loop until either
+/// `ServerHandle.shutdown` is called or `should_stop()` returns true. When `wake_fd` is provided
+/// (for example from `std.sys.Signals.poll_fd`), it is registered with the poller for immediate wakeups.
+pub fn Server.run_until(
+    move s: Server,
+    wake_fd: Option<std.os.BorrowedFd>,
+    should_stop: || -> bool from { should_stop },
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, NativeCrc } fails { Error } {
+    let Server { broker, listener, poller, waker, stopped, active_conns, total_requests, .. } = move s
+    std.sys.Waker.release(move waker)
+    let st: SingleLoopState = single_loop_init(
+        move broker,
+        move listener,
+        move poller,
+        move stopped,
+        move active_conns,
+        move total_requests,
+        wake_fd,
+    )
+    while st.fatal_err is .None && !is_atomic_true(st.stopped) {
+        if st.check_stop && should_stop() {
+            break
+        }
+        if !single_loop_step(mut st) {
+            break
+        }
+    }
+    single_loop_finish(move st, wake_fd)?
 }
