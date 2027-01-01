@@ -31,6 +31,7 @@ priv fn usage_text() -> str {
       --default-partitions <n>        Default partition count for auto-created topics (default: 1)
       --max-frame-size <bytes>        Maximum Kafka wire frame size in bytes (default: 104857600)
       --sync-on-append                Fsync commit log segments after every append
+      --shards <n>                    Number of thread-per-core reactor shards (default: 1)
 
     Cluster options (multi-broker Raft mode):
       --raft-listen <host:port>       Raft peer RPC TCP listen address
@@ -233,6 +234,7 @@ priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.
             || flag == "--data-dir"
             || flag == "--default-partitions"
             || flag == "--max-frame-size"
+            || flag == "--shards"
             || flag == "--raft-listen"
             || flag == "--peers"
             || flag == "--raft-tick-ms"
@@ -270,6 +272,8 @@ priv fn parse_serve_config(args: Vec<str>) -> nomak.broker.Config fails { nomak.
                 cfg = cfg.with_default_partitions(parse_i32_flag(flag, val)?)
             } else if flag == "--max-frame-size" {
                 cfg = cfg.with_max_frame_size(parse_u64_flag(flag, val)?)
+            } else if flag == "--shards" {
+                cfg = cfg.with_shards(parse_u64_flag(flag, val)?)
             } else if flag == "--raft-listen" {
                 let raddr: std.sys.SocketAddr = try {
                     std.sys.SocketAddr.parse(val)?
@@ -311,7 +315,7 @@ priv fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sy
     let _ = res
 }
 
-priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, nomak.broker.NativeCrc } fails { std.sys.IoError, nomak.broker.Error } {
+priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, nomak.broker.NativeCrc } fails { std.sys.IoError, nomak.broker.Error } {
     let cfg: nomak.broker.Config = parse_serve_config(serve_args)?
     let watcher: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer close_signal_watcher_quiet(move watcher)
@@ -354,7 +358,7 @@ priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs,
     let listen_text: str = cfg.listen_addr.with_port(bound_port).text()
     let adv_port: i32 = if cfg.advertised_port > 0 { cfg.advertised_port } else { bound_port.to_i32() }
     let print_res: Result<(), std.sys.IoError> = try {
-        print_line("nomak broker listening on $listen_text (advertised=${cfg.advertised_host}:$adv_port, broker_id=${cfg.broker_id}, data_dir=${cfg.data_dir}, auto_create_topics=${cfg.auto_create_topics})")?
+        print_line("nomak broker listening on $listen_text (advertised=${cfg.advertised_host}:$adv_port, broker_id=${cfg.broker_id}, shards=${cfg.shards}, data_dir=${cfg.data_dir}, auto_create_topics=${cfg.auto_create_topics})")?
         .Ok(())
     } catch {
         e => .Err(e)
@@ -364,14 +368,25 @@ priv fn run_serve(serve_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs,
         fail e
     }
 
-    nomak.broker.Server.run_until(move server, sig_fd) {
-        let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
-            .Ok(std.sys.Signals.try_recv(watcher)?)
-        } catch {
-            e => .Err(e)
-        }
-        sig_res is .Ok(.Some(_))
-    }?
+    if cfg.shards > 1 {
+        nomak.broker.Server.run_sharded_until(move server, sig_fd) {
+            let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+                .Ok(std.sys.Signals.try_recv(watcher)?)
+            } catch {
+                e => .Err(e)
+            }
+            sig_res is .Ok(.Some(_))
+        }?
+    } else {
+        nomak.broker.Server.run_until(move server, sig_fd) {
+            let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+                .Ok(std.sys.Signals.try_recv(watcher)?)
+            } catch {
+                e => .Err(e)
+            }
+            sig_res is .Ok(.Some(_))
+        }?
+    }
     0
 }
 
@@ -385,7 +400,7 @@ priv fn format_bases(bases: Vec<u64>) -> str {
     out
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, nomak.broker.NativeCrc } fails { std.sys.IoError, nomak.storage.Error, nomak.broker.Error } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, nomak.broker.NativeCrc } fails { std.sys.IoError, nomak.storage.Error, nomak.broker.Error } {
     if args.is_empty() || args[0] == "demo" {
         print_line(run_demo()?)?
         return 0
@@ -455,7 +470,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
     let args: Vec<str> = std.os.args()
     try {
-        provide { nomak.broker.NativeCrc } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, nomak.broker.NativeCrc } {
             dispatch(args)?
         }
     } catch {

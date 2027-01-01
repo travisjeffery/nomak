@@ -28,8 +28,39 @@ priv linear struct PartitionSegment {
     cursor_at_eof: bool
     index_cursor_at_eof: bool
     pending_index: std.bytes.Bytes
-    log_fd: std.os.Fd
+    log_fd: std.sync.Shared<std.os.Fd>
     index_fd: std.os.Fd
+}
+
+/// A zero-copy file extent holding a shared reference to a segment `.log` file descriptor so
+/// cross-shard `sendfile` remains FD-safe even across concurrent topic deletion or segment roll.
+pub struct SharedFileExtent {
+    pub fd: std.sync.Shared<std.os.Fd>
+    pub file_pos: u64
+    pub len: u64
+}
+
+/// Zero-copy cross-shard fetch plan referencing contiguous segment `.log` extents via `Shared<Fd>`.
+pub struct SharedFetchPlan {
+    pub error_code: nomak.protocol.ErrorCode
+    pub high_watermark: i64
+    pub log_start_offset: i64
+    pub has_records: bool
+    pub records_len: u64
+    pub extents: Vec<SharedFileExtent>
+}
+
+pub fn close_shared_fd_quiet(move sfd: std.sync.Shared<std.os.Fd>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move sfd) { move fd =>
+        close_part_fd_quiet(move fd)
+    }
+}
+
+pub fn close_shared_extents_quiet(move extents: Vec<SharedFileExtent>) needs { std.sys.Fs } {
+    for ext in move extents {
+        let SharedFileExtent { fd, .. } = move ext
+        close_shared_fd_quiet(move fd)
+    }
 }
 
 /// Outcome of appending Kafka RecordBatch v2 payload bytes to a [[Partition]].
@@ -140,11 +171,13 @@ priv fn PartitionSegment.append_log_bytes(
     bytes: [u8],
 ) needs { std.sys.Fs } fails { Error } {
     if seg.cursor_at_eof {
-        let res: Result<(), Error> = try {
-            std.sys.Fs.write_all(seg.log_fd, bytes)?
-            .Ok(())
-        } catch {
-            e => .Err(wrap_io(e))
+        let res: Result<(), Error> = seg.log_fd.with { fd =>
+            try {
+                std.sys.Fs.write_all(fd, bytes)?
+                .Ok(())
+            } catch {
+                e => .Err(wrap_io(e))
+            }
         }
         if res is .Err(e) {
             seg.cursor_at_eof = false
@@ -152,7 +185,17 @@ priv fn PartitionSegment.append_log_bytes(
         }
         return
     }
-    part_write_all_at(seg.log_fd, write_pos, bytes)?
+    let wres: Result<(), Error> = seg.log_fd.with { fd =>
+        try {
+            part_write_all_at(fd, write_pos, bytes)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+    }
+    if wres is .Err(e) {
+        fail e
+    }
 }
 
 priv fn PartitionSegment.flush_index(mut seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
@@ -207,11 +250,17 @@ priv fn PartitionSegment.close(move seg: PartitionSegment) needs { std.sys.Fs } 
         e => .Err(e)
     }
     let PartitionSegment { log_fd, index_fd, .. } = move seg
-    let log_res: Result<(), Error> = try {
-        std.sys.Fs.close(move log_fd)?
-        .Ok(())
-    } catch {
-        e => .Err(wrap_io(e))
+    let log_res: Result<(), Error> = match std.sync.Shared.try_unwrap(move log_fd) {
+        .Ok(fd) => try {
+            std.sys.Fs.close(move fd)?
+            .Ok(())
+        } catch {
+            e => .Err(wrap_io(e))
+        }
+        .Err(shared) => {
+            close_shared_fd_quiet(move shared)
+            .Ok(())
+        }
     }
     let idx_res: Result<(), Error> = try {
         std.sys.Fs.close(move index_fd)?
@@ -239,7 +288,7 @@ priv fn PartitionSegment.close_quiet(move seg: PartitionSegment) needs { std.sys
     }
     let _ = res
     let PartitionSegment { log_fd, index_fd, .. } = move seg
-    close_part_fd_quiet(move log_fd)
+    close_shared_fd_quiet(move log_fd)
     close_part_fd_quiet(move index_fd)
 }
 
@@ -250,10 +299,16 @@ priv fn close_part_segments_quiet(move segs: Vec<PartitionSegment>) needs { std.
 }
 
 priv fn PartitionSegment.sync_log(seg: PartitionSegment) needs { std.sys.Fs } fails { Error } {
-    try {
-        std.sys.Fs.sync(seg.log_fd, std.os.SyncMode.Ordered)?
-    } catch {
-        e => fail wrap_io(e)
+    let res: Result<(), Error> = seg.log_fd.with { fd =>
+        try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+            .Ok(())
+        } catch {
+            e => .Err(wrap_io(e))
+        }
+    }
+    if res is .Err(e) {
+        fail e
     }
 }
 
@@ -307,15 +362,21 @@ priv fn PartitionSegment.open_and_recover(
         cursor_at_eof: false,
         index_cursor_at_eof: true,
         pending_index: std.bytes.Bytes.new(),
-        log_fd,
+        log_fd: std.sync.Shared.new(move log_fd),
         index_fd,
     }
 
     let rec_res: Result<(), Error> = try {
-        let file_len: u64 = try {
-            std.sys.Fs.size(seg.log_fd)?
-        } catch {
-            e => fail wrap_io(e)
+        let file_len_res: Result<u64, Error> = seg.log_fd.with { fd =>
+            try {
+                .Ok(std.sys.Fs.size(fd)?)
+            } catch {
+                e => .Err(wrap_io(e))
+            }
+        }
+        let file_len: u64 = match file_len_res {
+            .Ok(n) => n
+            .Err(e) => fail e
         }
         try {
             std.sys.Fs.truncate(seg.index_fd, 0)?
@@ -330,7 +391,17 @@ priv fn PartitionSegment.open_and_recover(
 
         if file_len > 0 {
             let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_len)
-            let got: u64 = part_read_up_to_at(seg.log_fd, 0, file_len, mut raw)?
+            let got_res: Result<u64, Error> = seg.log_fd.with { fd =>
+                try {
+                    .Ok(part_read_up_to_at(fd, 0, file_len, mut raw)?)
+                } catch {
+                    e => .Err(e)
+                }
+            }
+            let got: u64 = match got_res {
+                .Ok(n) => n
+                .Err(e) => fail e
+            }
             let data: [u8] = raw.view_of()
 
             while pos < got {
@@ -377,10 +448,16 @@ priv fn PartitionSegment.open_and_recover(
 
         seg.flush_index()?
         if had_torn_tail {
-            try {
-                std.sys.Fs.truncate(seg.log_fd, pos)?
-            } catch {
-                e => fail wrap_io(e)
+            let tr_res: Result<(), Error> = seg.log_fd.with { fd =>
+                try {
+                    std.sys.Fs.truncate(fd, pos)?
+                    .Ok(())
+                } catch {
+                    e => .Err(wrap_io(e))
+                }
+            }
+            if tr_res is .Err(e) {
+                fail e
             }
             seg.sync_all()?
         }
@@ -972,10 +1049,12 @@ pub fn Partition.fetch_batches(
             run_len += p.batches[idx].size_bytes
             idx += 1
         }
-        let read_res: Result<u64, Error> = try {
-            .Ok(part_read_up_to_at(p.segments[seg_idx].log_fd, run_start, run_len, mut out)?)
-        } catch {
-            e => .Err(e)
+        let read_res: Result<u64, Error> = p.segments[seg_idx].log_fd.with { fd =>
+            try {
+                .Ok(part_read_up_to_at(fd, run_start, run_len, mut out)?)
+            } catch {
+                e => .Err(e)
+            }
         }
         match read_res {
             .Ok(got) => {
@@ -1127,6 +1206,44 @@ priv fn Partition.find_segment_by_base(p: Partition, base_offset: u64) -> Option
     .None
 }
 
+/// Plans a zero-copy cross-shard `Fetch` against this partition, returning coalesced
+/// [[SharedFileExtent]]s backed by reference-counted segment `.log` FDs.
+pub fn Partition.plan_shared_fetch_extents(
+    p: Partition,
+    fetch_offset: i64,
+    max_bytes: u64,
+) -> SharedFetchPlan {
+    let plan: PartitionFetchRange = p.plan_fetch_range(fetch_offset, max_bytes)
+    let extents: Vec<SharedFileExtent> = Vec.new_linear<SharedFileExtent>()
+    let idx: u64 = plan.start_idx
+    while idx < plan.end_idx {
+        let seg_idx: u64 = p.batches[idx].segment_idx
+        let run_start: u64 = p.batches[idx].file_pos
+        let run_len: u64 = p.batches[idx].size_bytes
+        idx += 1
+        while idx < plan.end_idx
+            && p.batches[idx].segment_idx == seg_idx
+            && p.batches[idx].file_pos == run_start + run_len
+        {
+            run_len += p.batches[idx].size_bytes
+            idx += 1
+        }
+        extents.push_linear(SharedFileExtent {
+            fd: p.segments[seg_idx].log_fd.share(),
+            file_pos: run_start,
+            len: run_len,
+        })
+    }
+    SharedFetchPlan {
+        error_code: plan.error_code,
+        high_watermark: plan.high_watermark,
+        log_start_offset: plan.log_start_offset,
+        has_records: plan.has_records,
+        records_len: plan.records_len,
+        extents,
+    }
+}
+
 /// Transfers up to `len` bytes from the segment identified by `seg_base_offset` starting at
 /// `file_pos` directly to `sock` using kernel zero-copy `sendfile` (with automatic `std.sys.Fs`
 /// fallback under virtual filesystems). Returns `.None` if the segment is no longer present.
@@ -1140,8 +1257,17 @@ pub fn Partition.sendfile_segment(
     let .Some(seg_idx) = p.find_segment_by_base(seg_base_offset) else {
         return .None
     }
-    let sent: u64 = std.sys.Net.sendfile(sock, p.segments[seg_idx].log_fd, file_pos, len)?
-    .Some(sent)
+    let sf_res: Result<u64, std.sys.IoError> = p.segments[seg_idx].log_fd.with { fd =>
+        try {
+            .Ok(std.sys.Net.sendfile(sock, fd, file_pos, len)?)
+        } catch {
+            e => .Err(e)
+        }
+    }
+    match sf_res {
+        .Ok(sent) => .Some(sent)
+        .Err(e) => fail e
+    }
 }
 
 /// Resolves a Kafka `ListOffsets` timestamp query against this partition.

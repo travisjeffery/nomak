@@ -3,7 +3,7 @@ namespace nomak.broker
 /// Native hardware-accelerated Castagnoli CRC-32C helper with runtime CPU feature detection.
 /// Returns `-1` when no hardware CRC-32C instruction is available so callers fall back cleanly
 /// to pure-Blood `std.hash.crc32c`.
-pub extern service NativeCrc {
+pub shareable extern service NativeCrc {
     fn crc32c_u32(data: [u8]) -> i64 = "nomak_crc32c_u32"
 }
 

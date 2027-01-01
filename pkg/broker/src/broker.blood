@@ -2,8 +2,10 @@ namespace nomak.broker
 
 /// One topic managed by the single-node [[Broker]], owning one linear [[Partition]] per partition index.
 pub linear struct TopicState {
+    pub slot: u64
     pub name: str
     pub topic_id: nomak.protocol.Uuid
+    pub total_partitions: u64
     pub partitions: Vec<Partition>
     pub configs: Map<str, str>
 }
@@ -89,6 +91,7 @@ pub linear struct Broker {
     priv name_to_idx: Map<str, u64>
     priv id_to_idx: Map<nomak.protocol.Uuid, u64>
     priv last_topic_idx: u64
+    priv next_topic_slot: u64
 }
 
 priv fn open_topic_partitions(
@@ -203,9 +206,12 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
             let idx: u64 = topics.len()
             name_to_idx.insert(pt.name.clone(), idx)
             id_to_idx.insert(tid, idx)
+            let p_total: u64 = parts.len()
             topics.push_linear(TopicState {
+                slot: idx,
                 name: pt.name.clone(),
                 topic_id: tid,
+                total_partitions: p_total,
                 partitions: parts,
                 configs: t_cfgs,
             })
@@ -214,6 +220,7 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
 
     group_coordinator.set_initial_rebalance_delay_ms(config.group_initial_rebalance_delay_ms)
 
+    let next_topic_slot: u64 = topics.len()
     let broker: Broker = Broker {
         config: config.clone(),
         last_applied_raft_index,
@@ -225,6 +232,7 @@ pub fn Broker.open(config: Config) -> Broker needs { std.sys.Fs } fails { Error 
         name_to_idx,
         id_to_idx,
         last_topic_idx: 0,
+        next_topic_slot,
     }
     if maybe_meta is .None {
         let save_res: Result<(), Error> = try {
@@ -281,7 +289,7 @@ pub fn Broker.topic_id(b: Broker, name: str) -> Option<nomak.protocol.Uuid> {
 /// Returns the number of partitions for an existing topic, or `.None` if it does not exist.
 pub fn Broker.partition_count(b: Broker, name: str) -> Option<i32> {
     match b.name_to_idx.lookup(name) {
-        .Some(idx) => .Some(b.topics[idx].partitions.len().to_i32())
+        .Some(idx) => .Some(b.topics[idx].total_partitions.to_i32())
         .None => .None
     }
 }
@@ -377,7 +385,7 @@ priv fn Broker.persist_metadata(b: Broker) needs { std.sys.Fs } fails { Error } 
         list.push(PersistedTopic {
             name: b.topics[i].name.clone(),
             topic_id_hex: uuid_to_hex(b.topics[i].topic_id),
-            num_partitions: b.topics[i].partitions.len().to_i32(),
+            num_partitions: b.topics[i].total_partitions.to_i32(),
             configs: snapshot_config_map(b.topics[i].configs),
         })
     }
@@ -571,7 +579,7 @@ priv fn Broker.build_clustered_metadata_topic(
     leader_epoch: i32,
     replica_nodes: Vec<i32>,
 ) -> nomak.protocol.MetadataTopic {
-    let pcount: u64 = b.topics[t_idx].partitions.len()
+    let pcount: u64 = b.topics[t_idx].total_partitions
     let partitions: Vec<nomak.protocol.MetadataPartition> = Vec.with_capacity<nomak.protocol.MetadataPartition>(pcount)
     let part_err: i16 = if leader_id is .Some(_) {
         nomak.protocol.ErrorCode.None.code()
@@ -704,11 +712,16 @@ pub fn Broker.create_topic(
     }
 
     let idx: u64 = b.topics.len()
+    let slot: u64 = b.next_topic_slot
+    b.next_topic_slot += 1
+    let p_total: u64 = parts.len()
     b.name_to_idx.insert(name.clone(), idx)
     b.id_to_idx.insert(tid, idx)
     b.topics.push_linear(TopicState {
+        slot,
         name: name.clone(),
         topic_id: tid,
+        total_partitions: p_total,
         partitions: parts,
         configs: Map.new(),
     })
@@ -750,7 +763,7 @@ pub fn Broker.handle_api_versions(
 
 priv fn Broker.build_metadata_topic(b: Broker, t_idx: u64) -> nomak.protocol.MetadataTopic {
     let broker_id: i32 = b.config.broker_id
-    let pcount: u64 = b.topics[t_idx].partitions.len()
+    let pcount: u64 = b.topics[t_idx].total_partitions
     let partitions: Vec<nomak.protocol.MetadataPartition> = Vec.with_capacity<nomak.protocol.MetadataPartition>(pcount)
     for p in 0..pcount {
         partitions.push(nomak.protocol.MetadataPartition {
@@ -1427,7 +1440,7 @@ pub fn Broker.handle_create_partitions(
             })
             continue
         }
-        let cur_count: i32 = b.topics[t_idx].partitions.len().to_i32()
+        let cur_count: i32 = b.topics[t_idx].total_partitions.to_i32()
         if t.count <= cur_count || t.count > MAX_PARTITIONS_PER_TOPIC {
             results.push(nomak.protocol.CreatePartitionsTopicResult {
                 name: t.name.clone(),
@@ -1497,6 +1510,7 @@ pub fn Broker.handle_create_partitions(
         for p in move new_parts {
             b.topics[t_idx].partitions.push_linear(move p)
         }
+        b.topics[t_idx].total_partitions = t.count.to_u64()
         let save_res: Result<(), Error> = try {
             b.persist_metadata()?
             .Ok(())
@@ -3679,6 +3693,89 @@ pub fn Broker.process_frame_payload(
     payload: [u8],
 ) -> FrameOutcome needs { std.sys.Fs } {
     b.process_frame_payload_at(payload, 0)
+}
+
+/// Metadata snapshot of one topic used to seed or update worker shard route tables.
+priv struct TopicRouteMeta {
+    slot: u64
+    name: str
+    topic_id: nomak.protocol.Uuid
+    total_partitions: u64
+}
+
+/// Extracted newly opened partitions for one topic (used in multi-shard mode to distribute
+/// linear `Partition` handles from Coordinator Shard 0 to partition-owning shards).
+priv linear struct StagedTopicPartitions {
+    meta: TopicRouteMeta
+    partitions: Vec<Partition>
+}
+
+priv fn broker_has_staged_partitions(b: Broker) -> bool {
+    for i in 0..b.topics.len() {
+        if !b.topics[i].partitions.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn broker_extract_staged_partitions(mut b: Broker) -> Vec<StagedTopicPartitions> {
+    let out: Vec<StagedTopicPartitions> = Vec.new_linear<StagedTopicPartitions>()
+    for i in 0..b.topics.len() {
+        if !b.topics[i].partitions.is_empty() {
+            let meta: TopicRouteMeta = TopicRouteMeta {
+                slot: b.topics[i].slot,
+                name: b.topics[i].name.clone(),
+                topic_id: b.topics[i].topic_id,
+                total_partitions: b.topics[i].total_partitions,
+            }
+            let parts: Vec<Partition> = std.mem.replace(mut b.topics[i].partitions, Vec.new_linear<Partition>())
+            out.push_linear(StagedTopicPartitions { meta, partitions: parts })
+        }
+    }
+    out
+}
+
+priv fn broker_resolve_delete_topic_slots(
+    b: Broker,
+    req: nomak.protocol.DeleteTopicsRequest,
+    version: i16,
+) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    if version >= 6 {
+        for i in 0..req.topics.len() {
+            let sel: nomak.protocol.DeleteTopicState = req.topics[i]
+            let found: Option<u64> = match sel.name {
+                .Some(name) => {
+                    if is_valid_topic_name(name) {
+                        b.name_to_idx.lookup(name)
+                    } else {
+                        .None
+                    }
+                }
+                .None => b.id_to_idx.lookup(sel.topic_id)
+            }
+            if found is .Some(t_idx) {
+                let slot: u64 = b.topics[t_idx].slot
+                if !slots.contains(slot) {
+                    slots.push(slot)
+                }
+            }
+        }
+    } else {
+        for i in 0..req.topic_names.len() {
+            let name: str = req.topic_names[i]
+            if is_valid_topic_name(name) {
+                if b.name_to_idx.lookup(name) is .Some(t_idx) {
+                    let slot: u64 = b.topics[t_idx].slot
+                    if !slots.contains(slot) {
+                        slots.push(slot)
+                    }
+                }
+            }
+        }
+    }
+    slots
 }
 
 /// Consumes the broker and closes every open topic-partition `CommitLog`.

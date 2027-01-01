@@ -30,6 +30,8 @@ services:
       - --data-dir
       - /var/lib/nomak
       - --no-auto-create-topics
+      - --shards
+      - "${NOMAK_SHARDS:-1}"
     volumes:
       - ${NOMAK_BENCH_BIN:-../nomak}:/usr/local/bin/nomak:ro
     tmpfs:
