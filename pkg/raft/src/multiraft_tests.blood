@@ -1,0 +1,291 @@
+namespace nomak.raft
+
+priv fn make_mr_nodes(
+    count: i32,
+    group_id: u64,
+    pre_vote: bool,
+    quiesce_ticks: u64,
+) -> Vec<Node> fails { Error } {
+    let peers: Vec<PeerInfo> = make_cluster_peers(count)
+    let nodes: Vec<Node> = []
+    for i in 0..count {
+        let cfg: Config = Config.default()
+            .with_group_id(group_id)
+            .with_node_id(i)
+            .with_peers(peers)
+            .with_election_timeout_ticks(6, 12)
+            .with_heartbeat_interval_ticks(2)
+            .with_append_noop_on_election(true)
+            .with_pre_vote(pre_vote)
+            .with_quiesce_ticks(quiesce_ticks)
+        nodes.push(Node.new(cfg)?)
+    }
+    nodes
+}
+
+test "v2 PeerBatchFrame codec round-trips all variants and fails closed on corrupt frames" {
+    let frames: Vec<PeerBatchFrame> = [
+        PeerBatchFrame {
+            from_broker: 1,
+            to_broker: 2,
+            dst_shard_hint: 0u16,
+            body: PeerBatchBody.PeerHello { shard_count: 4u16, rack: "us-east-1a" },
+        },
+        PeerBatchFrame {
+            from_broker: 1,
+            to_broker: 2,
+            body: PeerBatchBody.CoalescedHeartbeatReq {
+                items: [
+                    CoalescedHeartbeatItem { group_id: 0, term: 3, commit_index: 10, flags: 0u8 },
+                    CoalescedHeartbeatItem { group_id: 42, term: 7, commit_index: 99, flags: HEARTBEAT_FLAG_QUIESCE },
+                ],
+            },
+        },
+        PeerBatchFrame {
+            from_broker: 2,
+            to_broker: 1,
+            body: PeerBatchBody.CoalescedHeartbeatResp {
+                items: [
+                    CoalescedHeartbeatRespItem { group_id: 0, term: 3, flags: HEARTBEAT_RESP_ACCEPTED },
+                    CoalescedHeartbeatRespItem { group_id: 42, term: 7, flags: HEARTBEAT_RESP_ACCEPTED | HEARTBEAT_RESP_NEED_ENTRIES },
+                ],
+            },
+        },
+        PeerBatchFrame {
+            from_broker: 1,
+            to_broker: 3,
+            dst_shard_hint: 2u16,
+            body: PeerBatchBody.RaftMessageBatch {
+                messages: [
+                    Message {
+                        group_id: 7,
+                        from: 1,
+                        to: 3,
+                        payload: MessagePayload.RequestVoteReq {
+                            req: RequestVoteRequest {
+                                term: 4,
+                                candidate_id: 1,
+                                last_log_index: 12,
+                                last_log_term: 3,
+                                pre_vote: true,
+                            },
+                        },
+                    },
+                    Message {
+                        group_id: 7,
+                        from: 1,
+                        to: 3,
+                        payload: MessagePayload.InstallSnapshotReq {
+                            req: InstallSnapshotRequest {
+                                term: 4,
+                                leader_id: 1,
+                                last_included_index: 50,
+                                last_included_term: 3,
+                                offset: 0,
+                                data: std.bytes.of_str("snap-meta-bytes"),
+                                done: true,
+                            },
+                        },
+                    },
+                    Message {
+                        group_id: 7,
+                        from: 1,
+                        to: 3,
+                        payload: MessagePayload.TimeoutNow { req: TimeoutNowRequest { term: 4 } },
+                    },
+                ],
+            },
+        },
+        PeerBatchFrame {
+            from_broker: 2,
+            to_broker: 0,
+            body: PeerBatchBody.LeaderStatusBatch {
+                updates: [
+                    LeaderStatusUpdate {
+                        group_id: 11,
+                        leader_id: 2,
+                        leader_term: 5,
+                        isr_version: 3,
+                        isr_nodes: [0, 1, 2],
+                    },
+                ],
+            },
+        },
+        PeerBatchFrame {
+            from_broker: 0,
+            to_broker: 2,
+            body: PeerBatchBody.TransferLeaderDirective { group_id: 11, target_leader: 1 },
+        },
+    ]
+
+    for i in 0..frames.len() {
+        let raw: Vec<u8> = encode_peer_batch_frame(frames[i], DEFAULT_MAX_RPC_FRAME_BYTES)?
+        let (dec, consumed) = decode_peer_batch_frame(raw.view_of(), DEFAULT_MAX_RPC_FRAME_BYTES)?
+        assert consumed == raw.len()
+        assert dec == frames[i]
+    }
+
+    // Tampered CRC fails closed
+    let sample: Vec<u8> = encode_peer_batch_frame(frames[1], DEFAULT_MAX_RPC_FRAME_BYTES)?
+    let bad: Vec<u8> = sample.clone()
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 0x80u8
+    let bad_res: Result<(PeerBatchFrame, u64), Error> = try {
+        .Ok(decode_peer_batch_frame(bad.view_of(), DEFAULT_MAX_RPC_FRAME_BYTES)?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bad_res is .Err(Error.Wire { .. })
+}
+
+test "PreVote prevents partitioned follower from disrupting healthy leader on heal" {
+    let nodes: Vec<Node> = make_mr_nodes(3, 5, true, 0)?
+    nodes[0].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+    assert nodes[0].is_leader()
+    let orig_term: u64 = nodes[0].current_term()
+
+    // Isolate node 2 and tick it many times; PreVote must NOT increment node 2's term!
+    for _ in 0..40u64 {
+        nodes[2].tick()
+        let _ = nodes[2].take_ready()
+    }
+    assert nodes[2].current_term() == orig_term
+
+    // Heal partition: node 2 sends PreVote to node 0 & 1, which have an active leader,
+    // so PreVote is rejected and leader 0 stays leader in orig_term!
+    nodes[2].start_pre_election()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+    assert nodes[0].is_leader()
+    assert nodes[0].current_term() == orig_term
+}
+
+test "TimeoutNow transfers leadership immediately to caught-up preferred voter" {
+    let nodes: Vec<Node> = make_mr_nodes(3, 9, true, 0)?
+    nodes[0].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+    assert nodes[0].is_leader()
+
+    let _ = nodes[0].propose(std.bytes.of_str("before-transfer"))?
+    let _ = deliver_all_in_mem(mut nodes, .None)
+
+    // Transfer leadership from node 0 to node 2
+    nodes[0].transfer_leadership(2)?
+    let _ = deliver_all_in_mem(mut nodes, .None)
+
+    assert nodes[2].is_leader()
+    assert !nodes[0].is_leader()
+    assert nodes[0].leader_id() == .Some(2)
+    assert nodes[1].leader_id() == .Some(2)
+    assert nodes[2].current_term() > 1
+
+    let (idx, _) = nodes[2].propose(std.bytes.of_str("after-transfer"))?
+    let _ = deliver_all_in_mem(mut nodes, .None)
+    assert nodes[0].commit_index() >= idx
+    assert nodes[1].commit_index() >= idx
+    assert nodes[2].commit_index() >= idx
+}
+
+test "prefix compaction and InstallSnapshot catch up lagging follower and persist across Store reopen" {
+    let nodes: Vec<Node> = make_mr_nodes(3, 12, false, 0)?
+    nodes[0].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+
+    // Isolate node 2 while nodes 0 & 1 commit entries 2..5
+    for k in 0..4u64 {
+        let _ = nodes[0].propose(std.bytes.of_str("rec-$k"))?
+        let _ = deliver_all_in_mem(mut nodes, .Some(2))
+    }
+    let ci: u64 = nodes[0].commit_index()
+    assert ci == 5
+
+    // Leader compacts through index 4 and sets compact snapshot payload
+    nodes[0].set_snapshot_data(std.bytes.of_str("lso=4"))
+    nodes[0].compact_to(4)?
+    assert nodes[0].snapshot_index() == 4
+    assert nodes[0].entries().len() == 1
+
+    // Heal node 2 and tick leader -> leader sends InstallSnapshotReq, follower installs it,
+    // and then receives entry 5 via AppendEntries!
+    for _ in 0..3u64 {
+        nodes[0].tick()
+    }
+    let _ = deliver_all_in_mem(mut nodes, .None)
+    assert nodes[2].snapshot_index() == 4
+    assert nodes[2].commit_index() == 5
+    assert nodes[2].entry_at(5) == nodes[0].entry_at(5)
+
+    // Verify Store.compact_to and reopen
+    provide { std.sys.MemFs } {
+        let scfg: nomak.storage.Config = nomak.storage.Config.default().with_segment_max_bytes(64)
+        {
+            let st: Store = Store.open("/snap-store", scfg)?
+            defer Store.close_quiet(move st)
+            st.persist_ready(
+                Ready {
+                    hard_state: HardState { current_term: 1, voted_for: .Some(0) },
+                    hard_state_changed: true,
+                    truncate_from: .None,
+                    new_entries: [
+                        LogEntry { index: 1, term: 1, data: std.bytes.of_str("a") },
+                        LogEntry { index: 2, term: 1, data: std.bytes.of_str("b") },
+                        LogEntry { index: 3, term: 1, data: std.bytes.of_str("c") },
+                    ],
+                    messages: [],
+                    committed_entries: [],
+                },
+                true,
+            )?
+            st.compact_to(SnapshotMeta { index: 2, term: 1 })?
+        }
+        let st2: Store = Store.open("/snap-store", scfg)?
+        defer Store.close_quiet(move st2)
+        assert st2.snapshot_meta() == SnapshotMeta { index: 2, term: 1 }
+        let rem: Vec<LogEntry> = st2.load_entries()?
+        assert rem.len() == 1
+        assert rem[0].index == 3
+    }
+}
+
+test "coalesced heartbeats, quiescence, wakeup, lease, and single-step ConfChange learner promotion work" {
+    let nodes: Vec<Node> = make_mr_nodes(3, 21, true, 4)?
+    nodes[0].start_election()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+    assert nodes[0].is_leader()
+
+    // Drive coalesced heartbeats until group quiesces
+    for _ in 0..10u64 {
+        let hbs: Vec<(i32, CoalescedHeartbeatItem)> = []
+        nodes[0].tick_coalesced(mut hbs)
+        for i in 0..hbs.len() {
+            let (dst, item) = hbs[i]
+            let resp: CoalescedHeartbeatRespItem = nodes[dst.to_u64()].step_coalesced_heartbeat_req(0, item)
+            nodes[0].step_coalesced_heartbeat_resp(dst, resp)
+        }
+    }
+    assert nodes[0].is_quiescent()
+    assert nodes[1].is_quiescent()
+    assert nodes[2].is_quiescent()
+    assert nodes[0].has_quorum_lease(20)
+    assert nodes[0].in_sync_voters(20, 10) == [0, 1, 2]
+
+    // Proposal wakes leader immediately
+    let _ = nodes[0].propose(std.bytes.of_str("wake-up"))?
+    assert !nodes[0].is_quiescent()
+    let _ = deliver_all_in_mem(mut nodes, .None)
+
+    // Single-step ConfChange: add learner 3, promote voter 3, remove voter 2
+    for i in 0..3u64 {
+        nodes[i].apply_conf_change(ConfChangeKind.AddLearner, 3)
+    }
+    assert nodes[0].learner_ids() == [3]
+    assert nodes[0].member_ids() == [0, 1, 2]
+    for i in 0..3u64 {
+        nodes[i].apply_conf_change(ConfChangeKind.PromoteVoter, 3)
+    }
+    assert nodes[0].learner_ids().is_empty()
+    assert nodes[0].member_ids() == [0, 1, 2, 3]
+    for i in 0..3u64 {
+        nodes[i].apply_conf_change(ConfChangeKind.RemoveNode, 2)
+    }
+    assert nodes[0].member_ids() == [0, 1, 3]
+}

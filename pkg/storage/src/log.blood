@@ -288,6 +288,68 @@ pub fn CommitLog.truncate_to(mut log: CommitLog, target_offset: u64) needs { std
     log.segments[active_idx].truncate_to(target_offset)?
 }
 
+/// Removes all rolled (non-active) segments whose `next_offset() <= before_offset`,
+/// advancing `earliest_offset()` forward for prefix compaction / retention.
+/// Returns the number of segments removed.
+pub fn CommitLog.delete_prefix_before(mut log: CommitLog, before_offset: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if log.segments.len() <= 1 {
+        return 0
+    }
+    let old_segs: Vec<Segment> = std.mem.replace(mut log.segments, Vec.new_linear<Segment>())
+    let kept: Vec<Segment> = Vec.new_linear<Segment>()
+    let total: u64 = old_segs.len()
+    let idx: u64 = 0
+    let removed: u64 = 0
+    let first_err: Option<Error> = .None
+    for seg in move old_segs {
+        let is_active: bool = idx + 1 == total
+        if !is_active && seg.next_offset() <= before_offset && first_err is .None {
+            let rm_res: Result<(), Error> = try {
+                Segment.close_and_remove(move seg)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match rm_res {
+                .Ok(()) => removed += 1
+                .Err(e) => { first_err = .Some(e) }
+            }
+        } else {
+            kept.push_linear(move seg)
+        }
+        idx += 1
+    }
+    let empty: Vec<Segment> = std.mem.replace(mut log.segments, move kept)
+    close_segments_quiet(move empty)
+    if first_err is .Some(e) {
+        fail e
+    }
+    removed
+}
+
+/// Resets the log to a single empty segment starting at `new_base_offset`, removing all
+/// existing segment files. Used when installing a Raft snapshot beyond the local log.
+pub fn CommitLog.reset_to_offset(mut log: CommitLog, new_base_offset: u64) needs { std.sys.Fs } fails { Error } {
+    let old_segs: Vec<Segment> = std.mem.replace(mut log.segments, Vec.new_linear<Segment>())
+    let first_err: Option<Error> = .None
+    for seg in move old_segs {
+        let res: Result<(), Error> = try {
+            Segment.close_and_remove(move seg)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if res is .Err(e) && first_err is .None {
+            first_err = .Some(e)
+        }
+    }
+    let fresh: Segment = Segment.open(log.dir, new_base_offset, log.config)?
+    log.segments.push_linear(move fresh)
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
 /// Flushes and fsyncs the active segment's `.log` and `.index` files.
 pub fn CommitLog.sync(log: CommitLog) needs { std.sys.Fs } fails { Error } {
     log.segments[log.segments.len() - 1].sync()?

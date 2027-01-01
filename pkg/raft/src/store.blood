@@ -1,6 +1,7 @@
 namespace nomak.raft
 
-/// Filename for persisted Raft hard state (`current_term`, `voted_for`) inside `raft_dir`.
+/// Filename for persisted Raft hard state (`current_term`, `voted_for`, `snapshot_index`,
+/// `snapshot_term`) inside `raft_dir`.
 pub const HARD_STATE_FILE_NAME: str = "hard_state.json"
 
 /// Current on-disk Raft hard-state JSON schema version.
@@ -14,13 +15,16 @@ priv struct PersistedHardState {
     version: u32 = HARD_STATE_FORMAT_VERSION
     current_term: u64 = 0
     voted_for: Option<i32> = .None
+    snapshot_index: u64 = 0
+    snapshot_term: u64 = 0
 }
 
-/// Durable storage for a Raft node's hard state (`current_term`, `voted_for`) and replicated log,
-/// backed by [[nomak.storage.CommitLog]] for CRC-32C integrity, crash recovery, and truncation.
+/// Durable storage for a Raft node's hard state, snapshot floor, and replicated log (used for
+/// Group 0 metadata Raft and standalone tests), backed by [[nomak.storage.CommitLog]].
 pub linear struct Store {
     priv dir: str
     priv hard_state: HardState
+    priv snapshot: SnapshotMeta
     priv log: nomak.storage.CommitLog
 }
 
@@ -64,7 +68,7 @@ pub fn decode_log_entry(src: [u8], path: str) -> LogEntry fails { Error } {
     LogEntry { index, term, data }
 }
 
-priv fn load_hard_state(raft_dir: str) -> HardState needs { std.sys.Fs } fails { Error } {
+priv fn load_persisted_state(raft_dir: str) -> (HardState, SnapshotMeta) needs { std.sys.Fs } fails { Error } {
     let path: str = hard_state_path(raft_dir)
     let exists: bool = try {
         std.sys.Fs.exists(path)?
@@ -72,7 +76,7 @@ priv fn load_hard_state(raft_dir: str) -> HardState needs { std.sys.Fs } fails {
         e => fail wrap_io(e)
     }
     if !exists {
-        return HardState {}
+        return (HardState {}, SnapshotMeta {})
     }
     let text: str = try {
         std.sys.Fs.read_text(path)?
@@ -88,18 +92,26 @@ priv fn load_hard_state(raft_dir: str) -> HardState needs { std.sys.Fs } fails {
     if parsed.version != HARD_STATE_FORMAT_VERSION {
         fail Error.CorruptState { path, reason: "unsupported hard_state version ${parsed.version}" }
     }
-    HardState {
-        current_term: parsed.current_term,
-        voted_for: parsed.voted_for,
-    }
+    (
+        HardState {
+            current_term: parsed.current_term,
+            voted_for: parsed.voted_for,
+        },
+        SnapshotMeta {
+            index: parsed.snapshot_index,
+            term: parsed.snapshot_term,
+        },
+    )
 }
 
-priv fn write_hard_state(raft_dir: str, hs: HardState) needs { std.sys.Fs } fails { Error } {
+priv fn write_persisted_state(raft_dir: str, hs: HardState, snap: SnapshotMeta) needs { std.sys.Fs } fails { Error } {
     let path: str = hard_state_path(raft_dir)
     let payload: PersistedHardState = PersistedHardState {
         version: HARD_STATE_FORMAT_VERSION,
         current_term: hs.current_term,
         voted_for: hs.voted_for,
+        snapshot_index: snap.index,
+        snapshot_term: snap.term,
     }
     let encoded: str = std.json.encode<PersistedHardState>(payload)
     try {
@@ -112,14 +124,14 @@ priv fn write_hard_state(raft_dir: str, hs: HardState) needs { std.sys.Fs } fail
 /// Opens or initializes a persistent [[Store]] under `raft_dir`.
 ///
 /// Rebuilds the underlying `CommitLog` sparse index, truncates torn trailing log bytes, and
-/// verifies 1-based contiguous Raft log indices.
+/// verifies contiguous 1-based Raft log indices above `snapshot.index`.
 pub fn Store.open(raft_dir: str, storage_cfg: nomak.storage.Config) -> Store needs { std.sys.Fs } fails { Error } {
     try {
         std.sys.Fs.make_dir_all(raft_dir)?
     } catch {
         e => fail wrap_io(e)
     }
-    let hs: HardState = load_hard_state(raft_dir)?
+    let (hs, snap) = load_persisted_state(raft_dir)?
     let ldir: str = raft_log_dir(raft_dir)
     let log: nomak.storage.CommitLog = try {
         nomak.storage.CommitLog.open(ldir, storage_cfg)?
@@ -128,31 +140,34 @@ pub fn Store.open(raft_dir: str, storage_cfg: nomak.storage.Config) -> Store nee
     }
     errdefer nomak.storage.CommitLog.close_quiet(move log)
 
-    if log.earliest_offset() != 0 {
+    let earliest: u64 = log.earliest_offset()
+    if earliest > snap.index {
         fail Error.CorruptState {
             path: ldir,
-            reason: "raft commit log earliest offset must be 0, got ${log.earliest_offset()}",
+            reason: "raft commit log earliest offset $earliest exceeds snapshot index ${snap.index}",
         }
     }
-    // Verify stored entries are well-formed and have contiguous 1-based Raft indices.
-    let count: u64 = log.next_offset()
-    for slot in 0..count {
-        let rec: nomak.storage.Record = try {
-            log.read(slot)?
-        } catch {
-            e => fail wrap_storage(e)
-        }
-        let entry: LogEntry = decode_log_entry(rec.payload.view_of(), ldir)?
-        let expected_index: u64 = slot + 1
-        if entry.index != expected_index {
-            fail Error.CorruptState {
-                path: ldir,
-                reason: "raft log index mismatch at slot $slot: expected $expected_index, got ${entry.index}",
+    let next_slot: u64 = log.next_offset()
+    let verify_from: u64 = if snap.index > earliest { snap.index } else { earliest }
+    if verify_from < next_slot {
+        for slot in verify_from..next_slot {
+            let rec: nomak.storage.Record = try {
+                log.read(slot)?
+            } catch {
+                e => fail wrap_storage(e)
+            }
+            let entry: LogEntry = decode_log_entry(rec.payload.view_of(), ldir)?
+            let expected_index: u64 = slot + 1
+            if entry.index != expected_index {
+                fail Error.CorruptState {
+                    path: ldir,
+                    reason: "raft log index mismatch at slot $slot: expected $expected_index, got ${entry.index}",
+                }
             }
         }
     }
 
-    Store { dir: raft_dir.clone(), hard_state: hs, log }
+    Store { dir: raft_dir.clone(), hard_state: hs, snapshot: snap, log }
 }
 
 /// Returns the last persisted [[HardState]].
@@ -160,17 +175,27 @@ pub fn Store.hard_state(s: Store) -> HardState {
     s.hard_state
 }
 
-/// Returns the number of persisted Raft log entries (highest persisted 1-based index).
-pub fn Store.log_len(s: Store) -> u64 {
-    s.log.next_offset()
+/// Returns the persisted [[SnapshotMeta]] compaction floor.
+pub fn Store.snapshot_meta(s: Store) -> SnapshotMeta {
+    s.snapshot
 }
 
-/// Reads all persisted Raft log entries in ascending 1-based index order.
+/// Returns the highest persisted 1-based Raft log index (including compacted prefix).
+pub fn Store.log_len(s: Store) -> u64 {
+    let next_off: u64 = s.log.next_offset()
+    if next_off > s.snapshot.index { next_off } else { s.snapshot.index }
+}
+
+/// Reads all persisted Raft log entries strictly above `snapshot.index` in ascending order.
 pub fn Store.load_entries(s: Store) -> Vec<LogEntry> needs { std.sys.Fs } fails { Error } {
-    let count: u64 = s.log.next_offset()
-    let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(count)
+    let next_slot: u64 = s.log.next_offset()
+    let start_slot: u64 = s.snapshot.index
+    if start_slot >= next_slot {
+        return []
+    }
+    let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(next_slot - start_slot)
     let ldir: str = raft_log_dir(s.dir)
-    for slot in 0..count {
+    for slot in start_slot..next_slot {
         let rec: nomak.storage.Record = try {
             s.log.read(slot)?
         } catch {
@@ -183,22 +208,60 @@ pub fn Store.load_entries(s: Store) -> Vec<LogEntry> needs { std.sys.Fs } fails 
 
 /// Persists `hs` durably to `<raft_dir>/hard_state.json`.
 pub fn Store.save_hard_state(mut s: Store, hs: HardState) needs { std.sys.Fs } fails { Error } {
-    write_hard_state(s.dir, hs)?
+    write_persisted_state(s.dir, hs, s.snapshot)?
     s.hard_state = hs
 }
 
-/// Applies durable hard-state, log truncation, and new-entry appends from a [[Ready]] batch.
+/// Advances the durable snapshot floor to `snap` and deletes obsolete rolled `CommitLog` segments.
+pub fn Store.compact_to(mut s: Store, snap: SnapshotMeta) needs { std.sys.Fs } fails { Error } {
+    if snap.index <= s.snapshot.index {
+        return
+    }
+    write_persisted_state(s.dir, s.hard_state, snap)?
+    s.snapshot = snap
+    if snap.index > s.log.next_offset() {
+        try {
+            s.log.reset_to_offset(snap.index)?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+    } else {
+        let _ = try {
+            s.log.delete_prefix_before(snap.index)?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+    }
+}
+
+/// Applies durable hard-state, incoming snapshot floor, log truncation, and new-entry appends
+/// from a [[Ready]] batch.
 pub fn Store.persist_ready(mut s: Store, ready: Ready, sync: bool) needs { std.sys.Fs } fails { Error } {
-    if ready.hard_state_changed {
+    if ready.snapshot is .Some(snap_req) {
+        let new_snap: SnapshotMeta = SnapshotMeta {
+            index: snap_req.last_included_index,
+            term: snap_req.last_included_term,
+        }
+        let next_hs: HardState = if ready.hard_state_changed { ready.hard_state } else { s.hard_state }
+        write_persisted_state(s.dir, next_hs, new_snap)?
+        s.hard_state = next_hs
+        s.snapshot = new_snap
+        try {
+            s.log.reset_to_offset(new_snap.index)?
+        } catch {
+            e => fail wrap_storage(e)
+        }
+    } else if ready.hard_state_changed {
         s.save_hard_state(ready.hard_state)?
     }
+
     let touched_log: bool = false
     if ready.truncate_from is .Some(from_idx) {
         if from_idx == 0 {
             fail Error.CorruptState { path: s.dir.clone(), reason: "cannot truncate raft log at index 0" }
         }
         let target_offset: u64 = from_idx - 1
-        if target_offset < s.log.next_offset() {
+        if target_offset >= s.log.earliest_offset() && target_offset < s.log.next_offset() {
             try {
                 s.log.truncate_to(target_offset)?
             } catch {
